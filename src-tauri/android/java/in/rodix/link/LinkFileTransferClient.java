@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 // Portal Mode, Android sender side, speaking the protocol of desktop's core/portal.rs. Once
 // admitted it sends batch-info with the file count and then streams each file. Files come from
 // the system picker (LinkPortal.pickPortalFiles) as content:// Uris and are read through
@@ -24,7 +28,6 @@ import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 
-import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 
 public class LinkFileTransferClient {
@@ -76,7 +79,8 @@ public class LinkFileTransferClient {
     private BatchState batchState = null;
 
     public LinkFileTransferClient(Context context, Listener listener) {
-        this.context = context;
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.listener = listener;
     }
 
@@ -86,7 +90,7 @@ public class LinkFileTransferClient {
     private final java.util.List<WebSocketClient> pendingClients = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     /** A null token joins as a guest (PIN confirmation); a token joins as a paired device.
-     *  LinkPlugin currently always passes null. */
+     *  LinkCore currently always passes null. */
     public void connect(final String host, final int port, final X509Certificate myCert, final PrivateKey myKey, final String token, String localDeviceName) {
         this.localDeviceName = localDeviceName != null ? localDeviceName : "Guest";
         
@@ -104,11 +108,9 @@ public class LinkFileTransferClient {
         pendingClients.clear();
 
         try {
-            final SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-
             for (final String singleHost : hosts) {
                 if (singleHost.isEmpty()) continue;
-                new Thread(new Runnable() {
+                LinkExecutors.startLoop("link-filetransferclient", new Runnable() {
                     @Override
                     public void run() {
                         try {
@@ -117,14 +119,9 @@ public class LinkFileTransferClient {
                             final WebSocketClient ws = new WebSocketClient(uri) {
                                 @Override
                                 public void onOpen(ServerHandshake handshakedata) {
-                                    if (!LinkGuestAccess.verifyHost(scan, this)) {
-                                        listener.onError(LinkGuestAccess.MISMATCH);
-                                        try { close(); } catch (Exception ignored) {}
-                                        return;
-                                    }
                                     synchronized (LinkFileTransferClient.this) {
                                         if (resolved) {
-                                            try { close(); } catch (Exception ignored) {}
+                                            LinkQuiet.bestEffort(() -> close());
                                             return;
                                         }
                                         resolved = true;
@@ -132,7 +129,7 @@ public class LinkFileTransferClient {
 
                                         for (WebSocketClient c : pendingClients) {
                                             if (c != this) {
-                                                try { c.close(); } catch (Exception ignored) {}
+                                                LinkQuiet.close(c);
                                             }
                                         }
                                         pendingClients.clear();
@@ -165,7 +162,7 @@ public class LinkFileTransferClient {
                                 public void onClose(int code, String reason, boolean remote) {
                                     if (client == this) {
                                         if (activeTransfer != null) {
-                                            try { activeTransfer.out.close(); } catch (Exception ignored) {}
+                                            LinkQuiet.close(activeTransfer.out);
                                             activeTransfer = null;
                                         }
                                         batchState = null;
@@ -182,12 +179,12 @@ public class LinkFileTransferClient {
                                 public void onError(Exception ex) {
                                     if (client == this) {
                                         Log.e(TAG, "onError (" + singleHost + ")", ex);
-                                        listener.onError(ex.getMessage());
+                                        listener.onError(LinkGuestAccess.errorText(ex));
                                     }
                                 }
                             };
 
-                            ws.setSocketFactory(sslContext.getSocketFactory());
+                            ws.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
                             ws.setConnectionLostTimeout(10);
                             pendingClients.add(ws);
                             ws.connect();
@@ -195,7 +192,7 @@ public class LinkFileTransferClient {
                             Log.w(TAG, "Failed to start connection attempt to " + singleHost, e);
                         }
                     }
-                }).start();
+                });
             }
         } catch (Exception e) {
             listener.onError("Failed to initialize TLS: " + e.getMessage());
@@ -206,16 +203,9 @@ public class LinkFileTransferClient {
         try {
             final LinkGuestAccess.Scan scan = LinkGuestAccess.takeScan(host);
             URI uri = new URI(LinkGuestAccess.address(host, port, scan));
-            SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-
             client = new WebSocketClient(uri) {
                 @Override
                 public void onOpen(ServerHandshake handshakedata) {
-                    if (!LinkGuestAccess.verifyHost(scan, this)) {
-                        listener.onError(LinkGuestAccess.MISMATCH);
-                        try { close(); } catch (Exception ignored) {}
-                        return;
-                    }
                     if (token != null) {
                         sendJoin("join-token", "token", token);
                     } else {
@@ -237,7 +227,7 @@ public class LinkFileTransferClient {
                 @Override
                 public void onClose(int code, String reason, boolean remote) {
                     if (activeTransfer != null) {
-                        try { activeTransfer.out.close(); } catch (Exception ignored) {}
+                        LinkQuiet.close(activeTransfer.out);
                         activeTransfer = null;
                     }
                     batchState = null;
@@ -254,10 +244,10 @@ public class LinkFileTransferClient {
                 public void onError(Exception ex) {
                     if (client != this) return;
                     Log.e(TAG, "onError", ex);
-                    listener.onError(ex.getMessage());
+                    listener.onError(LinkGuestAccess.errorText(ex));
                 }
             };
-            client.setSocketFactory(sslContext.getSocketFactory());
+            client.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
             client.setConnectionLostTimeout(10);
             client.connect();
         } catch (Exception e) {
@@ -293,15 +283,18 @@ public class LinkFileTransferClient {
         try {
             Socket socket = client.getSocket();
             if (socket instanceof SSLSocket) {
-                Certificate[] chain = ((SSLSocket) socket).getSession().getPeerCertificates();
-                if (chain.length > 0) {
-                    String pin = LinkVerification.computeCode(myCert.getPublicKey().getEncoded(), chain[0].getPublicKey().getEncoded(), "");
+                java.security.cert.X509Certificate leaf = LinkPinning.peerLeafOrNull(socket);
+                if (leaf != null) {
+                    // From this TLS session (see LinkGuestCode). The handshake is done, so the export cannot fail; were it
+                    // to, show a code that matches nothing rather than fall back to the one the host sends.
+                    String pin = LinkGuestCode.of((javax.net.ssl.SSLSocket) socket);
+                    if (pin == null) pin = "--------";
                     pinComputedLocally = true;
                     listener.onPinComputed(pin);
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "Could not independently verify PIN from peer certificate — will trust the host-reported PIN instead", e);
+            Log.w(TAG, "Could not work out the code from this connection; the screen shows a code that matches nothing", e);
         }
     }
 
@@ -338,7 +331,9 @@ public class LinkFileTransferClient {
                     if (nameIdx >= 0) name = cursor.getString(nameIdx);
                     if (sizeIdx >= 0) size = cursor.getLong(sizeIdx);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // The provider gave no metadata; the defaults above (uri name, unknown size) are used.
+            }
             availableDownloads.add(new SharedFileEntry("file-" + java.util.UUID.randomUUID().toString().substring(0, 8), name, size, uri));
         }
         broadcastDownloadsAvailable();
@@ -359,25 +354,25 @@ public class LinkFileTransferClient {
             packet.put("type", "downloads-available");
             packet.put("files", arr);
             client.send(packet.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The host may already have gone; the list is re-sent on the next change.
+        }
     }
 
     public void requestDownload(String fileId) {
         if (client != null && client.isOpen()) {
-            try {
-                client.send(new JSONObject().put("type", "request-download").put("fileId", fileId).toString());
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> client.send(new JSONObject().put("type", "request-download").put("fileId", fileId).toString()));
         }
     }
 
     private void handleDownloadRequest(String fileId) {
         for (SharedFileEntry entry : availableDownloads) {
             if (entry.id.equals(fileId)) {
-                new Thread(() -> {
+                LinkExecutors.startLoop("link-portal-client-download-stream", () -> {
                     sendOneFile(context, entry.uri, 0, 1);
-                    try { client.send(new JSONObject().put("type", "received").toString()); } catch (Exception ignored) {}
+                    LinkQuiet.bestEffort(() -> client.send(new JSONObject().put("type", "received").toString()));
                     listener.onComplete();
-                }, "link-portal-client-download-stream").start();
+                });
                 break;
             }
         }
@@ -402,7 +397,9 @@ public class LinkFileTransferClient {
             } else if ("received".equals(type)) {
                 listener.onComplete();
             } else if ("pin".equals(type) && !pinComputedLocally) {
-                listener.onPinComputed(obj.optString("code"));
+                // A code the host sends cannot prove there is nobody in between (a relay would send a matching one),
+                // so it is never shown; only one derived from this TLS session is (LinkGuestCode).
+                listener.onPinComputed("--------");
             } else if ("batch-info".equals(type)) {
                 int count = obj.optInt("count", 0);
                 if (count > 0) batchState = new BatchState(count);
@@ -434,7 +431,7 @@ public class LinkFileTransferClient {
         String subPath = relativeSubdir.toString();
 
         try {
-            java.io.File dir = new java.io.File(android.os.Environment.getExternalStorageDirectory(), "Link" + subPath);
+            java.io.File dir = new java.io.File(LinkShare.saveDir(), subPath);
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
             java.io.File destFile = new java.io.File(dir, displayName);
@@ -482,7 +479,7 @@ public class LinkFileTransferClient {
                     if (batchDone) batchState = null;
                 }
                 if (batchDone && client != null && client.isOpen()) {
-                    try { client.send(new JSONObject().put("type", "received").toString()); } catch (Exception ignored) {}
+                    LinkQuiet.bestEffort(() -> client.send(new JSONObject().put("type", "received").toString()));
                 }
             }
         } catch (Exception e) {
@@ -577,7 +574,7 @@ public class LinkFileTransferClient {
 
     public void disconnect() {
         if (client != null) {
-            try { client.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(client);
             client = null;
         }
     }

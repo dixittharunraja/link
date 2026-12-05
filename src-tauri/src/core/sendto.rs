@@ -30,14 +30,14 @@ fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
 
 /// Sends the items chosen in Explorer, waiting briefly for the device when Link has just started.
 pub async fn handle(manager: Arc<DeviceManager>, app: tauri::AppHandle, device_id: String, paths: Vec<PathBuf>) {
-    let name = manager.trust_store.read().await.get(&device_id).map(|d| d.device_name.clone());
+    let name = manager.stores.trust_store.read().await.get(&device_id).map(|d| d.device_name.clone());
     let Some(name) = name else {
         notify(&app, "Couldn't send files", "That device is no longer paired with this PC.");
         return;
     };
     let waited = tokio::time::Instant::now();
     loop {
-        if manager.active_peers.read().await.get(&device_id).is_some_and(|p| p.trusted) {
+        if manager.net.active_peers.read().await.get(&device_id).is_some_and(|p| p.trusted) {
             break;
         }
         if waited.elapsed() > CONNECT_WAIT {
@@ -47,7 +47,7 @@ pub async fn handle(manager: Arc<DeviceManager>, app: tauri::AppHandle, device_i
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     if let Err(e) = manager.send_files(&device_id, paths).await {
-        notify(&app, "Couldn't send files", &e);
+        notify(&app, "Couldn't send files", &e.message);
     }
 }
 
@@ -61,17 +61,32 @@ pub fn show_main_window(app: &tauri::AppHandle) {
 }
 
 /// Keeps the SendTo shortcuts in step with the paired devices: new pairings and renames appear, unpaired
-/// devices disappear. Checked every few seconds; the shortcuts are only rewritten when the set changed.
+/// devices disappear. Runs when the trust store changes (and once at start); the shortcuts are only
+/// rewritten when the set of devices and names changed. A rewrite that failed is tried again on the next
+/// change, or after RETRY at the latest.
 pub fn start_shortcut_sync(manager: Arc<DeviceManager>) {
+    const RETRY: Duration = Duration::from_secs(60);
     tauri::async_runtime::spawn(async move {
+        let mut changes = manager.stores.trust_store.read().await.subscribe();
         let mut applied: Option<BTreeMap<String, String>> = None;
         loop {
             let wanted: BTreeMap<String, String> =
-                manager.trust_store.read().await.list().into_iter().map(|d| (d.device_id, d.device_name)).collect();
-            if applied.as_ref() != Some(&wanted) && apply(&wanted).await {
+                manager.stores.trust_store.read().await.list().into_iter().map(|d| (d.device_id, d.device_name)).collect();
+            let failed = applied.as_ref() != Some(&wanted) && !apply(&wanted).await;
+            if !failed {
                 applied = Some(wanted);
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            let changed = async {
+                if failed {
+                    let _ = tokio::time::timeout(RETRY, changes.changed()).await;
+                    Ok(())
+                } else {
+                    changes.changed().await
+                }
+            };
+            if changed.await.is_err() {
+                return;
+            }
         }
     });
 }
@@ -92,8 +107,20 @@ fn file_name(device_name: &str, taken: &mut Vec<String>) -> String {
     candidate
 }
 
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+// A PowerShell single-quoted string. PowerShell also ends such a string at the typographic single quotes
+// (U+2018 to U+201B), which a paired device's name may contain, so every one of them is doubled, not only
+// the ASCII one; otherwise a name like "a’;calc;’" would run code.
+pub(crate) fn ps_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 #[cfg(windows)]

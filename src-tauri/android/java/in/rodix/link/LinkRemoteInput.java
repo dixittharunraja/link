@@ -71,12 +71,16 @@ public class LinkRemoteInput {
             AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused == null) return;
             try {
+                // The node comes from the accessibility cache, which catches up with our last edit only
+                // when the app's text-changed event arrives. Typing fast read the text from before the
+                // previous key and wrote it back, so words came out garbled; refresh reads the field now.
+                focused.refresh();
                 CharSequence existingText = focused.getText();
                 CharSequence hintText = focused.getHintText();
                 String existing = "";
                 if (existingText != null) {
                     existing = existingText.toString();
-                    if (hintText != null && existing.equals(hintText.toString())) {
+                    if (focused.isShowingHintText() || (hintText != null && existing.equals(hintText.toString()))) {
                         existing = "";
                     }
                 }
@@ -139,7 +143,7 @@ public class LinkRemoteInput {
 
         LinkAccessibilityService service = LinkAccessibilityService.getInstance();
 
-        switch (specialKey.toUpperCase()) {
+        switch (specialKey.toUpperCase(java.util.Locale.ROOT)) {
             case "BACK":
             case "ESCAPE":
             case "FULLSCREEN":

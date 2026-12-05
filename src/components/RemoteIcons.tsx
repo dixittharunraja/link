@@ -1,4 +1,7 @@
 import React from 'react';
+import { t } from '../i18n';
+import '../i18n/en/tools';
+import './remoteView/remoteIcons.css';
 
 const iconProps = {
   viewBox: '0 0 24 24', width: 20, height: 20, fill: 'none',
@@ -58,25 +61,26 @@ export const RightClickIcon: React.FC = () => (
 );
 
 // keepFocus stops the press from taking focus, so a focused text field (and its soft keyboard)
-// is still focused when onClick runs.
-export const IconButton: React.FC<{ title: string; onClick: () => void; active?: boolean; keepFocus?: boolean; style?: React.CSSProperties; children: React.ReactNode }> = ({ title, onClick, active, keepFocus, style, children }) => (
+// is still focused when onClick runs. A toolbar sizes and places the button with `className` or `style`.
+export const IconButton: React.FC<{
+  title: string;
+  onClick: () => void;
+  active?: boolean;
+  keepFocus?: boolean;
+  className?: string;
+  style?: React.CSSProperties;
+  children: React.ReactNode;
+}> = ({ title, onClick, active, keepFocus, className, style, children }) => (
   <button
     onClick={onClick}
     onMouseDown={keepFocus ? (e) => e.preventDefault() : undefined}
     onPointerDown={keepFocus ? (e) => e.preventDefault() : undefined}
+    type="button"
     title={title}
     aria-label={title}
-    style={{
-      padding: '10px 4px',
-      display: 'flex', alignItems: 'center', justifyContent: 'center',
-      background: active ? 'var(--accent-color, #009bd5)' : 'rgba(255,255,255,0.03)',
-      color: active ? '#000' : '#fff',
-      border: '1px solid var(--border-color)',
-      borderRadius: '8px',
-      boxShadow: active ? '0 0 12px var(--accent-color)' : 'none',
-      transition: 'all 0.15s ease',
-      ...style,
-    }}
+    aria-pressed={active === undefined ? undefined : active}
+    className={['ri-icon-btn', active && 'ri-icon-btn--active', className].filter(Boolean).join(' ')}
+    style={style}
   >
     {children}
   </button>
@@ -84,41 +88,73 @@ export const IconButton: React.FC<{ title: string; onClick: () => void; active?:
 
 // Switches a full-screen remote surface between portrait and landscape by hand. Shows the layout
 // it will switch to.
-export const ViewModeButton: React.FC<{ landscape: boolean; onToggle: () => void }> = ({ landscape, onToggle }) => (
+const ViewModeButton: React.FC<{ landscape: boolean; onToggle: () => void }> = ({ landscape, onToggle }) => (
   <button
     onClick={onToggle}
-    title={landscape ? 'Switch to portrait' : 'Switch to landscape'}
-    aria-label={landscape ? 'Switch to portrait' : 'Switch to landscape'}
-    style={{
-      display: 'flex', alignItems: 'center', gap: '6px',
-      background: 'rgba(255,255,255,0.05)', border: '1px solid var(--border-color)',
-      color: 'var(--text-color)', cursor: 'pointer', padding: '6px', borderRadius: '6px',
-    }}
+    type="button"
+    title={landscape ? t('tools.switchPortrait') : t('tools.switchLandscape')}
+    aria-label={landscape ? t('tools.switchPortrait') : t('tools.switchLandscape')}
+    className="ri-header-btn ri-view-btn"
   >
     {/* Icon only: the labelled version pushed the header row off narrow screens. The title and
         aria-label above still name it. */}
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       {landscape ? <rect x="7" y="3" width="10" height="18" rx="2" /> : <rect x="3" y="7" width="18" height="10" rx="2" />}
     </svg>
   </button>
 );
 
 // Exit as an icon for an overlay's top-right corner.
-export const OverlayCloseButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
+const OverlayCloseButton: React.FC<{ onClick: () => void }> = ({ onClick }) => (
   <button
     onClick={onClick}
-    title="Exit"
-    aria-label="Exit"
-    style={{
-      display: 'flex', alignItems: 'center', justifyContent: 'center',
-      background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.5)',
-      color: '#ef4444', cursor: 'pointer', padding: '6px', borderRadius: '6px',
-    }}
+    type="button"
+    title={t('tools.joy.exit')}
+    aria-label={t('tools.joy.exit')}
+    className="ri-header-btn ri-close-btn"
   >
-    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
       <line x1="18" y1="6" x2="6" y2="18" />
       <line x1="6" y1="6" x2="18" y2="18" />
     </svg>
   </button>
 );
 
+// An overlay header's right-hand buttons: the portrait/landscape switch (phones only) and Exit.
+export const OverlayHeaderActions: React.FC<{
+  showViewMode: boolean;
+  landscape: boolean;
+  onToggleView: () => void;
+  onClose: () => void;
+}> = ({ showViewMode, landscape, onToggleView, onClose }) => (
+  <div className="ri-header-actions">
+    {showViewMode && <ViewModeButton landscape={landscape} onToggle={onToggleView} />}
+    <OverlayCloseButton onClick={onClose} />
+  </div>
+);
+
+// Receives the phone's soft keyboard. Invisible: a Keyboard button opens it (see useSoftKeyboard).
+export const SoftKeyboardInput: React.FC<{
+  inputRef: React.Ref<HTMLInputElement>;
+  value: string;
+  onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  onActiveChange: (active: boolean) => void;
+}> = ({ inputRef, value, onChange, onKeyDown, onActiveChange }) => (
+  <input
+    ref={inputRef}
+    type="text"
+    value={value}
+    onChange={onChange}
+    onKeyDown={onKeyDown}
+    onFocus={() => onActiveChange(true)}
+    onBlur={() => onActiveChange(false)}
+    aria-label={t('tools.kbd.typeHere')}
+    tabIndex={-1}
+    className="ri-soft-input"
+    autoComplete="off"
+    autoCorrect="off"
+    autoCapitalize="off"
+    spellCheck={false}
+  />
+);

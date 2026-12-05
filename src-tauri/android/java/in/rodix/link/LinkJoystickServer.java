@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 import android.content.Context;
 import android.util.Log;
 
@@ -21,7 +25,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -92,8 +95,7 @@ public class LinkJoystickServer extends WebSocketServer {
 
     private final Context context;
     private final Listener listener;
-    private final byte[] myPublicKeyDer;
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService scheduler = LinkExecutors.newScheduler("link-joystick-server-timer");
 
     private final Map<String, PendingGuest> pendingGuests = new ConcurrentHashMap<>();
     private final Map<String, AdmittedGuest> admittedGuests = new ConcurrentHashMap<>();
@@ -103,31 +105,18 @@ public class LinkJoystickServer extends WebSocketServer {
     private final boolean[] allocatedPads = new boolean[MAX_JOYSTICK_PADS];
     private final LinkUinputGamepad gamepadDriver;
 
-    private class ClientAuthSSLFactory extends DefaultSSLWebSocketServerFactory {
-        ClientAuthSSLFactory(SSLContext sslContext) {
-            super(sslContext);
-        }
-
-        @Override
-        public ByteChannel wrapChannel(SocketChannel channel, SelectionKey key) throws java.io.IOException {
-            SSLEngine engine = sslcontext.createSSLEngine();
-            engine.setUseClientMode(false);
-            engine.setWantClientAuth(true);
-            String key2 = channel.socket().getRemoteSocketAddress().toString();
-            pendingEngines.put(key2, engine);
-            return new org.java_websocket.SSLSocketChannel2(channel, engine, exec, key);
-        }
-    }
 
     public LinkJoystickServer(Context context, int port, X509Certificate myCert, PrivateKey myKey, Listener listener) throws Exception {
         super(new InetSocketAddress(port));
-        this.context = context;
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.listener = listener;
-        this.myPublicKeyDer = myCert.getPublicKey().getEncoded();
 
-        SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-        setWebSocketFactory(new ClientAuthSSLFactory(sslContext));
+        SSLContext sslContext = LinkPinning.context(myCert, myKey, LinkPinning.presented());
+        setWebSocketFactory(new LinkTlsWsFactory(sslContext, pendingEngines, false));
         setReuseAddr(true);
+        // Each stick and button change is a tiny message; send it at once rather than batching it (Nagle).
+        setTcpNoDelay(true);
 
         this.gamepadDriver = new LinkUinputGamepad(context, (status, error) -> {
             if (this.listener != null) this.listener.onDriverStatusChanged(status, error);
@@ -136,6 +125,8 @@ public class LinkJoystickServer extends WebSocketServer {
     }
 
     private final Map<WebSocket, byte[]> peerKeysByConn = new ConcurrentHashMap<>();
+    // The guest code of each connection's TLS session, exported once the handshake is done (see LinkGuestCode).
+    private final Map<WebSocket, String> guestCodesByConn = new ConcurrentHashMap<>();
     // The one-time token from the QR a guest scanned, presented in the address it dialled (/?t=TOKEN).
     private final Map<WebSocket, String> guestTokens = new ConcurrentHashMap<>();
 
@@ -152,17 +143,19 @@ public class LinkJoystickServer extends WebSocketServer {
         SSLEngine engine = pendingEngines.remove(socketKey);
         if (engine != null) {
             try {
-                Certificate[] certs = engine.getSession().getPeerCertificates();
-                if (certs.length > 0) {
-                    peerKeysByConn.put(conn, certs[0].getPublicKey().getEncoded());
-                }
-            } catch (SSLPeerUnverifiedException ignored) {}
+                peerKeysByConn.put(conn, LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded());
+                String guestCode = LinkGuestCode.of(engine);
+                if (guestCode != null) guestCodesByConn.put(conn, guestCode);
+            } catch (SSLPeerUnverifiedException ignored) {
+                // No client certificate: this guest is identified by its PIN only.
+            }
         }
     }
 
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
         peerKeysByConn.remove(conn);
+        guestCodesByConn.remove(conn);
         guestTokens.remove(conn);
         if (conn.getRemoteSocketAddress() != null) pendingEngines.remove(conn.getRemoteSocketAddress().toString());
         String connId = connIds.remove(conn);
@@ -231,14 +224,25 @@ public class LinkJoystickServer extends WebSocketServer {
         }
 
         String deviceName = msg.optString("deviceName", "Phone Controller");
-        String pin = LinkVerification.computeCode(myPublicKeyDer, peerPublicKeyDer, "");
+        // A paired device's own "joystick" switch applies to it as a controller (core/joystick.rs).
+        LinkTrustStore.TrustedDevice trusted = LinkTrustStore.getInstance(context).findByPublicKey(peerPublicKeyDer);
+        if (trusted != null && !LinkDevicePermissions.check(context, trusted.deviceId, "joystick")) {
+            LinkQuiet.close(conn, 4007, "not allowed");
+            return;
+        }
+        if (trusted != null) pairedDeviceByAddress.put(remoteAddress, trusted.deviceId); else pairedDeviceByAddress.remove(remoteAddress);
+        String pin = guestCodesByConn.get(conn);
+        if (pin == null) {
+            conn.close(4002, "invalid certificate");
+            return;
+        }
 
         // A guest that presents a QR token must hold the one this tool issued. One without is an ordinary
         // guest and is asked about via the PIN.
         LinkPairingWindow.Admission admission = LinkGuestAccess.admit(getPort(), guestTokens.remove(conn));
         if (LinkGuestAccess.refuses(admission)) {
             if (admission == LinkPairingWindow.Admission.CONFLICT) LinkGuestAccess.reportConflict(deviceName);
-            try { conn.close(4007, "refused"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4007, "refused");
             return;
         }
         // The guest scanned the QR and verified this device, so there is no code for the user to compare.
@@ -247,7 +251,7 @@ public class LinkJoystickServer extends WebSocketServer {
         final String finalIp = remoteAddress;
         ScheduledFuture<?> timeout = scheduler.schedule(() -> {
             pendingGuests.remove(connId);
-            try { conn.close(4006, "confirmation timed out"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4006, "confirmation timed out");
         }, GUEST_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 
         pendingGuests.put(connId, new PendingGuest(conn, pin, timeout, finalIp, deviceName));
@@ -257,7 +261,9 @@ public class LinkJoystickServer extends WebSocketServer {
             pinMsg.put("type", "pin");
             pinMsg.put("code", pin);
             conn.send(pinMsg.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The guest may already have disconnected; its pending entry times out.
+        }
 
         if (listener != null) {
             listener.onGuestPinPending(connId, shownPin, finalIp, deviceName);
@@ -281,7 +287,7 @@ public class LinkJoystickServer extends WebSocketServer {
         }
 
         if (padIndex == -1) {
-            try { pending.conn.close(4008, "slots_full"); } catch (Exception ignored) {}
+            LinkQuiet.close(pending.conn, 4008, "slots_full");
             return false;
         }
 
@@ -294,7 +300,9 @@ public class LinkJoystickServer extends WebSocketServer {
             res.put("padIndex", padIndex);
             res.put("inputToken", inputToken);
             pending.conn.send(res.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The guest may already have disconnected; onClose frees its pad.
+        }
 
         if (listener != null) {
             listener.onControllerJoined(pending.remoteAddress, pending.deviceName, padIndex);
@@ -306,18 +314,19 @@ public class LinkJoystickServer extends WebSocketServer {
         PendingGuest pending = pendingGuests.remove(connId);
         if (pending == null) return;
         if (pending.timeoutFuture != null) pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4007, "rejected by host"); } catch (Exception ignored) {}
+        LinkQuiet.close(pending.conn, 4007, "rejected by host");
     }
 
     public void blockGuest(String connId) {
         PendingGuest pending = pendingGuests.remove(connId);
         if (pending == null) return;
         if (pending.timeoutFuture != null) pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4010, "blocked"); } catch (Exception ignored) {}
+        LinkQuiet.close(pending.conn, 4010, "blocked");
     }
 
     public void kickController(String ip, String reason) {
         AdmittedGuest guest = admittedGuests.remove(ip);
+        pairedDeviceByAddress.remove(ip);
         if (guest != null) {
             int pad = guest.padIndex;
             if (pad >= 0 && pad < MAX_JOYSTICK_PADS) {
@@ -325,16 +334,40 @@ public class LinkJoystickServer extends WebSocketServer {
                     allocatedPads[pad] = false;
                 }
             }
-            try { guest.conn.close(1000, reason != null ? reason : "removed by host"); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> guest.conn.close(1000, reason != null ? reason : "removed by host"));
             if (listener != null) listener.onControllerLeft(ip);
         }
     }
 
-    /** A UDP report counts only from an admitted controller's address carrying its token. */
+    // The paired device a controller at this address is, when it is one; see handleJoinGuest.
+    private final Map<String, String> pairedDeviceByAddress = new ConcurrentHashMap<>();
+
+    private boolean pairedSwitchAllows(String ip) {
+        String deviceId = pairedDeviceByAddress.get(ip);
+        return deviceId == null || LinkDevicePermissions.check(context, deviceId, "joystick");
+    }
+
+    /** Unplugs the controller of a paired device whose "joystick" switch is now off. */
+    public void revokeFor(String deviceId) {
+        for (String ip : new ArrayList<>(admittedGuests.keySet())) {
+            if (deviceId.equals(pairedDeviceByAddress.get(ip)) && !pairedSwitchAllows(ip)) kickController(ip, "not allowed");
+        }
+    }
+
+    /** A UDP report counts only from an admitted controller's address carrying its token, and for a
+     *  paired device only while its "joystick" switch is on. */
     public void handleUdpJoystickReport(String ip, String token, int lx, int ly, int rx, int ry, int lt, int rt, int buttons) {
         AdmittedGuest guest = admittedGuests.get(ip);
-        if (guest == null || !guest.inputToken.equals(token)) return;
+        if (guest == null || !guest.inputToken.equals(token) || !pairedSwitchAllows(ip)) return;
         gamepadDriver.reportState(guest.padIndex, lx, ly, rx, ry, lt, rt, buttons);
+    }
+
+    /** The input tokens of the controllers joined right now; the UDP relay accepts datagrams only
+     *  under these keys. */
+    public List<String> liveInputTokens() {
+        List<String> tokens = new ArrayList<>();
+        for (AdmittedGuest g : admittedGuests.values()) tokens.add(g.inputToken);
+        return tokens;
     }
 
     public List<ControllerInfo> getConnectedControllers() {

@@ -63,7 +63,9 @@ public class LinkSystemVolume {
                         sink.optBoolean("enabled", true)
                 ));
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // A malformed sink list leaves the entries parsed so far.
+        }
         return list;
     }
 
@@ -202,7 +204,9 @@ public class LinkSystemVolume {
                     try {
                         int direction = muted ? android.media.AudioManager.ADJUST_MUTE : android.media.AudioManager.ADJUST_UNMUTE;
                         audio.adjustStreamVolume(streamType, direction, 0);
-                    } catch (Exception ignored) {}
+                    } catch (Exception ignored) {
+                        // Some streams refuse mute on some devices; the volume stays as it was.
+                    }
                 }
             }
         } catch (Exception e) {

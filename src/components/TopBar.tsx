@@ -3,6 +3,8 @@ import Logo from './shared/Logo';
 import LocalDeviceCard from './shared/LocalDeviceCard';
 import { RotateCw } from 'lucide-react';
 import { IS_ANDROID, IS_TV } from '../utils/platform';
+import { t } from '../i18n';
+import './chrome/chrome.css';
 
 interface TopBarProps {
   deviceName?: string;
@@ -22,35 +24,17 @@ const TopBar: React.FC<TopBarProps> = ({
   onToggleSidebar,
 }) => {
   return (
-    <header
-      className="top-bar"
-      style={{
-        display: 'flex',
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        width: '100%',
-        flexShrink: 0,
-        boxSizing: 'border-box',
-      }}
-    >
+    <header className="top-bar">
       {/* Left: Sidebar Toggle + Brand Logo */}
-      <div
-        className="brand-group"
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          flexShrink: 0,
-          minWidth: 0,
-        }}
-      >
+      <div className="brand-group chr-brand-group">
         {onToggleSidebar && !isMobile && (
           <div className="sidebar-toggle-wrapper">
             <button
               type="button"
               onClick={onToggleSidebar}
-              title={isSidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-              aria-label="Toggle sidebar"
+              title={isSidebarCollapsed ? t('devices.expandSidebar') : t('devices.collapseSidebar')}
+              aria-label={isSidebarCollapsed ? t('devices.expandSidebar') : t('devices.collapseSidebar')}
+              aria-expanded={!isSidebarCollapsed}
               className="sidebar-toggle-btn"
             >
               <svg
@@ -62,6 +46,7 @@ const TopBar: React.FC<TopBarProps> = ({
                 strokeWidth="2"
                 strokeLinecap="round"
                 strokeLinejoin="round"
+                aria-hidden="true"
               >
                 {isSidebarCollapsed ? (
                   <>
@@ -81,17 +66,7 @@ const TopBar: React.FC<TopBarProps> = ({
           </div>
         )}
 
-        <div
-          className="brand"
-          style={{
-            margin: 0,
-            padding: 0,
-            paddingLeft: '4px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '8px',
-          }}
-        >
+        <div className="brand chr-brand">
           <Logo size={17} showText={true} />
         </div>
 
@@ -101,20 +76,20 @@ const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             className="tv-reload-btn"
-            aria-label="Reload"
-            title="Reload"
+            aria-label={t('common.reload')}
+            title={t('common.reload')}
             onClick={() => window.location.reload()}
           >
-            <RotateCw size={20} />
+            <RotateCw size={20} aria-hidden="true" />
           </button>
         )}
       </div>
 
       {/* Center Spacer */}
-      <div style={{ flex: 1, minWidth: '8px' }} />
+      <div className="chr-topbar-spacer" />
 
       {/* Local device identity on Right */}
-      <div className="topbar-device-card" style={{ display: 'flex', alignItems: 'center', flexShrink: 0, marginLeft: 'auto' }}>
+      <div className="topbar-device-card chr-topbar-device">
         <LocalDeviceCard
           deviceName={deviceName}
           ipAddress={ipAddress}

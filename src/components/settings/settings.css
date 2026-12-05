@@ -1,0 +1,570 @@
+/* The Settings page and its two dialogs (blocklist, software update). Classes are prefixed set-; these values
+   used to be inline styles.
+   Buttons: where one here draws its own background, border or colour, those declarations are !important
+   (a light-theme button rule that once outranked any class; the !important is harmless now). None of
+   them touches outline or box-shadow, so the TV focus ring (html.tv ... button:focus) is unaffected. */
+
+/* ---- rows ---- */
+
+.set-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.set-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+/* A control too wide to sit beside the text goes underneath at full width. */
+.set-row.set-row-below {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.set-row-text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* The title and description with a small button at the right end of the line. */
+.set-row-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.set-row-head > button {
+  flex-shrink: 0;
+}
+
+.set-row-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.set-row-desc {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.set-row-control {
+  flex-shrink: 0;
+}
+
+.set-block {
+  display: block;
+}
+
+.set-strong {
+  font-weight: 600;
+}
+
+.set-error {
+  font-size: 12px;
+  color: var(--danger-text);
+}
+
+/* The small secondary button used for the actions inside rows. */
+.set-btn {
+  padding: 7px 14px;
+  font-size: 12.5px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--border-color) !important;
+}
+
+.set-btn[aria-busy="true"] {
+  opacity: 0.7;
+}
+
+/* ---- segmented control (theme) ---- */
+
+.set-segmented {
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+  background: var(--input-bg);
+  box-sizing: border-box;
+}
+
+.set-segmented.set-segmented-fill {
+  width: 100%;
+}
+
+/* The id outranks index.css's #tab-settings .theme-toggle-btn and its light-theme and hover variants, which
+   would otherwise restyle these. */
+#tab-settings .set-seg-btn.theme-toggle-btn {
+  flex: none;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border-radius: 12px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+#tab-settings .set-segmented-fill .set-seg-btn.theme-toggle-btn {
+  flex: 1;
+}
+
+#tab-settings .set-seg-btn.theme-toggle-btn[aria-checked="true"] {
+  background: var(--accent-solid, #0077a8);
+  color: var(--btn-primary-text, #fff);
+}
+
+/* ---- Android permissions ---- */
+
+.set-perm-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.set-perm-why {
+  padding: 0;
+  margin-top: 2px;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  background: none !important;
+  border: none !important;
+  color: var(--text-muted) !important;
+}
+
+.set-perm-why-toggle {
+  color: var(--accent-color);
+}
+
+.switch-container.set-switch {
+  margin: 0;
+}
+
+.set-perm-reason {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--input-bg);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+/* ---- rename ---- */
+
+.set-rename {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.set-rename-input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.set-rename-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.set-rename-btn {
+  white-space: nowrap;
+  padding: 8px 16px;
+}
+
+.set-rename-btn.set-rename-cancel {
+  background: transparent !important;
+}
+
+.sel-root.set-select {
+  min-width: 210px;
+}
+
+/* ---- about ---- */
+
+.set-about-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.set-version {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--accent-solid) 15%, transparent);
+  color: var(--accent-color);
+  font-weight: 700;
+}
+
+.set-btn.set-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+}
+
+/* On a phone the button is just the icon. */
+.set-btn.set-check-compact {
+  padding: 0;
+  width: 36px;
+}
+
+.set-btn.set-check:disabled {
+  cursor: default;
+}
+
+/* Turns only while a check is in flight (the class comes off when it ends); reduced motion stops it
+   (index.css). */
+.set-spinning {
+  animation: spin 1s linear infinite;
+}
+
+.set-installed {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--active-dot);
+}
+
+/* ---- dialogs ---- */
+
+.modal-content.set-dialog {
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  max-height: 80vh;
+  text-align: left;
+  background: var(--modal-bg);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 25px 60px var(--modal-shadow);
+  padding: 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow: hidden;
+}
+
+.modal-content.set-dialog.set-dialog-wide {
+  width: 440px;
+  max-height: 85vh;
+}
+
+.set-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid var(--border-color);
+  padding-bottom: 12px;
+}
+
+.set-dialog-title {
+  font-size: 18px;
+  font-weight: 800;
+  margin: 0;
+}
+
+/* ---- blocklist ---- */
+
+.set-block-list {
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-right: 4px;
+}
+
+.set-block-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 0;
+  text-align: center;
+}
+
+.set-block-error-text {
+  font-size: 13px;
+  color: var(--danger-text);
+}
+
+.set-empty {
+  font-size: 13px;
+  color: var(--text-muted);
+  padding: 16px 0;
+  text-align: center;
+  line-height: 1.5;
+}
+
+.set-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border-color);
+}
+
+.set-entry-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.set-entry-icon {
+  color: var(--text-muted);
+}
+
+.set-min0 {
+  min-width: 0;
+}
+
+.set-entry-label {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.set-entry-kind {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.set-unblock {
+  padding: 4px 10px;
+  font-size: 11.5px;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--border-color) !important;
+}
+
+/* ---- software update ---- */
+
+.set-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.set-alert-text {
+  color: var(--danger-text);
+  font-size: 13px;
+}
+
+.set-muted-small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.set-update-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+}
+
+.set-update-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.set-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: rgba(16, 185, 129, 0.15);
+  color: var(--active-dot);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.set-badge.set-badge-lg {
+  width: 44px;
+  height: 44px;
+}
+
+.set-update-heading {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-color);
+}
+
+.set-notes {
+  background: var(--input-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  max-height: 140px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+}
+
+.set-package {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.set-status {
+  font-size: 12px;
+  color: var(--accent-color);
+}
+
+.set-status.set-status-error {
+  color: var(--danger-text);
+}
+
+.set-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.set-later {
+  flex: 1;
+  padding: 10px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 600;
+  background: transparent !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.set-primary {
+  padding: 10px;
+  border-radius: 10px;
+  cursor: pointer;
+  font-weight: 700;
+  background: var(--accent-solid) !important;
+  color: var(--btn-primary-text) !important;
+  border: none !important;
+}
+
+.set-primary.set-primary-wide {
+  flex: 1.4;
+}
+
+.set-primary.set-ok {
+  margin-top: 8px;
+  padding: 8px 20px;
+  font-weight: 600;
+}
+
+.set-uptodate {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  align-items: center;
+  padding: 16px 0;
+  text-align: center;
+}
+
+.set-latest-line {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+/* ---- groups (SettingsGroup): a label above one card of rows ---- */
+
+#tab-settings .card.set-group-card {
+  margin: 0;
+  padding: 6px 22px;
+}
+
+/* Rows divided by hairlines rather than spaced apart, so a group reads as one list. */
+#tab-settings .card.set-group-card > .set-stack {
+  gap: 0;
+}
+
+#tab-settings .card.set-group-card > .set-stack > * {
+  padding: 14px 0;
+}
+
+#tab-settings .card.set-group-card > .set-stack > * + * {
+  border-top: 1px solid var(--border-color);
+}
+
+#tab-settings .card.set-group-card > .set-stack > .set-error {
+  border-top: none;
+  padding-top: 0;
+}
+
+@media (max-width: 768px) {
+  #tab-settings .card.set-group-card {
+    padding: 4px 16px;
+  }
+}
+
+/* A little more air between groups than inside one. */
+#tab-settings .set-group + .set-group {
+  margin-top: 8px;
+}
+
+/* Accent colour: the hue slider (Reset sits on the title line). */
+.set-accent {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* The hue slider: a rainbow track at this theme's accent lightness, and a thumb in the chosen colour. Scoped
+   under .set-accent so it outranks the global input[type="range"] rules in index.css. */
+.set-accent input.set-accent-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  min-width: 200px;
+  height: 14px;
+  margin: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  background: linear-gradient(to right in oklch longer hue, oklch(0.76 0.14 0), oklch(0.76 0.14 359));
+}
+
+[data-theme="light"] .set-accent input.set-accent-slider {
+  background: linear-gradient(to right in oklch longer hue, oklch(0.62 0.14 0), oklch(0.62 0.14 359));
+}
+
+.set-accent input.set-accent-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  border: 3px solid var(--card-bg);
+  box-shadow: 0 0 0 1px var(--text-color);
+}
+
+.set-accent input.set-accent-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  border: 3px solid var(--card-bg);
+  box-shadow: 0 0 0 1px var(--text-color);
+}

@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 import android.content.Context;
 import android.util.Base64;
 import android.util.Log;
@@ -29,7 +33,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -42,7 +45,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
-public class LinkRemoteMicServer extends WebSocketServer {
+public class LinkRemoteMicServer extends LinkAudioRelayServer {
     private static final String TAG = "LinkRemoteMicServer";
     private static final byte CODEC_TAG_OPUS = 0x01;
     private static final int UDP_SEQ_BYTES = 4;
@@ -64,91 +67,22 @@ public class LinkRemoteMicServer extends WebSocketServer {
         void onError(String message);
     }
 
-    public static class ListenerInfo {
-        public final String id;
-        public final String label;
-        ListenerInfo(String id, String label) {
-            this.id = id;
-            this.label = label;
-        }
-    }
 
-    private static class RelayAudioFormat {
-        final int sampleRate;
-        final int channels;
-        final int bitsPerSample;
-        final boolean isFloat;
-        RelayAudioFormat(int sampleRate, int channels, int bitsPerSample, boolean isFloat) {
-            this.sampleRate = sampleRate;
-            this.channels = channels;
-            this.bitsPerSample = bitsPerSample;
-            this.isFloat = isFloat;
-        }
-    }
 
-    private static class PendingGuest {
-        final WebSocket conn;
-        final String pin;
-        final ScheduledFuture<?> timeoutFuture;
-        final String remoteAddress;
-        final String deviceName;
-        PendingGuest(WebSocket conn, String pin, ScheduledFuture<?> timeoutFuture, String remoteAddress, String deviceName) {
-            this.conn = conn;
-            this.pin = pin;
-            this.timeoutFuture = timeoutFuture;
-            this.remoteAddress = remoteAddress;
-            this.deviceName = deviceName;
-        }
-    }
 
-    private static class AdmittedListener {
-        final WebSocket conn;
-        final String deviceId;
-        final String label;
-        final String remoteAddress; // needed so a guest (no deviceId) can still be blocked, by IP
-        final byte[] sessionKey;
-        // Built once: a key spec per packet is a needless allocation at 100 packets a second.
-        final SecretKeySpec keySpec;
-        final AtomicInteger seq = new AtomicInteger(0);
-        volatile InetAddress udpAddress;
-        volatile int udpPort = -1;
-        AdmittedListener(WebSocket conn, String deviceId, String label, String remoteAddress, byte[] sessionKey) {
-            this.conn = conn;
-            this.deviceId = deviceId;
-            this.label = label;
-            this.remoteAddress = remoteAddress;
-            this.sessionKey = sessionKey;
-            this.keySpec = new SecretKeySpec(sessionKey, "AES");
-        }
-    }
 
     private final Context context;
     private final Listener listener;
-    private final ExecutorService executor = Executors.newCachedThreadPool();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-    private final byte[] myPublicKeyDer;
+    private final ExecutorService executor = LinkExecutors.newServerPool("link-remote-mic-server", 16);
+    private final ScheduledExecutorService scheduler = LinkExecutors.newScheduler("link-remote-mic-server-timer");
 
-    private final Map<String, PendingGuest> pendingGuests = new ConcurrentHashMap<>();
-    private final Map<String, AdmittedListener> admittedListeners = new ConcurrentHashMap<>();
-    // Token -> the device it was issued for, so admit() can label the listener by its name.
-    private static class TokenEntry {
-        final String deviceId;
-        final String deviceName;
-        TokenEntry(String deviceId, String deviceName) {
-            this.deviceId = deviceId;
-            this.deviceName = deviceName;
-        }
-    }
-    private final Map<String, TokenEntry> validTokens = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> connIds = new ConcurrentHashMap<>();
-    private final Map<String, SSLEngine> pendingEngines = new ConcurrentHashMap<>();
 
     private volatile RelayAudioFormat format = null;
-    private volatile boolean muted = false;
 
     private LinkRemoteMicCapture capture;
     private DatagramSocket udpSocket;
-    private Thread udpReceiveThread;
+    private LinkExecutors.Loop udpReceiveThread;
     private volatile boolean udpRunning = false;
     private final SecureRandom udpNonceRandom = new SecureRandom();
     // Reused because Cipher.getInstance() is costly at this packet rate. sendFrame() runs on both
@@ -161,21 +95,6 @@ public class LinkRemoteMicServer extends WebSocketServer {
     private byte[] opusFrame = new byte[0]; // one OPUS_FRAME_MS frame of 16-bit PCM being filled
     private int opusFill = 0;
 
-    private class ClientAuthSSLFactory extends DefaultSSLWebSocketServerFactory {
-        ClientAuthSSLFactory(SSLContext sslContext) {
-            super(sslContext);
-        }
-
-        @Override
-        public ByteChannel wrapChannel(SocketChannel channel, SelectionKey key) throws java.io.IOException {
-            SSLEngine engine = sslcontext.createSSLEngine();
-            engine.setUseClientMode(false);
-            engine.setWantClientAuth(true);
-            String key2 = channel.socket().getRemoteSocketAddress().toString();
-            pendingEngines.put(key2, engine);
-            return new org.java_websocket.SSLSocketChannel2(channel, engine, exec, key);
-        }
-    }
 
     // Applies the app-wide blocklist to the connecting IP and, for token joins, the device ID.
     public interface BlockChecker {
@@ -189,13 +108,15 @@ public class LinkRemoteMicServer extends WebSocketServer {
 
     public LinkRemoteMicServer(Context context, X509Certificate cert, PrivateKey key, int port, Listener listener, BlockChecker blockChecker) throws Exception {
         super(new InetSocketAddress(port));
-        this.context = context;
+        // Small audio frames: send each at once rather than batching them (Nagle), which adds delay.
+        setTcpNoDelay(true);
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.listener = listener;
         this.blockChecker = blockChecker;
-        this.myPublicKeyDer = cert.getPublicKey().getEncoded();
 
-        SSLContext sslContext = LinkTransport.buildSslContext(cert, key);
-        setWebSocketFactory(new ClientAuthSSLFactory(sslContext));
+        SSLContext sslContext = LinkPinning.context(cert, key, LinkPinning.presented());
+        setWebSocketFactory(new LinkTlsWsFactory(sslContext, pendingEngines, false));
         setConnectionLostTimeout(20);
         encryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
     }
@@ -218,80 +139,20 @@ public class LinkRemoteMicServer extends WebSocketServer {
         capture.start();
     }
 
-    /** Issues a one-time join token. deviceName is only used as the listener's display label. */
-    public String issueToken(String deviceId, String deviceName) {
-        byte[] randomBytes = new byte[16];
-        new SecureRandom().nextBytes(randomBytes);
-        StringBuilder sb = new StringBuilder();
-        for (byte b : randomBytes) sb.append(String.format("%02x", b));
-        String token = sb.toString();
-        validTokens.put(token, new TokenEntry(deviceId, deviceName));
-        return token;
-    }
 
-    public void acceptGuest(String connId) {
-        PendingGuest pending = pendingGuests.remove(connId);
-        if (pending == null) return;
-        pending.timeoutFuture.cancel(false);
-        admit(connId, pending.conn, pending.deviceName, null, pending.remoteAddress);
-    }
 
-    public void rejectGuest(String connId) {
-        PendingGuest pending = pendingGuests.remove(connId);
-        if (pending == null) return;
-        pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4007, "rejected by host"); } catch (Exception ignored) {}
-    }
 
-    public String getPendingGuestRemoteAddress(String connId) {
-        PendingGuest pending = pendingGuests.get(connId);
-        return pending != null ? pending.remoteAddress : null;
-    }
 
     public String getPendingGuestDeviceName(String connId) {
         PendingGuest pending = pendingGuests.get(connId);
         return pending != null ? pending.deviceName : null;
     }
 
-    public static class ListenerBlockInfo {
-        public final String deviceId;
-        public final String remoteAddress;
-        ListenerBlockInfo(String deviceId, String remoteAddress) {
-            this.deviceId = deviceId;
-            this.remoteAddress = remoteAddress;
-        }
-    }
 
-    public ListenerBlockInfo getListenerBlockInfo(String connId) {
-        AdmittedListener l = admittedListeners.get(connId);
-        return l != null ? new ListenerBlockInfo(l.deviceId, l.remoteAddress) : null;
-    }
 
-    public void setMuted(boolean muted) {
-        this.muted = muted;
-        try {
-            broadcastJson(new JSONObject().put("type", "hostMuted").put("muted", muted));
-        } catch (Exception ignored) {}
-    }
 
-    public boolean isMuted() {
-        return muted;
-    }
 
-    public List<ListenerInfo> listenersSnapshot() {
-        List<ListenerInfo> out = new ArrayList<>();
-        for (Map.Entry<String, AdmittedListener> e : admittedListeners.entrySet()) {
-            out.add(new ListenerInfo(e.getKey(), e.getValue().label));
-        }
-        return out;
-    }
 
-    /** Disconnects one listener; it is removed from admittedListeners in onClose(). */
-    public void kickListener(String connId) {
-        AdmittedListener l = admittedListeners.get(connId);
-        if (l == null) return;
-        try { l.conn.close(1000, "removed by host"); } catch (Exception ignored) {}
-    }
 
     private void onFormatKnown(RelayAudioFormat fmt) {
         this.format = fmt;
@@ -453,27 +314,28 @@ public class LinkRemoteMicServer extends WebSocketServer {
             wire.putInt(dest.seq.getAndIncrement());
             wire.put(nonce);
 
-            try {
-                socket.send(new DatagramPacket(data, data.length, dest.udpAddress, dest.udpPort));
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> socket.send(new DatagramPacket(data, data.length, dest.udpAddress, dest.udpPort)));
         }
     }
 
     private void startUdp() throws Exception {
         udpSocket = new DatagramSocket(new InetSocketAddress(LinkTransport.AUDIO_RELAY_UDP_PORT + 2)); // separate from Audio Relay's UDP port
-        try { udpSocket.setSendBufferSize(1 << 17); } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> udpSocket.setSendBufferSize(1 << 17));
         udpRunning = true;
-        udpReceiveThread = new Thread(() -> {
+        udpReceiveThread = LinkExecutors.startLoop("remote-mic-udp", () -> {
             byte[] buf = new byte[UDP_MAX_PACKET_BYTES];
             while (udpRunning) {
                 try {
                     DatagramPacket packet = new DatagramPacket(buf, buf.length);
                     udpSocket.receive(packet);
                     handleUdpMessage(packet.getAddress(), packet.getPort(), packet.getData(), packet.getLength());
-                } catch (Exception ignored) {}
+                } catch (Exception e) {
+                    // A closed socket fails every receive at once; stop instead of spinning on it.
+                    if (!udpRunning || udpSocket.isClosed()) break;
+                    Log.w(TAG, "UDP receive error", e);
+                }
             }
-        }, "remote-mic-udp");
-        udpReceiveThread.start();
+        });
     }
 
     private void handleUdpMessage(InetAddress remoteAddr, int remotePort, byte[] data, int length) {
@@ -487,10 +349,13 @@ public class LinkRemoteMicServer extends WebSocketServer {
                     break;
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // A malformed datagram is dropped; UDP is unauthenticated noise until it parses.
+        }
     }
 
-    private void admit(String connId, WebSocket conn, String label, String deviceId, String remoteAddress) {
+    @Override
+    void admit(String connId, WebSocket conn, String label, String deviceId, String remoteAddress) {
         byte[] sessionKey = new byte[32];
         new SecureRandom().nextBytes(sessionKey);
 
@@ -513,12 +378,14 @@ public class LinkRemoteMicServer extends WebSocketServer {
             listener.onListenerJoined(connId, label);
         } catch (Exception e) {
             admittedListeners.remove(connId);
-            try { conn.close(4008, "internal error admitting listener"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4008, "internal error admitting listener");
         }
     }
 
     // Per-connection context needed to resolve the join message, before admission.
     private final Map<WebSocket, byte[]> peerKeysByConn = new ConcurrentHashMap<>();
+    // The guest code of each connection's TLS session, exported once the handshake is done (see LinkGuestCode).
+    private final Map<WebSocket, String> guestCodesByConn = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> remoteAddrByConn = new ConcurrentHashMap<>();
 
     private final java.util.Map<WebSocket, String> guestTokens = new java.util.concurrent.ConcurrentHashMap<>();
@@ -530,7 +397,9 @@ public class LinkRemoteMicServer extends WebSocketServer {
         String remoteAddress = null;
         try {
             remoteAddress = conn.getRemoteSocketAddress().getAddress().getHostAddress();
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // No address (socket already closing): "unknown" is shown instead.
+        }
         if (remoteAddress != null && blockChecker.isBlocked(remoteAddress)) {
             conn.close(4010, "blocked");
             return;
@@ -541,9 +410,7 @@ public class LinkRemoteMicServer extends WebSocketServer {
         byte[] peerPublicKeyDer;
         try {
             if (engine == null) throw new SSLPeerUnverifiedException("no engine for connection");
-            Certificate[] chain = engine.getSession().getPeerCertificates();
-            if (chain.length == 0) throw new SSLPeerUnverifiedException("empty chain");
-            peerPublicKeyDer = chain[0].getPublicKey().getEncoded();
+            peerPublicKeyDer = LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded();
         } catch (SSLPeerUnverifiedException e) {
             conn.close(4001, "no client certificate presented");
             return;
@@ -555,12 +422,17 @@ public class LinkRemoteMicServer extends WebSocketServer {
         String connId = UUID.randomUUID().toString();
         connIds.put(conn, connId);
         peerKeysByConn.put(conn, peerPublicKeyDer);
+        String guestCode = LinkGuestCode.of(engine);
+        if (guestCode != null) guestCodesByConn.put(conn, guestCode);
         remoteAddrByConn.put(conn, remoteAddress);
     }
 
+
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        forgetEngine(conn);
         peerKeysByConn.remove(conn);
+        guestCodesByConn.remove(conn);
         remoteAddrByConn.remove(conn);
         guestTokens.remove(conn);
         String connId = connIds.remove(conn);
@@ -603,16 +475,18 @@ public class LinkRemoteMicServer extends WebSocketServer {
                 LinkPairingWindow.Admission admission = LinkGuestAccess.admit(getPort(), guestTokens.remove(conn));
                 if (LinkGuestAccess.refuses(admission)) {
                     if (admission == LinkPairingWindow.Admission.CONFLICT) LinkGuestAccess.reportConflict(deviceName);
-                    try { conn.close(4007, "refused"); } catch (Exception ignored) {}
+                    LinkQuiet.close(conn, 4007, "refused");
                     return;
                 }
-                String pin = LinkVerification.computeCode(myPublicKeyDer, peerPublicKeyDer, "");
+                String pin = guestCodesByConn.get(conn);
+                if (pin == null) {
+                    conn.close(4002, "invalid certificate");
+                    return;
+                }
                 String uiPin = admission == LinkPairingWindow.Admission.QR ? "" : pin;
                 ScheduledFuture<?> future = scheduler.schedule(() -> rejectGuest(connId), 30000, TimeUnit.MILLISECONDS);
                 pendingGuests.put(connId, new PendingGuest(conn, uiPin, future, remoteAddress, deviceName));
-                try {
-                    conn.send(new JSONObject().put("type", "pin").put("code", pin).toString());
-                } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "pin").put("code", pin).toString()));
                 listener.onGuestPinPending(connId, uiPin, remoteAddress, deviceName);
             } else if ("join-token".equals(type)) {
                 if (!admittedListeners.isEmpty()) {
@@ -630,14 +504,10 @@ public class LinkRemoteMicServer extends WebSocketServer {
                 }
             }
         } catch (Exception e) {
-            try { conn.close(4002, "malformed protocol message"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4002, "malformed protocol message");
         }
     }
 
-    @Override
-    public void onError(WebSocket conn, Exception ex) {
-        listener.onError("Remote mic server socket error: " + ex.getMessage());
-    }
 
     @Override
     public void onStart() {
@@ -648,10 +518,11 @@ public class LinkRemoteMicServer extends WebSocketServer {
         }
     }
 
-    private void broadcastJson(JSONObject obj) throws Exception {
+    @Override
+    void broadcastJson(JSONObject obj) throws Exception {
         String payload = obj.toString();
         for (AdmittedListener l : admittedListeners.values()) {
-            try { l.conn.send(payload); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> l.conn.send(payload));
         }
     }
 
@@ -660,7 +531,7 @@ public class LinkRemoteMicServer extends WebSocketServer {
         super.stop();
         udpRunning = false;
         if (udpSocket != null) {
-            try { udpSocket.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(udpSocket);
         }
         if (capture != null) {
             capture.stop();
@@ -672,5 +543,12 @@ public class LinkRemoteMicServer extends WebSocketServer {
         }
         scheduler.shutdown();
         executor.shutdown();
+    }
+
+    @Override
+    public void onError(WebSocket conn, Exception ex) {
+        forgetEngine(conn);
+        Log.e(TAG, "Audio Relay host server error", ex);
+        listener.onError(ex != null ? ex.getMessage() : "Unknown server error");
     }
 }

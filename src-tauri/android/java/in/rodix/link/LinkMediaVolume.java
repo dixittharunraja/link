@@ -1,36 +1,31 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+
 import app.tauri.plugin.JSObject;
 
 // Media and volume: this phone's media sessions (MPRIS) and stream volumes pushed to paired
 // devices when they change, and a peer's players and volumes controlled from here.
 final class LinkMediaVolume extends LinkFeature {
-    LinkMediaVolume(LinkPlugin plugin) {
-        super(plugin);
+    LinkMediaVolume(LinkCore core) {
+        super(core);
     }
 
     @Override
-    void registerPackets(java.util.Map<String, LinkPlugin.PacketHandler> handlers) {
+    void registerPackets(java.util.Map<String, LinkCore.PacketHandler> handlers) {
         handlers.put(LinkSystemVolume.PACKET_TYPE_SYSTEMVOLUME, this::handleSystemVolumePacket);
         handlers.put(LinkSystemVolume.PACKET_TYPE_SYSTEMVOLUME_REQUEST, this::handleSystemVolumeRequestPacket);
         handlers.put(LinkMpris.PACKET_TYPE_MPRIS, this::handleMprisStatePacket);
         handlers.put(LinkMpris.PACKET_TYPE_MPRIS_REQUEST, this::handleMprisRequestPacket);
     }
 
-    /** Part of LinkPlugin.releaseSystemHooks(): drops pending media reads and the session callbacks. */
-    void release() {
-        mprisHandler.removeCallbacksAndMessages(null);
-        // Runs on the worker thread (which owns the media callbacks) before it quits.
-        mprisHandler.post(this::stopWatchingMediaSessions);
-    }
-
     private String lastMprisState = null; // last broadcast state, to skip unchanged reads
     // Media state is pushed when a player reports a change (watchMediaSessions), not polled. All of
     // it runs on the worker thread.
-    private final android.os.Handler mprisHandler = new android.os.Handler(plugin.workerThread.getLooper());
+    private final android.os.Handler mprisHandler = new android.os.Handler(core.workerThread.getLooper());
     private static final long MPRIS_SETTLE_MS = 300;
     private final Runnable mprisBroadcastRunnable = () -> {
-        if (plugin.deviceManager != null && !plugin.deviceManager.trustedConnectedDeviceIds().isEmpty()) {
+        if (core.deviceManager != null && !core.deviceManager.trustedConnectedDeviceIds().isEmpty()) {
             broadcastMprisState();
         }
     };
@@ -70,7 +65,7 @@ final class LinkMediaVolume extends LinkFeature {
 
     private void trackMediaControllers(java.util.List<android.media.session.MediaController> controllers) {
         for (android.util.Pair<android.media.session.MediaController, android.media.session.MediaController.Callback> pair : mediaControllerCallbacks) {
-            try { pair.first.unregisterCallback(pair.second); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> pair.first.unregisterCallback(pair.second));
         }
         mediaControllerCallbacks.clear();
         if (controllers == null) return;
@@ -104,20 +99,11 @@ final class LinkMediaVolume extends LinkFeature {
             try {
                 controller.registerCallback(callback, mprisHandler);
                 mediaControllerCallbacks.add(new android.util.Pair<>(controller, callback));
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                // That player's changes then reach peers only on the next full refresh.
+                android.util.Log.w(TAG, "Could not watch a media session", e);
+            }
         }
-    }
-
-    private void stopWatchingMediaSessions() {
-        if (mediaSessionsListener != null) {
-            try {
-                android.media.session.MediaSessionManager manager =
-                    (android.media.session.MediaSessionManager) getContext().getSystemService(android.content.Context.MEDIA_SESSION_SERVICE);
-                if (manager != null) manager.removeOnActiveSessionsChangedListener(mediaSessionsListener);
-            } catch (Exception ignored) {}
-            mediaSessionsListener = null;
-        }
-        trackMediaControllers(null);
     }
 
     // VOLUME_CHANGED_ACTION fires for every stream on each step of a volume key or slider, so the
@@ -127,7 +113,7 @@ final class LinkMediaVolume extends LinkFeature {
     private String lastVolumeState = null;
     private final Runnable volumeBroadcastRunnable = () -> {
         volumeBroadcastPending.set(false);
-        if (plugin.deviceManager == null || plugin.deviceManager.trustedConnectedDeviceIds().isEmpty()) return;
+        if (core.deviceManager == null || core.deviceManager.trustedConnectedDeviceIds().isEmpty()) return;
         android.media.AudioManager audio = (android.media.AudioManager) getContext().getSystemService(android.content.Context.AUDIO_SERVICE);
         LinkPacket np = LinkSystemVolume.createLocalSinksPacket(audio);
         String state = np.body.toString();
@@ -137,7 +123,7 @@ final class LinkMediaVolume extends LinkFeature {
     };
 
     private void broadcastMprisState() {
-        if (plugin.deviceManager == null) return;
+        if (core.deviceManager == null) return;
         LinkPacket packet = LinkMpris.createLocalStatePacket(getContext());
         // The playback position moves every second and no screen shows it, so it is left out of the comparison;
         // otherwise the whole state would be sent again every poll while something plays.
@@ -162,12 +148,12 @@ final class LinkMediaVolume extends LinkFeature {
                 if ("android.media.VOLUME_CHANGED_ACTION".equals(intent.getAction())
                         && volumeBroadcastPending.compareAndSet(false, true)) {
                     // At most one read per VOLUME_THROTTLE_MS; see volumeBroadcastRunnable.
-                    plugin.telephonyHandler.postDelayed(volumeBroadcastRunnable, VOLUME_THROTTLE_MS);
+                    core.telephonyHandler.postDelayed(volumeBroadcastRunnable, VOLUME_THROTTLE_MS);
                 }
             }
         };
         android.content.IntentFilter volumeFilter = new android.content.IntentFilter("android.media.VOLUME_CHANGED_ACTION");
-        plugin.registerSystemReceiver(volumeReceiver, volumeFilter, 0);
+        core.registerSystemReceiver(volumeReceiver, volumeFilter, 0);
     }
 
     private void handleSystemVolumePacket(String deviceId, LinkPacket packet) {
@@ -183,8 +169,11 @@ final class LinkMediaVolume extends LinkFeature {
                 obj.put("description", sink.description);
                 obj.put("volume", sink.volume);
                 obj.put("muted", sink.muted);
+                obj.put("maxVolume", sink.maxVolume);
                 arr.put(obj);
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // A sink that cannot be serialised is left out of the list.
+            }
         }
         data.put("sinks", arr);
         notifyListeners("systemVolumeReceived", data);
@@ -197,7 +186,7 @@ final class LinkMediaVolume extends LinkFeature {
         }
         android.media.AudioManager audio = (android.media.AudioManager) getContext().getSystemService(android.content.Context.AUDIO_SERVICE);
         LinkSystemVolume.handleLocalVolumeRequest(packet, audio);
-        plugin.deviceManager.sendTo(deviceId, LinkSystemVolume.createLocalSinksPacket(audio));
+        core.deviceManager.sendTo(deviceId, LinkSystemVolume.createLocalSinksPacket(audio));
     }
 
     private void handleMprisStatePacket(String deviceId, LinkPacket packet) {
@@ -227,7 +216,7 @@ final class LinkMediaVolume extends LinkFeature {
         String deviceId = call.getString("deviceId");
         String sinkName = call.getString("name", "default");
         int volume = call.getInt("volume", 0);
-        plugin.deviceManager.sendTo(deviceId, LinkSystemVolume.createSetVolumePacket(sinkName, volume));
+        core.deviceManager.sendTo(deviceId, LinkSystemVolume.createSetVolumePacket(sinkName, volume));
         call.resolve();
     }
 
@@ -236,7 +225,7 @@ final class LinkMediaVolume extends LinkFeature {
         String deviceId = call.getString("deviceId");
         String sinkName = call.getString("name", "default");
         boolean muted = call.getBoolean("muted", false);
-        plugin.deviceManager.sendTo(deviceId, LinkSystemVolume.createSetMutePacket(sinkName, muted));
+        core.deviceManager.sendTo(deviceId, LinkSystemVolume.createSetMutePacket(sinkName, muted));
         call.resolve();
     }
 
@@ -245,7 +234,7 @@ final class LinkMediaVolume extends LinkFeature {
         String deviceId = call.getString("deviceId");
         String player = call.getString("player", "Global Media Control");
         String action = call.getString("action");
-        plugin.deviceManager.sendTo(deviceId, LinkMpris.createActionPacket(player, action));
+        core.deviceManager.sendTo(deviceId, LinkMpris.createActionPacket(player, action));
         call.resolve();
     }
 }

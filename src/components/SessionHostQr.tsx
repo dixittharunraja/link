@@ -1,4 +1,8 @@
 import React from 'react';
+import { t } from '../i18n';
+import { HostQrImage } from './remoteView/HostQrImage';
+import '../i18n/en/remote';
+import './remoteView/guest.css';
 
 interface SessionHostQrProps {
   qrDataUrl: string | null;
@@ -7,29 +11,22 @@ interface SessionHostQrProps {
   subtitle: string;
 }
 
+/** A hosting tool's QR code with this device's address under it, for guests to scan or type. */
 export const SessionHostQr: React.FC<SessionHostQrProps> = ({
   qrDataUrl,
   ipAddress,
   altText,
   subtitle,
-}) => {
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '20px' }}>
-      {qrDataUrl ? (
-        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
-          <div style={{ background: '#fff', padding: '8px', borderRadius: '8px', boxShadow: '0 4px 12px rgba(0,0,0,0.1)' }}>
-            <img src={qrDataUrl} alt={altText} style={{ display: 'block', width: '140px', height: '140px', imageRendering: 'pixelated' }} />
-          </div>
-          <div style={{ fontSize: '14px', fontWeight: 700, fontFamily: 'monospace', color: 'var(--text-color)' }}>
-            {ipAddress || 'unknown'}
-          </div>
-          <div style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'center' }}>
-            {subtitle}
-          </div>
-        </div>
-      ) : (
-        <div style={{ width: '140px', height: '140px', background: 'rgba(0,0,0,0.05)', borderRadius: '8px' }} />
-      )}
-    </div>
-  );
-};
+}) => (
+  <div className="qr-session">
+    {qrDataUrl ? (
+      <div className="qr-session-body">
+        <HostQrImage dataUrl={qrDataUrl} alt={altText} large />
+        <div className="qr-session-address">{ipAddress || t('remote.addressUnknown')}</div>
+        <div className="qr-session-subtitle">{subtitle}</div>
+      </div>
+    ) : (
+      <HostQrImage dataUrl={null} alt={altText} large />
+    )}
+  </div>
+);

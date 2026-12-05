@@ -4,12 +4,12 @@
 //   npm run doctor          check that this machine can build (prints exactly what is missing)
 //   npm run build:windows   build the drive driver (when its sources changed) and the Windows installer
 //   npm run build:android   build the signed Android APKs (phone and TV)
-//   npm run build:all       both
 //   npm run clean           delete build output (add --deep to also delete the Rust build cache)
 //
 // The outputs stay where Tauri and Gradle put them (printed at the end).
 //
 //   node scripts/build.mjs <doctor|driver|windows|android|all|clean> [--deep] [--dry-run]
+//   node scripts/build.mjs android --phone    only the phone APK (--tv: only the TV APK)
 //
 // It also fixes the two things that usually break a first build: it puts Cargo and CMake on PATH when they
 // are installed but missing from it, and it sets CMAKE_POLICY_VERSION_MINIMUM so CMake 4 can build Opus.
@@ -148,7 +148,7 @@ function checks(target) {
     add('Rust target aarch64-linux-android', targets.includes('aarch64-linux-android'), 'Run: rustup target add aarch64-linux-android', ['android']);
     add('Rust target armv7-linux-androideabi (TV APK)', targets.includes('armv7-linux-androideabi'), 'Run: rustup target add armv7-linux-androideabi', ['android']);
     if (isWindows) add('Windows Developer Mode (symbolic links)', canCreateSymlink(), 'Settings > System > For developers > Developer Mode', ['android']);
-    add('Android signing key', signingKeyExists(), 'Run: npm run signing:create   (then back up the key file and its password)', ['android']);
+    add('Android signing key', signingKeyExists(), 'Run: node scripts/signing-key.mjs   (then back up the key file and its password)', ['android']);
   }
   return list;
 }
@@ -283,8 +283,12 @@ function buildAndroid() {
   // Tauri links each target's library into jniLibs/<abi> and leaves it there, and Gradle packs whatever it
   // finds. Without clearing it, the phone APK would also carry the 32-bit library from an earlier TV build.
   const jniLibs = path.join(androidProject, 'app', 'src', 'main', 'jniLibs');
+  // The phone's Web Portal page is generated from the desktop's, so the APK always matches it.
+  if (run('node', [path.join(root, 'scripts', 'gen-phone-portal-page.mjs')]).status !== 0) return false;
   fs.mkdirSync(apkOutDir, { recursive: true });
-  for (const apk of androidApks) {
+  // --phone or --tv builds just that APK (quicker while testing); neither builds both.
+  const only = flags.has('--phone') ? 'link.apk' : flags.has('--tv') ? 'link-tv.apk' : null;
+  for (const apk of androidApks.filter((a) => !only || a.file === only)) {
     console.log(`\n== ${apk.label}: ${apk.targets.join(' + ')} ==\n`);
     fs.rmSync(jniLibs, { recursive: true, force: true });
     fs.rmSync(built, { force: true });
@@ -333,6 +337,7 @@ function usage() {
   vcam                       build the Windows 11 virtual camera (native/link-vcam) into vendor/
   windows                    build the drive driver, the virtual camera and the Windows installer
   android                    build the Android APKs: link.apk (phone) and link-tv.apk (TV, also 32-bit)
+    --phone / --tv           build only that one (quicker while testing)
   all                        build both
   clean [--deep] [--dry-run] delete build output
 `);

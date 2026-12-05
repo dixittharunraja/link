@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { link } from '../bridge/link';
 
 type LandscapeOrientationType = 'landscape-primary' | 'landscape-secondary';
 
@@ -108,11 +109,12 @@ export function useLandscapeOrientation(landscape: boolean = true): LandscapeOri
     }
     window.addEventListener('orientationchange', updateOrientation);
     window.addEventListener('devicemotion', handleDeviceMotion);
-    const linkApi = (window as any).link;
-    linkApi?.setImmersiveMode?.(true);
+    const linkApi = link;
+    // Cosmetic: without it the system bars just stay visible over the overlay.
+    linkApi.setImmersiveMode(true).catch(() => {});
 
     return () => {
-      linkApi?.setImmersiveMode?.(false);
+      linkApi.setImmersiveMode(false).catch(() => {});
       if (window.screen?.orientation) {
         window.screen.orientation.removeEventListener('change', updateOrientation);
       }

@@ -1,0 +1,135 @@
+/* The input-guest tools' host/join layouts (InputGuestParts, RemoteControlGuestTab, ExtendScreenTab) and
+   the session QR code (SessionHostQr). Class prefixes: ig- and qr-. */
+
+.ig-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 8px 0;
+  width: 100%;
+}
+.ig-guest-slot {
+  width: 100%;
+  margin-bottom: 4px;
+}
+
+.ig-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.ig-hint.ig-hint--13 {
+  font-size: 13px;
+}
+.ig-col-title {
+  font-weight: 600;
+  color: var(--text-color);
+  font-size: 14px;
+}
+.ig-error {
+  color: var(--danger-text);
+  font-size: 12px;
+}
+.ig-error--wrap {
+  overflow-wrap: anywhere;
+}
+
+.ig-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ig-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 12px 16px;
+  box-sizing: border-box;
+}
+.ig-col--connect {
+  gap: 10px;
+}
+.ig-col--host {
+  align-items: center;
+}
+.ig-col--host .ig-col-title {
+  margin-bottom: 8px;
+}
+.ig-col--host .ig-hint {
+  text-align: center;
+  margin-bottom: 12px;
+}
+.ig-join-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  margin-top: 6px;
+}
+.ig-address {
+  font-size: 13.5px;
+  font-weight: 700;
+  font-family: monospace;
+  color: var(--text-color);
+  margin-top: 8px;
+}
+
+.ig-slot {
+  width: 100%;
+}
+.ig-waiting {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 12px 0;
+}
+
+/* A host's QR code on its white card, or a grey square until it is drawn. */
+.qr-frame {
+  background: #fff;
+  padding: 8px;
+  border-radius: 12px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+}
+.qr-img {
+  display: block;
+  width: 130px;
+  height: 130px;
+  image-rendering: pixelated;
+}
+.qr-placeholder {
+  width: 130px;
+  height: 130px;
+  background: rgba(0, 0, 0, 0.05);
+  border-radius: 12px;
+}
+.qr-img.qr--large,
+.qr-placeholder.qr--large {
+  width: 140px;
+  height: 140px;
+}
+
+.qr-session {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+.qr-session-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+.qr-session-address {
+  font-size: 14px;
+  font-weight: 700;
+  font-family: monospace;
+  color: var(--text-color);
+}
+.qr-session-subtitle {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+}

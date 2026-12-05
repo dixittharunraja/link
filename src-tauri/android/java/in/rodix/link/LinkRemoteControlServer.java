@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+
 import android.content.Context;
 import android.media.projection.MediaProjection;
 import android.util.DisplayMetrics;
@@ -102,6 +104,24 @@ public class LinkRemoteControlServer {
         return new int[] { metrics.widthPixels, metrics.heightPixels };
     }
 
+    // Local tests only (see runningForTests): no capture, no context.
+    private LinkRemoteControlServer(String targetDeviceId, boolean cameraMode) {
+        this.context = null;
+        this.projection = null;
+        this.targetDeviceId = targetDeviceId;
+        this.deviceManager = null;
+        this.cameraMode = cameraMode;
+        this.frontCamera = false;
+    }
+
+    /** Local tests only: a server that reports a running session with targetDeviceId and captures
+     *  nothing, so the dispatch tests can check what input a live session lets through. */
+    static LinkRemoteControlServer runningForTests(String targetDeviceId, boolean cameraMode) {
+        LinkRemoteControlServer server = new LinkRemoteControlServer(targetDeviceId, cameraMode);
+        server.isRunning = true;
+        return server;
+    }
+
     /** Camera mode: streams this phone's camera to {@code targetDeviceId}. */
     public LinkRemoteControlServer(Context context, String targetDeviceId, LinkDeviceManager deviceManager, boolean frontCamera) {
         this.context = context;
@@ -110,8 +130,27 @@ public class LinkRemoteControlServer {
         this.deviceManager = deviceManager;
         this.cameraMode = true;
         this.frontCamera = frontCamera;
-        this.width = 1920;
-        this.height = 1080;
+        // Standard until the viewer asks for more (applyCameraQuality).
+        this.width = 1280;
+        this.height = 720;
+    }
+
+    /** The camera's quality level, as the viewer last asked for it: "high", "standard" or "away". */
+    private volatile String cameraQuality = "standard";
+
+    /** Sends only as much picture as the viewer uses (core/camera_rx.rs Quality): 1080p when a program
+     *  on the PC reads its virtual webcam, 720p for a preview, and a low ceiling through Tailscale. The
+     *  capture size and bitrate change in place, without a new connection. */
+    private void applyCameraQuality(String level) {
+        if (!cameraMode || cameraQuality.equals(level)) return;
+        if (!"high".equals(level) && !"standard".equals(level) && !"away".equals(level)) return;
+        cameraQuality = level;
+        boolean high = "high".equals(level);
+        width = high ? 1920 : 1280;
+        height = high ? 1080 : 720;
+        Log.i(TAG, "Camera quality " + level + ": " + width + "x" + height);
+        if (cameraCapturer != null) cameraCapturer.changeCaptureFormat(width, height, 30);
+        tuneVideoSender();
     }
 
     /** One physical or logical camera on this phone. */
@@ -219,14 +258,27 @@ public class LinkRemoteControlServer {
     /** A stream starts WebRTC's bandwidth estimate far too low and ramps up slowly, which shows up as
      *  blocky video for the first seconds and again whenever the link hiccups. A start rate, a floor
      *  and a ceiling suited to what is sent keep it sharp; losing frames is preferred to losing
-     *  detail. A 720p30 camera looks right within about 4 Mbps. A phone screen is mostly still
-     *  text and UI, which the hardware encoder sends in very little, but scrolling and video need
-     *  room, so it starts at 4 Mbps and may use up to 10. */
+     *  detail. Camera video changes in every frame (sensor noise, a hand that moves), so the
+     *  hardware encoder needs about 5 Mbps for clean 1080p and 2.5 for 720p; the rate follows the
+     *  quality the viewer asked for (applyCameraQuality). The PC's native camera receiver sends no
+     *  bandwidth estimate, so the start rate is roughly what it gets, and the ceiling keeps it from
+     *  spending more. A phone screen is mostly still text and UI, which the hardware encoder sends
+     *  in very little, but scrolling and video need room, so it starts at 4 Mbps and may use up
+     *  to 10. */
     private void tuneVideoSender() {
         if (peerConnection == null) return;
-        int min = 1_000_000;
-        int start = cameraMode ? 2_000_000 : 4_000_000;
-        int max = cameraMode ? 4_000_000 : 10_000_000;
+        int min;
+        int start;
+        int max;
+        if (!cameraMode) {
+            min = 1_000_000; start = 4_000_000; max = 10_000_000;
+        } else if ("high".equals(cameraQuality)) {
+            min = 2_000_000; start = 5_000_000; max = 8_000_000;
+        } else if ("away".equals(cameraQuality)) {
+            min = 500_000; start = 1_500_000; max = 2_500_000;
+        } else {
+            min = 1_000_000; start = 2_500_000; max = 3_000_000;
+        }
         try {
             peerConnection.setBitrate(min, start, max);
         } catch (Exception e) {
@@ -243,7 +295,11 @@ public class LinkRemoteControlServer {
                     // that is still sends no frames anyway.
                     encoding.maxFramerate = 30;
                 }
-                params.degradationPreference = org.webrtc.RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
+                // Text on a screen must stay readable, so it drops frames rather than size. A camera
+                // squeezed by a slow link looks better smaller than blocky, so it may give up some of each.
+                params.degradationPreference = cameraMode
+                    ? org.webrtc.RtpParameters.DegradationPreference.BALANCED
+                    : org.webrtc.RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION;
                 sender.setParameters(params);
             }
         } catch (Exception e) {
@@ -255,9 +311,7 @@ public class LinkRemoteControlServer {
      *  last frame, "ended" (the host removed it) tells it to give up. */
     private void notifyStopped(String reason) {
         if (deviceManager == null || targetDeviceId == null) return;
-        try {
-            deviceManager.sendTo(targetDeviceId, new LinkPacket("link.remotecontrol.signal", new org.json.JSONObject().put("type", reason)));
-        } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> deviceManager.sendTo(targetDeviceId, new LinkPacket("link.remotecontrol.signal", new org.json.JSONObject().put("type", reason))));
     }
 
     // One WebRTC factory and GL context for every session in this process, made on first use and
@@ -272,7 +326,7 @@ public class LinkRemoteControlServer {
         return sharedEglBase;
     }
 
-    private static synchronized PeerConnectionFactory sharedFactory(Context context) {
+    static synchronized PeerConnectionFactory sharedFactory(Context context) {
         if (sharedFactory == null) {
             PeerConnectionFactory.initialize(
                 PeerConnectionFactory.InitializationOptions.builder(context.getApplicationContext())
@@ -292,6 +346,14 @@ public class LinkRemoteControlServer {
         return sharedFactory;
     }
 
+    // The foreground-service type this stream holds (LinkForegroundService.beginUse), released once in stop().
+    private int heldForegroundType;
+
+    /** Hands this server a type its caller began, so stop() ends it. */
+    void holdForegroundType(int type) {
+        heldForegroundType = type;
+    }
+
     public void start() {
         // The user can end sharing from the system's own indicator, which only reaches us here.
         if (projection != null) projection.registerCallback(new MediaProjection.Callback() {
@@ -302,6 +364,7 @@ public class LinkRemoteControlServer {
         }, new android.os.Handler(android.os.Looper.getMainLooper()));
         if (isRunning) return;
         isRunning = true;
+        LinkSessions.begin(targetDeviceId, cameraMode ? LinkSessions.Kind.CAMERA : LinkSessions.Kind.REMOTE_CONTROL);
 
         try {
             eglBase = sharedEglBase();
@@ -342,13 +405,18 @@ public class LinkRemoteControlServer {
             try {
                 peerConnection.close();
                 peerConnection.dispose();
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // The old connection may already be torn down; a fresh one is created below.
+            }
             peerConnection = null;
         }
 
-        // No STUN/TURN server: both devices are on the same network, so host candidates suffice,
-        // and a public server would only learn that a session is starting.
+        // No STUN/TURN server on the same network: host candidates suffice, and a public server would
+        // only learn that a session is starting. A viewer reached over the internet gets STUN.
         List<PeerConnection.IceServer> iceServers = new ArrayList<>();
+        if (deviceManager != null && LinkInternet.isTunnelAddr(deviceManager.remoteAddressOf(targetDeviceId))) {
+            iceServers.add(PeerConnection.IceServer.builder(LinkInternet.STUN).createIceServer());
+        }
 
         PeerConnection.RTCConfiguration rtcConfig = new PeerConnection.RTCConfiguration(iceServers);
         rtcConfig.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
@@ -450,6 +518,10 @@ public class LinkRemoteControlServer {
                 }
                 return;
             }
+            if ("camera_quality".equals(type)) {
+                applyCameraQuality(signal.optString("level"));
+                return;
+            }
             if ("switch-camera".equals(type)) {
                 if (cameraCapturer != null) cameraCapturer.switchCamera(null);
                 return;
@@ -495,6 +567,11 @@ public class LinkRemoteControlServer {
         return targetDeviceId;
     }
 
+    /** True when streaming the camera rather than the screen; the two are gated by different permissions. */
+    public boolean isCameraMode() {
+        return cameraMode;
+    }
+
     public boolean isRunning() {
         return isRunning;
     }
@@ -506,36 +583,42 @@ public class LinkRemoteControlServer {
     public void stop(String reason) {
         boolean wasRunning = isRunning;
         isRunning = false;
-        if (wasRunning) notifyStopped(reason);
+        if (wasRunning) {
+            notifyStopped(reason);
+            LinkSessions.end(targetDeviceId, cameraMode ? LinkSessions.Kind.CAMERA : LinkSessions.Kind.REMOTE_CONTROL);
+        }
+        int type = heldForegroundType;
+        heldForegroundType = 0;
+        if (type != 0) LinkForegroundService.endUse(type);
         try {
             if (cameraCapturer != null) {
-                try { cameraCapturer.stopCapture(); } catch (Exception ignored) {}
-                try { cameraCapturer.dispose(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> cameraCapturer.stopCapture());
+                LinkQuiet.bestEffort(() -> cameraCapturer.dispose());
                 cameraCapturer = null;
             }
             if (screenCapturer != null) {
-                try { screenCapturer.stopCapture(); } catch (Exception ignored) {}
-                try { screenCapturer.dispose(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> screenCapturer.stopCapture());
+                LinkQuiet.bestEffort(() -> screenCapturer.dispose());
                 screenCapturer = null;
             }
             if (videoSource != null) {
-                try { videoSource.dispose(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> videoSource.dispose());
                 videoSource = null;
             }
             if (surfaceTextureHelper != null) {
-                try { surfaceTextureHelper.dispose(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> surfaceTextureHelper.dispose());
                 surfaceTextureHelper = null;
             }
             if (peerConnection != null) {
-                try { peerConnection.close(); } catch (Exception ignored) {}
-                try { peerConnection.dispose(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> peerConnection.close());
+                LinkQuiet.bestEffort(() -> peerConnection.dispose());
                 peerConnection = null;
             }
             // The factory and GL context are shared and kept for the next session (see sharedFactory).
             peerConnectionFactory = null;
             eglBase = null;
             if (projection != null) {
-                try { projection.stop(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> projection.stop());
             }
         } catch (Exception e) {
             Log.e(TAG, "Error stopping WebRTC stream", e);

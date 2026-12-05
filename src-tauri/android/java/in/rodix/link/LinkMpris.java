@@ -67,7 +67,7 @@ public class LinkMpris {
         int lastDot = pkg.lastIndexOf('.');
         if (lastDot != -1 && lastDot < pkg.length() - 1) {
             String name = pkg.substring(lastDot + 1);
-            return name.substring(0, 1).toUpperCase() + name.substring(1);
+            return name.substring(0, 1).toUpperCase(java.util.Locale.ROOT) + name.substring(1);
         }
         return pkg;
     }

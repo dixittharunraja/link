@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.security.LinkPolicy;
+
 import android.app.Notification;
 import android.service.notification.StatusBarNotification;
 import org.json.JSONObject;
@@ -21,7 +23,9 @@ public class LinkNotification {
         try {
             android.content.pm.PackageManager pm = context.getPackageManager();
             label = pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString();
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // Uninstalled or hidden package: fall back to the package name.
+        }
         labelCache.put(packageName, label);
         return label;
     }
@@ -88,7 +92,62 @@ public class LinkNotification {
             return false;
         }
 
-        return true;
+        // A notification its app (or the user) marked secret is not even shown on the lock screen;
+        // it does not leave the phone either.
+        return LinkPolicy.notificationMirrorMode(notification.visibility, userVisibilityOverride(sbn)) != LinkPolicy.MIRROR_SKIP;
+    }
+
+    /** The lock-screen visibility the user chose for this notification's app or channel, or
+     *  VISIBILITY_NO_OVERRIDE when they left it alone (or the ranking is unavailable). */
+    private static int userVisibilityOverride(StatusBarNotification sbn) {
+        LinkNotificationReceiver receiver = LinkNotificationReceiver.instance;
+        if (receiver == null) return LinkPolicy.VISIBILITY_NO_OVERRIDE;
+        try {
+            android.service.notification.NotificationListenerService.RankingMap map = receiver.getCurrentRanking();
+            android.service.notification.NotificationListenerService.Ranking ranking = new android.service.notification.NotificationListenerService.Ranking();
+            // Public only from Android 12; on 10 and 11 the call would throw NoSuchMethodError, which
+            // the catch below (Exception) would not stop, so those versions use the app's own visibility.
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+                    && map != null && map.getRanking(sbn.getKey(), ranking)) {
+                return ranking.getLockscreenVisibilityOverride();
+            }
+        } catch (Exception ignored) {
+            // No ranking (listener rebinding): fall back to the app's own visibility.
+        }
+        return LinkPolicy.VISIBILITY_NO_OVERRIDE;
+    }
+
+    private static String str(CharSequence value) {
+        return value != null ? value.toString() : null;
+    }
+
+    /**
+     * Title, text and ticker as they may leave the phone (any can be null). Redacted per
+     * LinkPolicy.notificationMirrorMode: the app's public version when it supplied one, else just
+     * the app name and "Contents hidden", so the PC still shows that something arrived.
+     */
+    static String[] mirroredContent(StatusBarNotification sbn, String appDisplayName) {
+        Notification notification = sbn.getNotification();
+        android.os.Bundle extras = notification.extras;
+        String title = extras != null ? str(extras.getCharSequence(Notification.EXTRA_TITLE)) : null;
+        String text = extras != null ? str(extras.getCharSequence(Notification.EXTRA_TEXT)) : null;
+        String bigText = extras != null ? str(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)) : null;
+        String ticker = str(notification.tickerText);
+        if (text == null) text = bigText;
+
+        int mode = LinkPolicy.notificationMirrorMode(notification.visibility, userVisibilityOverride(sbn), title, text, bigText, ticker);
+        if (mode != LinkPolicy.MIRROR_REDACTED) return new String[]{title, text, ticker};
+
+        Notification pub = notification.publicVersion;
+        if (pub != null && pub.extras != null) {
+            String pubTitle = str(pub.extras.getCharSequence(Notification.EXTRA_TITLE));
+            String pubText = str(pub.extras.getCharSequence(Notification.EXTRA_TEXT));
+            // A public version is meant for strangers' eyes, but it is checked for a code all the same.
+            if ((pubTitle != null || pubText != null) && !LinkPolicy.looksLikeOneTimeCode(pubTitle) && !LinkPolicy.looksLikeOneTimeCode(pubText)) {
+                return new String[]{pubTitle, pubText, null};
+            }
+        }
+        return new String[]{appDisplayName != null ? appDisplayName : sbn.getPackageName(), "Contents hidden", null};
     }
 
     public static String getNotificationKey(StatusBarNotification sbn) {
@@ -113,23 +172,10 @@ public class LinkNotification {
                 body.put("requestReplyId", replyId);
             }
 
-            CharSequence title = notification.extras.getCharSequence(Notification.EXTRA_TITLE);
-            if (title != null) {
-                body.put("title", title.toString());
-            }
-
-            CharSequence text = notification.extras.getCharSequence(Notification.EXTRA_TEXT);
-            if (text == null) {
-                text = notification.extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
-            }
-            if (text != null) {
-                body.put("text", text.toString());
-            }
-
-            CharSequence tickerText = notification.tickerText;
-            if (tickerText != null) {
-                body.put("ticker", tickerText.toString());
-            }
+            String[] content = mirroredContent(sbn, appDisplayName);
+            if (content[0] != null) body.put("title", content[0]);
+            if (content[1] != null) body.put("text", content[1]);
+            if (content[2] != null) body.put("ticker", content[2]);
 
             return new LinkPacket(PACKET_TYPE_NOTIFICATION, body);
         } catch (Exception e) {

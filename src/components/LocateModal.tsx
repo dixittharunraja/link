@@ -1,7 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MapPin, RefreshCw, ExternalLink, Copy } from 'lucide-react';
 import { useEscapeAndBack } from '../hooks/useEscapeAndBack';
+import { useDialogFocus } from '../hooks/useDialogFocus';
+import { formatKmh, t, type MessageKey } from '../i18n';
+import { errorMessage } from '../utils/errors';
 import { ModalCloseButton } from './DialogCard';
+import './dialogs/dialogs.css';
 import {
   DeviceFix,
   LocateStatus,
@@ -13,6 +17,7 @@ import {
   onLocation,
   requestLocation,
 } from '../utils/deviceLocation';
+import { link } from '../bridge/link';
 
 interface LocateModalProps {
   deviceId: string;
@@ -25,25 +30,25 @@ interface LocateModalProps {
 // The located device stops looking after 30 s (LinkLocation.FRESH_TIMEOUT_MS); a little more for the trip back.
 const SEARCH_TIMEOUT_MS = 35_000;
 
-const STATUS_TEXT: Record<Exclude<LocateStatus, 'done'>, string> = {
-  notAllowed: 'That device has not allowed you to locate it. On it, open Link, then the permissions for this device, and turn on "Allow Location".',
-  noPermission: 'Link on that device has no location access. On a phone, open Link and allow location. On a PC, turn on Location services and "Let desktop apps access your location" in Windows Settings.',
-  off: 'Location is switched off on that device, so only its last known position can be shown.',
-  unavailable: 'That device could not get a position.',
+const STATUS_TEXT: Record<Exclude<LocateStatus, 'done'>, MessageKey> = {
+  notAllowed: 'devices.locate.notAllowed',
+  noPermission: 'devices.locate.noPermission',
+  off: 'devices.locate.off',
+  unavailable: 'devices.locate.unavailable',
 };
 
 function providerLabel(provider?: string): string {
   switch (provider) {
     case 'gps':
-      return 'GPS';
+      return t('devices.locate.providerGps');
     case 'network':
-      return 'Wi-Fi / mobile network';
+      return t('devices.locate.providerNetwork');
     case 'fused':
-      return 'GPS + network';
+      return t('devices.locate.providerFused');
     case 'ip':
-      return 'internet address (rough)';
+      return t('devices.locate.providerIp');
     default:
-      return provider || 'unknown source';
+      return provider || t('devices.locate.providerUnknown');
   }
 }
 
@@ -51,17 +56,20 @@ function providerLabel(provider?: string): string {
 // "last seen" (utils/deviceLocation.ts) for when the phone is lost and offline.
 const LocateModal: React.FC<LocateModalProps> = ({ deviceId, deviceName, online, onClose }) => {
   useEscapeAndBack(onClose);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(dialogRef);
   const [fix, setFix] = useState<DeviceFix | null>(() => lastLocation(deviceId));
   const [status, setStatus] = useState<LocateStatus | null>(null);
   const [searching, setSearching] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [, setNow] = useState(Date.now());
   const [copied, setCopied] = useState(false);
+  const [openError, setOpenError] = useState<string | null>(null);
 
-  // Keeps "2 min ago" current.
+  // Keeps "2 minutes ago" current while the dialog is open.
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(
@@ -82,22 +90,37 @@ const LocateModal: React.FC<LocateModalProps> = ({ deviceId, deviceName, online,
     setStatus(null);
     setSearching(true);
     requestLocation(deviceId)?.catch?.(() => setSearching(false));
-    const t = setTimeout(() => setSearching(false), SEARCH_TIMEOUT_MS);
-    return () => clearTimeout(t);
+    const timer = setTimeout(() => setSearching(false), SEARCH_TIMEOUT_MS);
+    return () => clearTimeout(timer);
   }, [deviceId, online, attempt]);
 
   const open = (url: string) => {
-    const api = (window as any).link;
-    if (api?.openExternal) api.openExternal(url);
-    else window.open(url, '_blank');
+    setOpenError(null);
+    const api = link;
+    if (!api.openExternal) {
+      window.open(url, '_blank');
+      return;
+    }
+    // The native side refuses any URL outside its allow-list; say so instead of failing silently.
+    Promise.resolve()
+      .then(() => api.openExternal(url))
+      .catch((err: unknown) => setOpenError(t('devices.locate.openFailed', { reason: errorMessage(err) })));
   };
+
+  const mapLink = fix ? mapsUrl(fix) : null;
+
+  // "Copied" reverts after a moment; the timer goes with the dialog if it closes first.
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
 
   const copy = async () => {
     if (!fix) return;
     try {
       await navigator.clipboard.writeText(`${fix.latitude.toFixed(6)}, ${fix.longitude.toFixed(6)}`);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
     } catch {
       // Clipboard blocked: the coordinates are on screen to copy by hand.
     }
@@ -108,84 +131,87 @@ const LocateModal: React.FC<LocateModalProps> = ({ deviceId, deviceName, online,
   return (
     <div className="modal" onClick={onClose}>
       <div
-        className="modal-content"
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="locate-modal-title"
+        tabIndex={-1}
+        className="modal-content dlg-sheet dlg-locate"
         onClick={(e) => e.stopPropagation()}
-        style={{
-          width: '92%',
-          maxWidth: '520px',
-          textAlign: 'left',
-          background: 'var(--modal-bg)',
-          border: '1px solid var(--border-color)',
-          boxShadow: '0 25px 60px var(--modal-shadow)',
-          padding: '22px 24px 24px',
-          maxHeight: '92vh',
-          overflowY: 'auto',
-        }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', marginBottom: '14px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontFamily: 'var(--font-display)', fontSize: '18px', fontWeight: 700, minWidth: 0 }}>
-            <MapPin size={18} style={{ flexShrink: 0 }} />
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Locate {deviceName}</span>
-          </div>
+        <div className="dlg-sheet-head dlg-locate-head">
+          <h2 id="locate-modal-title" className="dlg-sheet-title dlg-locate-title">
+            <MapPin size={18} className="dlg-noshrink" aria-hidden="true" />
+            <span className="truncate" title={deviceName}>{t('devices.locate.title', { name: deviceName })}</span>
+          </h2>
           <ModalCloseButton onClose={onClose} />
         </div>
 
         {fix ? (
           <>
-            <div style={{ borderRadius: '10px', overflow: 'hidden', border: '1px solid var(--border-color)', height: '260px', background: 'var(--slider-track)' }}>
+            <div className="dlg-map">
               <iframe
                 key={`${fix.latitude},${fix.longitude},${fix.accuracy}`}
-                title={`Map of ${deviceName}`}
+                title={t('devices.locate.mapOf', { name: deviceName })}
                 src={embedMapUrl(fix)}
-                style={{ width: '100%', height: '100%', border: 'none' }}
+                className="dlg-map-frame"
                 loading="lazy"
                 referrerPolicy="no-referrer"
               />
             </div>
-            <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '13px' }}>
-              <div style={{ fontWeight: 600 }}>
-                {stale ? 'Last known position' : 'Current position'} · {formatAccuracy(fix.accuracy)}
+            <div className="dlg-locate-details">
+              <div className="dlg-strong">
+                {stale ? t('devices.locate.lastKnown') : t('devices.locate.current')} · {formatAccuracy(fix.accuracy)}
               </div>
-              <div style={{ color: 'var(--text-muted)' }}>
-                Taken {ago(fix.time)} by {providerLabel(fix.provider)}
-                {fix.speed !== undefined && fix.speed > 1 ? ` · moving ${Math.round(fix.speed * 3.6)} km/h` : ''}
+              <div className="dlg-muted">
+                {t('devices.locate.taken', { when: ago(fix.time), source: providerLabel(fix.provider) })}
+                {fix.speed !== undefined && fix.speed > 1 ? ` · ${t('devices.locate.moving', { speed: formatKmh(fix.speed * 3.6) })}` : ''}
               </div>
-              <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono, monospace)', fontSize: '12px' }}>
+              <div className="dlg-muted dlg-coords">
                 {fix.latitude.toFixed(6)}, {fix.longitude.toFixed(6)}
               </div>
             </div>
           </>
         ) : (
-          <div style={{ padding: '28px 12px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px', border: '1px dashed var(--border-color)', borderRadius: '10px' }}>
-            {online ? (searching ? 'Asking for its position…' : 'No position received.') : `No position is known for ${deviceName} yet.`}
+          <div aria-live="polite" className="dlg-locate-empty">
+            {online ? (searching ? t('devices.locate.asking') : t('devices.locate.noneReceived')) : t('devices.locate.noneKnown', { name: deviceName })}
           </div>
         )}
 
-        {searching && fix && (
-          <div style={{ marginTop: '10px', fontSize: '12.5px', color: 'var(--text-muted)' }} className="testing-pulse">
-            Getting a more precise fix…
-          </div>
-        )}
-        {status && status !== 'done' && (
-          <div style={{ marginTop: '10px', padding: '9px 11px', borderRadius: '8px', border: '1px solid var(--border-color)', fontSize: '12.5px', lineHeight: 1.45 }}>
-            {STATUS_TEXT[status]}
-          </div>
-        )}
+        {/* Search progress and the device's answer are announced as they change. */}
+        <div aria-live="polite">
+          {searching && fix && (
+            <div className="dlg-note dlg-muted testing-pulse">
+              {t('devices.locate.refining')}
+            </div>
+          )}
+          {status && status !== 'done' && (
+            <div className="dlg-note dlg-lh dlg-locate-status">
+              {t(STATUS_TEXT[status])}
+            </div>
+          )}
+        </div>
         {!online && (
-          <div style={{ marginTop: '10px', fontSize: '12.5px', color: 'var(--text-muted)', lineHeight: 1.45 }}>
-            {deviceName} is offline. Its position updates again when it reconnects over your network or Tailscale.
+          <div className="dlg-note dlg-lh dlg-muted">
+            {t('devices.locate.offline', { name: deviceName })}
           </div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '8px', marginTop: '16px' }}>
-          <button onClick={() => setAttempt((a) => a + 1)} disabled={!online || searching} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-            <RefreshCw size={14} /> Refresh
+        {openError && (
+          <div role="alert" className="dlg-note dlg-lh dlg-error">
+            {openError}
+          </div>
+        )}
+
+        <div className="dlg-locate-actions">
+          <button type="button" onClick={() => setAttempt((a) => a + 1)} disabled={!online || searching} className="dlg-icon-btn">
+            <RefreshCw size={14} aria-hidden="true" /> {t('devices.locate.refresh')}
           </button>
-          <button onClick={() => fix && open(mapsUrl(fix))} disabled={!fix} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-            <ExternalLink size={14} /> Maps
+          <button type="button" onClick={() => mapLink && open(mapLink)} disabled={!mapLink} className="dlg-icon-btn">
+            <ExternalLink size={14} aria-hidden="true" /> {t('devices.locate.maps')}
           </button>
-          <button onClick={copy} disabled={!fix} style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-            <Copy size={14} /> {copied ? 'Copied' : 'Copy'}
+          <button type="button" onClick={copy} disabled={!fix} aria-live="polite" className="dlg-icon-btn">
+            <Copy size={14} aria-hidden="true" /> {copied ? t('devices.locate.copied') : t('devices.locate.copy')}
           </button>
         </div>
       </div>

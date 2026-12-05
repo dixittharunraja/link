@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,7 @@ pub struct FsReply {
     pub data: Option<Vec<u8>>,
 }
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<FsReply, String>>>>>;
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<FsReply, LinkError>>>>>;
 
 // Reads and writes go over a second connection, so a run of 4 MB chunks never queues a listing
 // or a stat behind it. LinkFsServer accepts any number of connections per device.
@@ -47,18 +48,18 @@ fn request_id() -> String {
     raw.chars().take(36).collect()
 }
 
-fn reply_of(message: serde_json::Value, data: Option<Vec<u8>>) -> Result<FsReply, String> {
+fn reply_of(message: serde_json::Value, data: Option<Vec<u8>>) -> Result<FsReply, LinkError> {
     if let Some(err) = message.get("error").and_then(|e| e.as_str()) {
-        return Err(err.to_string());
+        return Err(err.to_string().into());
     }
     if message.get("success").and_then(|s| s.as_bool()) == Some(false) {
-        return Err("File system request failed".to_string());
+        return Err("File system request failed".into());
     }
     Ok(FsReply { json: message, data })
 }
 
 impl FsClient {
-    async fn connect(host: &str, manager: &DeviceManager) -> Result<Arc<Self>, String> {
+    async fn connect(host: &str, manager: &DeviceManager) -> Result<Arc<Self>, LinkError> {
         let stream = TcpStream::connect((host, FS_PORT)).await.map_err(|e| format!("Connect error: {}", e))?;
         let url = format!("wss://{}:{}/fs", host, FS_PORT);
         let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
@@ -113,7 +114,7 @@ impl FsClient {
             // Connection gone: mark it dead and fail everything still waiting.
             reader_alive.store(false, std::sync::atomic::Ordering::SeqCst);
             for (_, waiter) in reader_pending.lock().await.drain() {
-                let _ = waiter.send(Err(CONNECTION_CLOSED.to_string()));
+                let _ = waiter.send(Err(CONNECTION_CLOSED.to_string().into()));
             }
         });
 
@@ -124,9 +125,9 @@ impl FsClient {
         !self.tx.is_closed() && self.alive.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    async fn send(&self, action: &str, args: &serde_json::Value, data: Option<&[u8]>) -> Result<FsReply, String> {
+    async fn send(&self, action: &str, args: &serde_json::Value, data: Option<&[u8]>) -> Result<FsReply, LinkError> {
         if !self.is_open() {
-            return Err(CONNECTION_CLOSED.to_string());
+            return Err(CONNECTION_CLOSED.to_string().into());
         }
         let id = request_id();
         let mut payload = serde_json::json!({ "id": id, "action": action });
@@ -149,15 +150,15 @@ impl FsClient {
         };
         if self.tx.send(message).await.is_err() {
             self.pending.lock().await.remove(&id);
-            return Err(CONNECTION_CLOSED.to_string());
+            return Err(CONNECTION_CLOSED.to_string().into());
         }
 
         match tokio::time::timeout(REQUEST_TIMEOUT, done_rx).await {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CONNECTION_CLOSED.to_string()),
+            Ok(Err(_)) => Err(CONNECTION_CLOSED.to_string().into()),
             Err(_) => {
                 self.pending.lock().await.remove(&id);
-                Err(format!("File system request {} timed out", action))
+                Err(format!("File system request {} timed out", action).into())
             }
         }
     }
@@ -166,7 +167,7 @@ impl FsClient {
 impl DeviceManager {
     /// The phone's file server may still be starting (first launch, or right after the app was
     /// restarted), so a refused connection or failed handshake is retried briefly before giving up.
-    async fn connect_with_retry(&self, host: &str) -> Result<Arc<FsClient>, String> {
+    async fn connect_with_retry(&self, host: &str) -> Result<Arc<FsClient>, LinkError> {
         let mut last = String::new();
         for attempt in 0..4u32 {
             if attempt > 0 {
@@ -174,13 +175,13 @@ impl DeviceManager {
             }
             match FsClient::connect(host, self).await {
                 Ok(client) => return Ok(client),
-                Err(e) => last = e,
+                Err(e) => last = e.message,
             }
         }
-        Err(last)
+        Err(last.into())
     }
 
-    async fn fs_client_for(&self, device_id: &str, key: &str) -> Result<Arc<FsClient>, String> {
+    async fn fs_client_for(&self, device_id: &str, key: &str) -> Result<Arc<FsClient>, LinkError> {
         let existing = self.fs_clients().lock().await.get(key).cloned().filter(|c| c.is_open());
         let client = match existing {
             Some(client) => client,
@@ -198,11 +199,11 @@ impl DeviceManager {
     }
 
     /// Sends one request on the device's metadata (or bulk) connection, opening it as needed.
-    async fn fs_send(&self, device_id: &str, bulk: bool, action: &str, args: serde_json::Value, data: Option<&[u8]>) -> Result<FsReply, String> {
+    async fn fs_send(&self, device_id: &str, bulk: bool, action: &str, args: serde_json::Value, data: Option<&[u8]>) -> Result<FsReply, LinkError> {
         let key = if bulk { bulk_key(device_id) } else { device_id.to_string() };
         match self.fs_client_for(device_id, &key).await?.send(action, &args, data).await {
             // A connection that died since it was cached: drop it and try once on a fresh one.
-            Err(e) if e == CONNECTION_CLOSED => {
+            Err(e) if e == CONNECTION_CLOSED.into() => {
                 self.fs_clients().lock().await.remove(&key);
                 self.fs_client_for(device_id, &key).await?.send(action, &args, data).await
             }
@@ -212,18 +213,23 @@ impl DeviceManager {
 
     /// Sends one metadata request (listRoots, readdir, stat, create, delete, rename, recentPhotos)
     /// to a paired peer, opening (or reopening) its connection, and returns the reply's JSON.
-    pub async fn fs_request(&self, device_id: &str, action: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    pub async fn fs_request(&self, device_id: &str, action: &str, args: serde_json::Value) -> Result<serde_json::Value, LinkError> {
         self.fs_send(device_id, false, action, args, None).await.map(|reply| reply.json)
     }
 
     /// Like fs_request, but a binary reply's bytes are returned raw. `bulk` picks the connection
     /// reserved for reads and writes.
-    pub(crate) async fn fs_request_data(&self, device_id: &str, bulk: bool, action: &str, args: serde_json::Value) -> Result<FsReply, String> {
+    pub(crate) async fn fs_request_data(&self, device_id: &str, bulk: bool, action: &str, args: serde_json::Value) -> Result<FsReply, LinkError> {
+        // Bulk reads are a file transfer: the heartbeat keeps the busy pace while they run.
+        if bulk {
+            self.mark_session(device_id, Duration::from_secs(15)).await;
+        }
         self.fs_send(device_id, bulk, action, args, None).await
     }
 
     /// Writes `data` into a file on the peer at `offset`.
-    pub async fn fs_write(&self, device_id: &str, path: &str, offset: u64, data: &[u8]) -> Result<(), String> {
+    pub async fn fs_write(&self, device_id: &str, path: &str, offset: u64, data: &[u8]) -> Result<(), LinkError> {
+        self.mark_session(device_id, Duration::from_secs(15)).await;
         self.fs_send(device_id, true, "write", serde_json::json!({ "path": path, "offset": offset }), Some(data)).await.map(|_| ())
     }
 

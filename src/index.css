@@ -1,68 +1,143 @@
-/* UI font: Outfit */
-@import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800;900&display=swap');
+/* UI font: Outfit (SIL OFL 1.1, see assets/fonts/OFL.txt), bundled so starting the app makes no request to a
+   font service. It is the variable font: one file per script covers every weight the UI uses (400-800), which is
+   smaller than five static files. Latin first; the Latin Extended file loads only if such a character is shown. */
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 800;
+  src: url('./assets/fonts/outfit-latin-wght-normal.woff2') format('woff2-variations'),
+    url('./assets/fonts/outfit-latin-wght-normal.woff2') format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
 
+@font-face {
+  font-family: 'Outfit';
+  font-style: normal;
+  font-display: swap;
+  font-weight: 400 800;
+  src: url('./assets/fonts/outfit-latin-ext-wght-normal.woff2') format('woff2-variations'),
+    url('./assets/fonts/outfit-latin-ext-wght-normal.woff2') format('woff2');
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF,
+    U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+/* The look is shared with the Screentime app: a calm, low-stimulation palette around one blue, borderless
+   rounded surfaces, pill-shaped controls and small uppercase section labels. */
 :root {
-  --bg-color: #000000;          /* pure black for OLED */
-  --sidebar-bg: #000000;        /* pure black */
-  --topbar-bg: #000000;         /* pure black */
-  --card-bg: #0c0c0e;           /* dark card surface */
-  --border-color: rgba(255, 255, 255, 0.08); /* subtle border */
-  --border-hover: rgba(0, 155, 213, 0.35);
+  --bg-color: #000000;          /* pure black: OLED pixels switch off; cards stay grey to avoid smear */
+  --sidebar-bg: #000000;
+  --topbar-bg: #000000;
+  --card-bg: #0d0f10;           /* surfaces sit on the page by tone, not by border */
+  --surface-muted: #16191b;     /* chips, secondary buttons, toggle tracks */
+  --surface-hover: #1e2124;
+  --accent-soft: #002332;       /* the active nav item and other quiet highlights */
+  --accent-soft-text: #d0eaf3;
+  --border-color: rgba(255, 255, 255, 0.07);
+  --radius-card: 24px;
+  --radius-control: 999px;
+  --radius-field: 14px;
 
-  --text-color: #f4f4f5;        /* near white */
-  --text-muted: #71717a;        /* neutral gray */
+  /* Space the system bars take on each edge. The browser's value by default; on a phone the app replaces it with
+     the measured one (useSystemInsets), since Android WebView reports 0 for the navigation bar. */
+  --inset-top: env(safe-area-inset-top, 0px);
+  --inset-right: env(safe-area-inset-right, 0px);
+  --inset-bottom: env(safe-area-inset-bottom, 0px);
+  --inset-left: env(safe-area-inset-left, 0px);
+  --border-hover: color-mix(in srgb, var(--accent-solid) 35%, transparent);
 
-  --accent-color: #009bd5;      /* sky blue */
+  --text-color: #edeff0;        /* near white */
+  /* Screentime's exact colours (its oklch tokens in sRGB). Muted text: 6.2:1 on cards. */
+  --text-muted: #8e9398;
+
+  --accent-color: #00baef;      /* the blue, as text on dark surfaces */
   --accent-blue: #3b82f6;       /* blue */
-  --accent-glow: rgba(0, 155, 213, 0.12);
-  --accent-gradient: linear-gradient(135deg, #009bd5 0%, #3b82f6 100%);
+  --accent-glow: color-mix(in srgb, var(--accent-solid) 12%, transparent);
+  /* Filled buttons: the bright blue with near-black text (8.8:1), as in Screentime's dark theme. */
+  --accent-solid: #00baef;
+  /* Flat, like the rest of the look; kept as a "gradient" token so every filled control changes together. */
+  --accent-gradient: linear-gradient(var(--accent-solid), var(--accent-solid));
 
   --active-dot: #10b981;        /* emerald */
   --inactive-dot: #ef4444;      /* red */
+  --danger: #dc2626;            /* filled destructive buttons: white text 4.8:1 */
+  --danger-text: #ef4444;       /* red text on dark surfaces: 5.6:1 on the page, 4.7:1 on grey fills */
+  --focus-ring: #00baef;        /* keyboard/D-pad focus: 9:1 on black */
   --font-sans: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   --font-display: 'Outfit', var(--font-sans);
   
   --sidebar-width: 240px;
 
   /* Theme variables */
-  --input-bg: rgba(255, 255, 255, 0.04);
-  --input-focus-bg: rgba(255, 255, 255, 0.08);
-  --btn-primary-text: #ffffff;
+  --input-bg: #16191b;
+  --input-focus-bg: #1e2124;
+  --btn-primary-text: #010a14;
   --slider-dot: #000000;
-  --modal-bg: #0c0c0e;
-  --modal-shadow: rgba(0, 0, 0, 0.9);
-  --slider-track: rgba(255, 255, 255, 0.08);
-  --card-shadow: 0 4px 20px rgba(0, 0, 0, 0.6);
+  --modal-bg: #0d0f10;
+  --modal-shadow: rgba(0, 0, 0, 0.6);
+  --slider-track: #16191b;
+  --card-shadow: none;
 }
 
 [data-theme="light"] {
-  --bg-color: #f4f4f6;         /* light gray, so white cards stand out */
-  --sidebar-bg: #ffffff;       /* white */
-  --topbar-bg: #ffffff;        /* white */
-  --card-bg: #ffffff;          /* white */
-  --border-color: rgba(0, 0, 0, 0.08); /* subtle border */
-  --border-hover: rgba(0, 155, 213, 0.35);
+  --bg-color: #f9fafb;         /* off-white, so white cards stand out without a border */
+  --sidebar-bg: #f9fafb;
+  --topbar-bg: #f9fafb;
+  --card-bg: #ffffff;
+  --surface-muted: #eef0f2;
+  --surface-hover: #e4e7ea;
+  --accent-soft: #daf4fd;
+  --accent-soft-text: #00344e;
+  --border-color: #dfe1e3;
+  --border-hover: color-mix(in srgb, var(--accent-solid) 35%, transparent);
   
-  --text-color: #09090b;       /* near black */
-  --text-muted: #64748b;       /* slate gray */
+  --text-color: #13161a;       /* near black */
+  /* Screentime's exact colours. Muted text 5.5:1 on cards; near-black on the blue 6.3:1 (as in the dark theme);
+     red text 6.5:1 on white, 5.4:1 on grey fills. */
+  --text-muted: #65696f;
   
   --accent-color: #009bd5;
-  --accent-blue: #3b82f6;
-  --accent-glow: rgba(0, 155, 213, 0.08);
-  --accent-gradient: linear-gradient(135deg, #009bd5 0%, #3b82f6 100%);
-  
-  --active-dot: #10b981;
-  --inactive-dot: #ef4444;
+  --accent-blue: #2563eb;
+  --accent-glow: color-mix(in srgb, var(--accent-solid) 8%, transparent);
+  --accent-solid: #009bd5;
+  --accent-gradient: linear-gradient(var(--accent-solid), var(--accent-solid));
+
+  /* Status colours double as text: emerald on white was 2.5:1, red 3.8:1. */
+  --active-dot: #047857;
+  --inactive-dot: #dc2626;
+  --danger: #dc2626;
+  --danger-text: #b91c1c;
+  --focus-ring: #009bd5;
 
   /* Light theme values */
-  --input-bg: #f8fafc;
+  --input-bg: #eef0f2;
   --input-focus-bg: #ffffff;
-  --btn-primary-text: #ffffff;
+  --btn-primary-text: #010a14;
   --slider-dot: #ffffff;
   --modal-bg: #ffffff;
   --modal-shadow: 0 20px 40px -10px rgba(0, 0, 0, 0.12);
-  --slider-track: rgba(0, 0, 0, 0.08);
-  --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.03);
+  --slider-track: #eef0f2;
+  --card-shadow: none;
+}
+
+/* Any accent hue the user picks (Settings > General > Accent colour; useAccent.ts sets data-accent="hue" and
+   --accent-hue on <html>). Only the hue is theirs: lightness and chroma are fixed per theme at values checked
+   across all 360 hues, so every one keeps what the blue guarantees: near-black text on it at 5:1 or better,
+   the light theme's focus ring at 3:1 on the page, soft-highlight text at 8:1. The light rule names both
+   attributes so it beats the dark one. */
+:root[data-accent="hue"] {
+  --accent-solid: oklch(0.76 0.14 var(--accent-hue));
+  --accent-color: var(--accent-solid);
+  --focus-ring: var(--accent-solid);
+  --accent-soft: oklch(0.25 0.045 var(--accent-hue));
+  --accent-soft-text: oklch(0.93 0.035 var(--accent-hue));
+}
+
+:root[data-accent="hue"][data-theme="light"] {
+  --accent-solid: oklch(0.62 0.14 var(--accent-hue));
+  --accent-soft: oklch(0.95 0.03 var(--accent-hue));
+  --accent-soft-text: oklch(0.36 0.08 var(--accent-hue));
 }
 
 * {
@@ -94,8 +169,7 @@ body {
 
 input,
 textarea,
-[contenteditable="true"],
-.selectable {
+[contenteditable="true"] {
   -webkit-user-select: text;
   user-select: text;
 }
@@ -150,7 +224,7 @@ textarea,
   background: var(--modal-bg);
   border: 1px solid var(--border-color);
   box-shadow: 0 25px 60px var(--modal-shadow);
-  border-radius: 16px;
+  border-radius: 22px;
   padding: 24px;
   display: flex;
   flex-direction: column;
@@ -250,7 +324,7 @@ textarea,
   justify-content: center;
   width: 26px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: 10px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -295,7 +369,7 @@ textarea,
   height: 26px;
   padding: 2px 8px;
   gap: 6px;
-  border-radius: 6px;
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border-color);
   transition: all 0.15s ease;
@@ -345,7 +419,7 @@ textarea,
   min-width: 100%;
   background: var(--modal-bg);
   border: 1px solid var(--border-color);
-  border-radius: 8px;
+  border-radius: 12px;
   padding: 3px;
   box-shadow: 0 10px 25px var(--modal-shadow);
   z-index: 10000;
@@ -412,7 +486,7 @@ textarea,
   justify-content: center;
   width: 32px;
   height: 26px;
-  border-radius: 6px;
+  border-radius: 10px;
   border: none;
   background: transparent;
   color: var(--text-muted);
@@ -451,7 +525,7 @@ textarea,
   width: var(--sidebar-width);
   background: var(--sidebar-bg);
   border-right: 1px solid var(--border-color);
-  padding: 12px 10px;
+  padding: 14px 12px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -478,7 +552,12 @@ textarea,
   align-items: center;
   height: 40px;
   width: 100%;
-  border-radius: 10px;
+  /* A real <button>: drop the browser's own button look. */
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  flex-shrink: 0;
+  border-radius: 16px;
   color: var(--text-muted);
   cursor: pointer;
   font-family: var(--font-sans);
@@ -522,43 +601,22 @@ textarea,
   opacity: 1;
 }
 
-/* Pinned Sidebar Footer Area with LocalDeviceCard */
-.sidebar-footer {
-  margin-top: auto;
-  padding-top: 10px;
-  border-top: 1px solid var(--border-color);
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  flex-shrink: 0;
-}
-
-.sidebar-footer .local-device-card {
-  width: 100%;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.02);
-}
-
-[data-theme="light"] .sidebar-footer .local-device-card {
-  background: rgba(0, 0, 0, 0.02);
-}
-
 .nav-item:hover {
   color: var(--text-color);
   background: rgba(255, 255, 255, 0.05);
 }
 
+/* The open page: a solid blue pill, as in Screentime. */
 .nav-item.active {
-  color: var(--accent-color);
-  background: rgba(0, 155, 213, 0.10);
-  border-color: rgba(0, 155, 213, 0.25);
-  box-shadow: 0 0 12px -4px rgba(0, 155, 213, 0.15);
+  color: var(--btn-primary-text);
+  background: var(--accent-solid);
+  border-color: transparent;
+  box-shadow: none;
   font-weight: 600;
 }
 
 .nav-item.active .nav-icon {
-  stroke: var(--accent-color);
+  stroke: currentColor;
 }
 
 [data-theme="light"] .nav-item:hover {
@@ -567,10 +625,10 @@ textarea,
 }
 
 [data-theme="light"] .nav-item.active {
-  color: var(--accent-color);
-  background: rgba(0, 155, 213, 0.10);
-  border-color: rgba(0, 155, 213, 0.25);
-  box-shadow: 0 0 12px -4px rgba(0, 155, 213, 0.15);
+  color: var(--btn-primary-text);
+  background: var(--accent-solid);
+  border-color: transparent;
+  box-shadow: none;
 }
 
 #main-content-split {
@@ -612,15 +670,6 @@ textarea,
   gap: 16px;
 }
 
-.page-container-wide {
-  width: 100%;
-  max-width: 1280px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
 .tab-content {
   width: 100%;
   display: flex;
@@ -643,7 +692,7 @@ textarea,
   gap: 8px;
   background: rgba(255, 255, 255, 0.03);
   border: 1px solid var(--border-color);
-  border-radius: 8px;
+  border-radius: 12px;
   padding: 4px 10px;
   transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
   box-sizing: border-box;
@@ -715,99 +764,77 @@ textarea,
 /* Cards */
 .card {
   background: var(--card-bg);
-  border: 1px solid var(--border-color);
-  border-radius: 14px;
-  padding: 24px;
-  margin-bottom: 20px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-card);
+  padding: 22px;
+  margin-bottom: 16px;
   box-shadow: var(--card-shadow);
-  transition: border-color 0.25s, box-shadow 0.25s, transform 0.25s;
-}
-
-.card:hover {
-  border-color: rgba(255, 255, 255, 0.12);
-}
-
-[data-theme="light"] .card {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05), 0 1px 2px rgba(0, 0, 0, 0.03);
-}
-
-[data-theme="light"] .card:hover {
-  border-color: rgba(0, 155, 213, 0.35);
-  box-shadow: 0 4px 12px -2px rgba(0, 0, 0, 0.07), 0 2px 4px -2px rgba(0, 0, 0, 0.03);
 }
 
 .card-title {
   font-family: var(--font-display);
-  font-size: 13.5px;
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid var(--border-color);
-  padding-bottom: 12px;
   color: var(--text-muted);
 }
 
-[data-theme="light"] .card-title {
-  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
-  color: #64748b;
+/* A small uppercase label above a group of cards (Screentime's section label). */
+.section-label {
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 0 4px 10px;
 }
 
 /* Buttons */
 button {
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--surface-muted);
   color: var(--text-color);
-  border: 1px solid var(--border-color);
-  padding: 8px 16px;
-  border-radius: 8px;
+  border: 1px solid transparent;
+  padding: 9px 18px;
+  border-radius: var(--radius-control);
   font-size: 13px;
   font-weight: 500;
   letter-spacing: -0.1px;
   cursor: pointer;
   white-space: nowrap;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: background-color 0.15s ease, opacity 0.15s ease;
   outline: none;
 }
 
 button:hover {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.15);
-  transform: translateY(-1px);
+  background: var(--surface-hover);
 }
 
 button:active {
-  transform: scale(0.98);
+  opacity: 0.8;
 }
 
-[data-theme="light"] button:not(.plugin-toggle-on):not([data-action="pair"]):not(#connectBtn):not(#addCommandBtn):not(.titlebar-btn):not(.titlebar-win-btn):not(.topbar-nav-btn):not(.window-control-btn):not(.theme-toggle-btn) {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.12);
-  color: var(--text-color);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-}
-
-[data-theme="light"] button:not(.plugin-toggle-on):not([data-action="pair"]):not(#connectBtn):not(#addCommandBtn):not(.titlebar-btn):not(.titlebar-win-btn):not(.topbar-nav-btn):not(.window-control-btn):not(.theme-toggle-btn):hover {
-  background: #f8fafc;
-  border-color: rgba(0, 0, 0, 0.2);
-}
+/* The light theme needs no button rule of its own: the colours above are theme tokens. */
 
 /* Primary action buttons */
-button[data-action="pair"], #connectBtn, #addCommandBtn, .btn-primary {
+button[data-action="pair"],
+#connectBtn,
+#addCommandBtn {
   background: var(--accent-gradient) !important;
   border: none !important;
   color: var(--btn-primary-text) !important;
   font-weight: 600;
 }
 
-button[data-action="pair"]:hover, #connectBtn:hover, #addCommandBtn:hover, .btn-primary:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 0 16px rgba(0, 155, 213, 0.35);
-  opacity: 0.95;
+button[data-action="pair"]:hover,
+#connectBtn:hover,
+#addCommandBtn:hover {
+  opacity: 0.9;
 }
 
 button.plugin-toggle-on {
@@ -818,9 +845,7 @@ button.plugin-toggle-on {
 }
 
 button.plugin-toggle-on:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 0 16px rgba(0, 155, 213, 0.35);
-  opacity: 0.95;
+  opacity: 0.9;
 }
 
 /* Theme Toggle Button Group */
@@ -829,7 +854,7 @@ button.plugin-toggle-on:hover {
   padding: 10px 16px;
   font-weight: 600;
   font-size: 13px;
-  border-radius: 8px;
+  border-radius: 12px;
   border: 1px solid var(--border-color);
   background: rgba(255, 255, 255, 0.02);
   color: var(--text-muted);
@@ -846,7 +871,7 @@ button.plugin-toggle-on:hover {
   border-color: var(--accent-color);
   background: var(--accent-glow);
   color: var(--text-color);
-  box-shadow: 0 0 12px rgba(0, 155, 213, 0.15);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent-solid) 15%, transparent);
 }
 
 [data-theme="light"] .theme-toggle-btn {
@@ -873,27 +898,17 @@ button.plugin-toggle-on:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 20px;
-  background: var(--card-bg);
-  border: 1px solid var(--border-color);
-  border-radius: 12px;
-  margin-bottom: 10px;
-  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  padding: 12px 14px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 18px;
+  margin: 0 -8px 2px;
+  transition: background-color 0.15s ease;
 }
 
+/* Rows sit in a card without their own box; the one under the pointer gets a quiet fill. */
 .peer-row:hover {
-  border-color: rgba(255, 255, 255, 0.15);
-}
-
-[data-theme="light"] .peer-row {
-  background: #ffffff;
-  border: 1px solid rgba(0, 0, 0, 0.08);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-}
-
-[data-theme="light"] .peer-row:hover {
-  background: #f8fafc;
-  border-color: rgba(0, 155, 213, 0.35);
+  background: var(--surface-muted);
 }
 
 .peer-info {
@@ -903,10 +918,9 @@ button.plugin-toggle-on:hover {
 }
 
 .status-dot {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  box-shadow: 0 0 8px currentColor;
 }
 
 .status-active {
@@ -931,7 +945,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
   border: 1px solid var(--border-color);
   color: var(--text-color);
   padding: 10px 14px;
-  border-radius: 8px;
+  border-radius: 12px;
   font-size: 13.5px;
   outline: none;
   transition: all 0.2s ease;
@@ -939,7 +953,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
 
 input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):focus {
   border-color: var(--accent-color);
-  box-shadow: 0 0 0 2px rgba(0, 155, 213, 0.2);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-solid) 20%, transparent);
   background: var(--input-focus-bg);
 }
 
@@ -956,8 +970,8 @@ select {
   -webkit-appearance: none;
   background-color: var(--input-bg);
   color: var(--text-color);
-  border: 1px solid var(--border-color);
-  border-radius: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-field);
   padding: 10px 36px 10px 14px;
   font-size: 13.5px;
   font-weight: 500;
@@ -972,7 +986,7 @@ select {
 
 select:focus {
   border-color: var(--accent-color);
-  box-shadow: 0 0 0 2px rgba(0, 155, 213, 0.2);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-solid) 20%, transparent);
   background-color: var(--input-focus-bg);
 }
 
@@ -1000,8 +1014,9 @@ select option {
 .switch {
   position: relative;
   display: inline-block;
-  width: 44px;
-  height: 24px;
+  width: 48px;
+  height: 28px;
+  flex-shrink: 0;
 }
 
 .switch input {
@@ -1016,21 +1031,22 @@ select option {
   position: absolute;
   cursor: pointer;
   top: 0; left: 0; right: 0; bottom: 0;
-  background-color: rgba(255, 255, 255, 0.08);
-  transition: .25s ease;
-  border-radius: 24px;
-  border: 1px solid var(--border-color);
+  background-color: var(--slider-track);
+  transition: .2s ease;
+  border-radius: 999px;
+  border: 1px solid transparent;
 }
 
 .slider:before {
   position: absolute;
   content: "";
-  height: 18px;
-  width: 18px;
-  left: 2px;
-  bottom: 2px;
-  background-color: var(--text-muted);
-  transition: .25s ease;
+  height: 20px;
+  width: 20px;
+  left: 3px;
+  bottom: 3px;
+  background-color: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: .2s ease;
   border-radius: 50%;
 }
 
@@ -1046,8 +1062,8 @@ input:checked + .slider:before {
 }
 
 [data-theme="light"] .slider {
-  background-color: #e2e8f0;
-  border-color: rgba(0, 0, 0, 0.1);
+  background-color: var(--slider-track);
+  border-color: transparent;
 }
 
 [data-theme="light"] .slider:before {
@@ -1074,7 +1090,7 @@ input[type="range"]::-webkit-slider-thumb {
   border-radius: 50%;
   background: var(--accent-color);
   cursor: pointer;
-  box-shadow: 0 0 10px rgba(0, 155, 213, 0.5);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent-solid) 50%, transparent);
   transition: transform 0.15s;
 }
 
@@ -1086,13 +1102,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
 #log {
   white-space: pre-wrap;
   background: rgba(0, 0, 0, 0.6);
-  color: #71717a;
+  color: #a1a1aa;
   padding: 16px;
   height: 160px;
   overflow-y: auto;
   font-family: 'Courier New', Courier, monospace;
   font-size: 11.5px;
-  border-radius: 8px;
+  border-radius: 12px;
   border: 1px solid var(--border-color);
   box-shadow: inset 0 2px 8px rgba(0,0,0,0.8);
 }
@@ -1107,7 +1123,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .notif-card {
   background: var(--card-bg);
   border: 1px solid var(--border-color);
-  border-radius: 12px;
+  border-radius: 18px;
   padding: 18px;
   margin-bottom: 12px;
   transition: border-color 0.25s;
@@ -1127,7 +1143,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .modal {
   position: fixed;
   top: 0; left: 0; right: 0; bottom: 0;
-  background: rgba(0, 0, 0, 0.85);
+  background: rgba(0, 0, 0, 0.5);
   z-index: 10000;
   display: flex;
   justify-content: center;
@@ -1136,8 +1152,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 .modal-content {
   background: var(--modal-bg);
-  border: 1px solid var(--border-color);
-  border-radius: 18px;
+  border: 1px solid transparent;
+  border-radius: 28px;
   padding: 36px;
   width: 460px;
   text-align: center;
@@ -1152,15 +1168,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
   font-weight: 700;
   background: var(--accent-gradient) !important;
   border: none !important;
-  color: #ffffff !important;
-  border-radius: 10px;
-  box-shadow: 0 4px 15px rgba(0, 155, 213, 0.25);
+  color: var(--btn-primary-text) !important;
+  border-radius: 14px;
+  box-shadow: 0 4px 15px color-mix(in srgb, var(--accent-solid) 25%, transparent);
   transition: all 0.2s ease;
 }
 
 .onboarding-btn:hover {
   transform: translateY(-1px);
-  box-shadow: 0 6px 20px rgba(0, 155, 213, 0.4);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--accent-solid) 40%, transparent);
 }
 
 .onboarding-btn-skip {
@@ -1171,7 +1187,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: rgba(255, 255, 255, 0.05) !important;
   border: 1px solid var(--border-color) !important;
   color: var(--text-color) !important;
-  border-radius: 10px;
+  border-radius: 14px;
   transition: all 0.2s ease;
 }
 
@@ -1268,8 +1284,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
 /* Overflows and Viewport Clamps */
 .card,
-.fx-row,
-.peer-item {
+.fx-row {
   overflow-wrap: anywhere;
 }
 
@@ -1288,29 +1303,37 @@ input[type="range"]::-webkit-slider-thumb:hover {
 
   .sidebar {
     width: 100% !important;
-    height: calc(58px + env(safe-area-inset-bottom, 0px)) !important;
+    height: auto !important;
     flex-direction: row !important;
-    padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px)) 6px !important;
-    justify-content: space-around !important;
+    padding: 6px 20px calc(12px + var(--inset-bottom)) 20px !important;
+    justify-content: center !important;
     align-items: center !important;
     border-right: none !important;
-    border-top: 1px solid var(--border-color) !important;
-    background: var(--sidebar-bg) !important;
+    border-top: none !important;
+    background: var(--bg-color) !important;
     transition: none !important;
-    overflow: hidden !important;
+    overflow: visible !important;
   }
 
   .nav-list {
     flex-direction: row !important;
     width: 100% !important;
+    max-width: 380px !important;
+    height: 56px !important;
+    flex-grow: 0 !important;
     justify-content: space-around !important;
     align-items: center !important;
     gap: 2px !important;
+    padding: 6px !important;
+    border-radius: 999px !important;
+    background: var(--card-bg) !important;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18) !important;
     transition: none !important;
+    overflow: visible !important;
   }
 
   .nav-item {
-    flex-direction: column !important;
+    flex-direction: row !important;
     justify-content: center !important;
     gap: 2px !important;
     padding: 4px 2px !important;
@@ -1320,7 +1343,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
     align-items: center !important;
     flex: 1 !important;
     border: none !important;
-    border-radius: 8px !important;
+    border-radius: 999px !important;
     background: transparent !important;
     box-shadow: none !important;
     height: 100% !important;
@@ -1344,15 +1367,24 @@ input[type="range"]::-webkit-slider-thumb:hover {
     display: none !important;
   }
 
+  /* The open tab: a blue pill with its name beside the icon; the others are icons only. */
   .nav-item.active {
-    color: var(--accent-color) !important;
-    background: transparent !important;
+    color: var(--btn-primary-text) !important;
+    background: var(--accent-solid) !important;
     border: none !important;
     box-shadow: none !important;
+    flex: 2 !important;
+    gap: 6px !important;
   }
 
-  .nav-item.active .nav-icon {
-    filter: drop-shadow(0 0 6px var(--accent-color));
+  .nav-item.active .nav-label {
+    display: inline !important;
+    flex: 0 1 auto !important;
+    padding-right: 0 !important;
+    font-size: 12px !important;
+    font-weight: 600 !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
   }
 
   .main-container {
@@ -1367,8 +1399,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
     justify-content: space-between !important;
     align-items: center !important;
     width: 100% !important;
-    height: calc(52px + env(safe-area-inset-top, 0px)) !important;
-    padding-top: env(safe-area-inset-top, 0px) !important;
+    height: calc(52px + var(--inset-top)) !important;
+    padding-top: var(--inset-top) !important;
     padding-left: 14px !important;
     padding-right: 14px !important;
     flex-shrink: 0 !important;
@@ -1396,13 +1428,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
     padding: 16px 16px 28px 16px !important;
   }
 
-  .page-container,
-  .page-container-wide {
+  .page-container {
     max-width: 100% !important;
     gap: 14px !important;
   }
 
-  .page-title-container,
   .page-header-container {
     padding: 4px 4px 2px 4px !important;
     margin-bottom: 6px !important;
@@ -1416,7 +1446,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   .card {
     padding: 18px 16px !important;
     margin-bottom: 14px !important;
-    border-radius: 14px !important;
+    border-radius: 20px !important;
   }
 
   .peer-row {
@@ -1459,9 +1489,9 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 @keyframes pulseGlow {
-  0% { box-shadow: 0 0 0 0 rgba(0, 155, 213, 0.5); }
-  70% { box-shadow: 0 0 0 8px rgba(0, 155, 213, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(0, 155, 213, 0); }
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-solid) 50%, transparent); }
+  70% { box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent-solid) 0%, transparent); }
+  100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-solid) 0%, transparent); }
 }
 
 .testing-pulse {
@@ -1482,10 +1512,10 @@ input[type="range"]::-webkit-slider-thumb:hover {
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
-  padding-top: max(16px, env(safe-area-inset-top, 16px));
-  padding-bottom: max(16px, env(safe-area-inset-bottom, 16px));
-  padding-left: max(40px, env(safe-area-inset-left, 40px));
-  padding-right: max(16px, env(safe-area-inset-right, 16px));
+  padding-top: max(16px, var(--inset-top));
+  padding-bottom: max(16px, var(--inset-bottom));
+  padding-left: max(40px, var(--inset-left));
+  padding-right: max(16px, var(--inset-right));
   background: var(--bg-color);
   color: var(--text-color);
   font-family: var(--font-sans);
@@ -1501,8 +1531,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .landscape-overlay-reverse {
   transform-origin: top left;
   transform: rotate(-90deg) translateX(-100%);
-  padding-left: max(16px, env(safe-area-inset-left, 16px));
-  padding-right: max(40px, env(safe-area-inset-right, 40px));
+  padding-left: max(16px, var(--inset-left));
+  padding-right: max(40px, var(--inset-right));
 }
 
 .mobile-app,
@@ -1520,15 +1550,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
 /* Pull-to-refresh centered floating indicator */
 .pull-refresh-indicator {
   position: fixed;
-  top: max(12px, env(safe-area-inset-top, 12px));
+  top: max(12px, var(--inset-top));
   left: 50%;
   transform: translateX(-50%);
   width: 38px;
   height: 38px;
   border-radius: 50%;
-  background: var(--card-bg, #18181b);
-  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
-  box-shadow: 0 8px 24px var(--modal-shadow, rgba(0, 0, 0, 0.45));
+  background: var(--card-bg);
+  border: 1px solid transparent;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1540,9 +1570,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 [data-theme="light"] .pull-refresh-indicator {
-  background: #ffffff;
-  border-color: rgba(0, 0, 0, 0.1);
-  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.15);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
 }
 
 /* Volume sliders in the device control panel: a slightly thicker track whose filled part is drawn inline. */
@@ -1564,7 +1592,7 @@ input[type="range"].volume-slider {
   flex: none;
   padding: 7px 14px;
   font-size: 12.5px;
-  border-radius: 6px;
+  border-radius: 10px;
 }
 @media (max-width: 768px) {
   #tab-settings .card {
@@ -1582,7 +1610,8 @@ html.tv [tabindex]:focus,
 html.tv button:focus,
 html.tv select:focus,
 html.tv input:focus {
-  outline: 3px solid var(--accent-color) !important;
+  outline: 4px solid var(--focus-ring) !important;
+  box-shadow: 0 0 0 7px rgba(76, 195, 245, 0.35) !important;
   outline-offset: 2px !important;
 }
 /* Cards and dialogs clip (or crowd) anything drawn outside their controls, so a ring inside them is drawn
@@ -1606,7 +1635,7 @@ html.tv .custom-scrollbar input:focus {
 html.tv .nav-item:focus,
 html.tv .nav-item:focus-visible {
   outline-offset: -3px !important;
-  border-radius: 10px;
+  border-radius: 14px;
   background: rgba(255, 255, 255, 0.08);
   color: var(--accent-color);
 }
@@ -1637,10 +1666,268 @@ html.tv body {
   width: 44px;
   height: 44px;
   padding: 0;
-  border-radius: 10px;
+  border-radius: 14px;
   background: var(--card-bg, rgba(255, 255, 255, 0.04));
   border: 1px solid var(--border-color);
   color: var(--text-color);
   font-size: 13px;
   font-weight: 600;
+}
+
+/* ===== Accessibility ===== */
+
+/* Keyboard and D-pad focus. Many controls set outline:none inline (for mouse clicks), so the ring is
+   !important; :focus-visible keeps it off for pointer clicks. --focus-ring is >= 7:1 on both themes. */
+:where(button, a[href], summary, select, [role="button"], [role="switch"], [role="tab"], [role="option"], [role="menuitem"], [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 2px;
+}
+:where(input, textarea):focus-visible {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 1px;
+}
+/* The switch's checkbox is invisible, so its focus is drawn on the visible track. */
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+/* The menu clips anything outside its items, so the ring is drawn inside. */
+.nav-item:focus-visible {
+  outline-offset: -2px;
+}
+
+/* Text for screen readers only. */
+.sr-only {
+  position: absolute !important;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Long device and file names: one line with an ellipsis (the full name goes in a title attribute). */
+.truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A button that looks like plain content (rows, tiles, sort headers that used to be clickable divs). */
+.btn-reset {
+  appearance: none;
+  -webkit-appearance: none;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+/* Users who ask for less motion get none: transitions are instant and spinners stand still. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ===== Notices (utils/toast.ts) ===== */
+.toast-stack {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 24px;
+  z-index: 60000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(440px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.toast-region {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 12px 12px 14px;
+  border-radius: 18px;
+  background: var(--modal-bg);
+  color: var(--text-color);
+  border: 1px solid var(--border-color);
+  border-left: 4px solid var(--accent-color);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  font-size: 13.5px;
+  line-height: 1.45;
+  animation: fadeIn 0.2s ease-out;
+}
+.toast-error { border-left-color: var(--danger-text); }
+.toast-success { border-left-color: var(--active-dot); }
+.toast-icon { flex-shrink: 0; margin-top: 1px; color: var(--accent-color); }
+.toast-error .toast-icon { color: var(--danger-text); }
+.toast-success .toast-icon { color: var(--active-dot); }
+.toast-message { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.toast-close {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -4px -2px -4px 0;
+  border-radius: 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.toast-close:hover { background: var(--input-bg); color: var(--text-color); }
+
+/* ===== Empty, error and loading states ===== */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+  padding: 36px 20px;
+  color: var(--text-muted);
+}
+.empty-state-icon { color: var(--text-muted); opacity: 0.8; margin-bottom: 4px; }
+.empty-state-error .empty-state-icon { color: var(--danger-text); opacity: 1; }
+.empty-state-title { font-size: 15px; font-weight: 700; color: var(--text-color); }
+.empty-state-hint { font-size: 13px; line-height: 1.5; max-width: 420px; }
+.empty-state-action { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.spinner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 24px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.spinner-inline { display: inline-flex; padding: 0; }
+.spinner .spin { color: var(--accent-color); }
+
+/* ===== Responsive layout ===== */
+
+/* Narrow windows and tablets (not the TV): the menu becomes an icon rail so the page keeps its width.
+   Each item keeps its name as aria-label and title. */
+@media (min-width: 769px) and (max-width: 1024px) {
+  html:not(.tv) .sidebar {
+    width: 68px;
+    padding: 12px 8px;
+  }
+  html:not(.tv) .nav-label {
+    display: none;
+  }
+  html:not(.tv) .nav-item {
+    justify-content: center;
+  }
+  html:not(.tv) .tab-scroll {
+    padding: 22px 18px 30px 18px;
+  }
+}
+
+/* Phones held sideways: short screens lose the least height to bars and padding. */
+@media (max-height: 500px) and (orientation: landscape) {
+  html:not(.tv) .sidebar {
+    width: 64px;
+    padding: 6px;
+  }
+  html:not(.tv) .nav-label {
+    display: none;
+  }
+  html:not(.tv) .nav-item {
+    justify-content: center;
+    height: 38px;
+  }
+  html:not(.tv) .tab-scroll {
+    padding: 12px 16px 20px 16px;
+  }
+  html:not(.tv) .popup-overlay .card,
+  html:not(.tv) .modal-dialog-card {
+    max-height: calc(100vh - 24px);
+    overflow-y: auto;
+  }
+}
+
+/* Small phones (360 px and below): tighter spacing, and the device name in the top bar gives way first. */
+@media (max-width: 400px) {
+  .tab-scroll {
+    padding: 12px 12px 24px 12px !important;
+  }
+  .card {
+    padding: 14px 12px !important;
+  }
+  .page-header-container h1 {
+    font-size: 19px !important;
+  }
+  .topbar-device-card #header-device-name {
+    max-width: 80px !important;
+  }
+  .modal-dialog-card,
+  .popup-overlay .card {
+    width: calc(100vw - 24px) !important;
+    padding: 18px 16px !important;
+  }
+  .toast-stack {
+    width: calc(100vw - 24px);
+  }
+}
+
+/* On a phone the notices sit above the bottom tab bar. */
+@media (max-width: 768px) {
+  .toast-stack {
+    bottom: calc(84px + var(--inset-bottom));
+  }
+}
+
+/* Large desktop windows: let pages use more of the width. */
+@media (min-width: 1600px) {
+  html:not(.tv) .page-container {
+    max-width: 1200px;
+  }
+}
+
+/* TV, seen from across the room: a thicker ring with a halo, and larger notices. */
+html.tv .toast {
+  font-size: 18px;
+  padding: 16px 18px;
+}
+html.tv .toast-stack {
+  width: min(640px, calc(100vw - 64px));
+  bottom: 40px;
+}
+html.tv .empty-state-title { font-size: 20px; }
+html.tv .empty-state-hint { font-size: 16px; }
+html.tv .nav-label { font-size: 16px; }
+
+/* File rows and tiles use contain: paint, which clips a ring drawn outside them, so theirs is drawn inside;
+   and a tile's action buttons (shown on hover) also show while focus is inside the tile, so keyboard and
+   D-pad users can reach them. */
+.fx-row:focus-visible,
+.fx-cell:focus-visible,
+.fx-root:focus-visible {
+  outline-offset: -2px;
+}
+.fx-cell:focus-within .fx-cell-actions {
+  opacity: 1;
 }

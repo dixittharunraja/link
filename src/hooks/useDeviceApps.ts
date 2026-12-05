@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { LinkApi } from '../vite-env';
+import { link } from '../bridge/link';
 
 export interface DeviceApp {
   package: string;
@@ -34,14 +34,14 @@ function writeJson(key: string, value: unknown): void {
  * show at once, before the device answers. Pins are kept in this device's local storage.
  */
 export function useDeviceApps(deviceId: string, enabled: boolean) {
-  const linkApi = (window as any).link as LinkApi;
+  const linkApi = link;
   const [apps, setApps] = useState<DeviceApp[]>(() => readJson<DeviceApp[]>(appsKey(deviceId), []));
   const [pinned, setPinned] = useState<DeviceApp[]>(() => readJson<DeviceApp[]>(pinnedKey(deviceId), []));
   const [loading, setLoading] = useState(false);
   const loadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refresh = useCallback(() => {
-    if (!linkApi?.requestDeviceApps) return;
+    if (!linkApi.supports('deviceApps')) return;
     setLoading(true);
     if (loadingTimer.current) clearTimeout(loadingTimer.current);
     // The device may be asleep or not allow this: stop showing "loading" rather than wait forever.
@@ -50,7 +50,7 @@ export function useDeviceApps(deviceId: string, enabled: boolean) {
   }, [deviceId, linkApi]);
 
   useEffect(() => {
-    if (!enabled || !linkApi?.onDeviceAppsReceived) return;
+    if (!enabled || !linkApi.onDeviceAppsReceived) return;
     const unsub = linkApi.onDeviceAppsReceived((fromId, list) => {
       if (fromId !== deviceId) return;
       setApps(list);
@@ -88,7 +88,7 @@ export function useDeviceApps(deviceId: string, enabled: boolean) {
 
   const launch = useCallback(
     (pkg: string) => {
-      linkApi?.launchDeviceApp?.(deviceId, pkg)?.catch(() => {});
+      linkApi.launchDeviceApp(deviceId, pkg).catch(() => {});
     },
     [deviceId, linkApi],
   );

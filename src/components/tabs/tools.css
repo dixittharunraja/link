@@ -1,0 +1,162 @@
+/* Tools tab: the grid of tool tiles and the dialog a tool opens in. Classes are prefixed tab-tool-;
+   these values used to be inline styles. */
+.tab-tools-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+  gap: 18px;
+}
+
+.tab-tools-item {
+  display: flex;
+}
+
+/* A tile is a .card that is also a <button>: it keeps the card's look, not the button's. The light
+   theme's button rule sets a colour no single class can outrank, hence the !important. */
+.card.tab-tool-card {
+  cursor: pointer;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+  color: inherit !important;
+  text-align: left;
+  /* The global button rule sets nowrap; a tile's description must wrap inside it. */
+  white-space: normal;
+}
+
+.tab-tool-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.tab-tool-tile {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 13px;
+  background: var(--accent-soft);
+}
+
+.tab-tool-icon {
+  color: var(--accent-color);
+  flex-shrink: 0;
+}
+
+/* A live session: a green dot in the card's top-right corner with a soft ring, positioned so it takes no space. */
+.tab-tool-live {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--active-dot);
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.2);
+}
+
+/* A tool's name is something to read and pick, so it is a plain title rather than a small section label. */
+.card-title.tab-tool-title {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--text-color);
+}
+
+.tab-tool-desc {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* A phone: two tiles a row. The name stays beside a smaller icon, and the blurb is cut at three lines
+   (screen readers still get all of it through aria-describedby). */
+@media (max-width: 768px) {
+  .tab-tools-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .card.tab-tool-card {
+    padding: 14px !important;
+    gap: 10px;
+  }
+  .tab-tool-head {
+    gap: 9px;
+  }
+  .tab-tool-tile {
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+  }
+  .card-title.tab-tool-title {
+    font-size: 14px;
+    line-height: 1.2;
+  }
+  .tab-tool-desc {
+    font-size: 12px;
+    line-height: 1.4;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .tab-tool-live {
+    top: 10px;
+    right: 10px;
+  }
+}
+
+.tab-tool-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  animation: fadeIn 0.15s ease;
+}
+
+.tab-tool-dialog {
+  width: 100%;
+  max-width: 540px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--modal-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 22px;
+  padding: 20px 24px;
+  box-shadow: 0 20px 50px var(--modal-shadow);
+  overflow: hidden;
+}
+
+/* File Transfer lists files side by side, so its dialog is wider. */
+.tab-tool-dialog.tab-tool-dialog-wide {
+  max-width: 640px;
+}
+
+.tab-tool-body {
+  flex: 1;
+  overflow-y: auto;
+  margin-right: -8px;
+  padding-right: 8px;
+}

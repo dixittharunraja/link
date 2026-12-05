@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.security.LinkShareUris;
+
 import android.content.ClipData;
 import android.content.Intent;
 import android.net.Uri;
@@ -12,6 +14,8 @@ import androidx.activity.OnBackPressedCallback;
 public class MainActivity extends TauriActivity {
     private WebView webView;
     // The running activity, for LinkRemoteInput to offer typed text to the page (null when not in front).
+    // Set in onResume and cleared in onPause, so it never outlives the visible activity.
+    @android.annotation.SuppressLint("StaticFieldLeak")
     private static volatile MainActivity sForeground;
 
     // Wry's default back handling walks the WebView's history; Link is a single-page app that
@@ -27,7 +31,8 @@ public class MainActivity extends TauriActivity {
         super.onCreate(savedInstanceState);
 
         if (isTv()) {
-            // The manifest locks portrait for phones; a TV is always landscape.
+            // Phones and tablets follow the device orientation (the layout is responsive); a TV is
+            // always landscape.
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         }
 
@@ -64,15 +69,18 @@ public class MainActivity extends TauriActivity {
         java.util.List<String> uris = new java.util.ArrayList<>();
         for (int i = 0; i < clip.getItemCount(); i++) {
             Uri uri = clip.getItemAt(i).getUri();
-            if (uri == null) continue;
+            // This activity is exported: anyone can send ACTION_SHARED_FILES here, so the same rule
+            // as ShareActivity applies (no file: URIs, nothing from Link's own providers).
+            if (!LinkShareUris.acceptable(uri, getPackageName())) continue;
             try {
                 // Only some providers allow it; when they do the files stay readable after this screen is gone.
                 getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (Exception ignored) {
+                // Only some providers allow a lasting grant; without it the files are read while this screen is open.
             }
             uris.add(uri.toString());
         }
-        LinkPlugin.deliverSharedFiles(uris);
+        LinkCore.deliverSharedFiles(uris);
     }
 
     // A TV remote's Back arrives as a key event that the WebView consumes itself (stepping back through
@@ -90,8 +98,7 @@ public class MainActivity extends TauriActivity {
     }
 
     private boolean isTv() {
-        android.app.UiModeManager uiMode = (android.app.UiModeManager) getSystemService(UI_MODE_SERVICE);
-        return uiMode != null && uiMode.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
+        return LinkIdentity.isTv(this);
     }
 
     @Override
@@ -114,7 +121,7 @@ public class MainActivity extends TauriActivity {
     static boolean offerRemoteInputToPage(String text, String key, android.webkit.ValueCallback<Boolean> result) {
         final MainActivity activity = sForeground;
         final boolean typing = text != null && !text.isEmpty();
-        final String upper = key == null ? "" : key.toUpperCase();
+        final String upper = key == null ? "" : key.toUpperCase(java.util.Locale.ROOT);
         final boolean editKey = upper.equals("DELETE") || upper.equals("BACKSPACE") || upper.equals("ENTER");
         if (activity == null || activity.webView == null || (!typing && !editKey)) return false;
         final String script = "window.__linkRemoteText ? window.__linkRemoteText("
@@ -124,9 +131,42 @@ public class MainActivity extends TauriActivity {
         return true;
     }
 
+    // ---- System bars ----
+    // The app draws edge to edge, but the WebView reports env(safe-area-inset-*) as 0 for the status and
+    // navigation bars on many Android versions, so with the three-button bar the page ran under it. The real
+    // insets (system bars and display cutout, in CSS pixels) are measured here and handed to the page, which
+    // uses them as --inset-top/right/bottom/left (index.css).
+    private static volatile int[] sInsets = {0, 0, 0, 0};
+
+    /** The latest system insets in CSS pixels: top, right, bottom, left. */
+    static int[] systemInsets() {
+        return sInsets.clone();
+    }
+
+    private void watchSystemInsets(WebView view) {
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(view, (v, windowInsets) -> {
+            androidx.core.graphics.Insets bars = windowInsets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.systemBars()
+                            | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
+            float density = v.getResources().getDisplayMetrics().density;
+            int[] next = {
+                Math.round(bars.top / density), Math.round(bars.right / density),
+                Math.round(bars.bottom / density), Math.round(bars.left / density),
+            };
+            if (!java.util.Arrays.equals(next, sInsets)) {
+                sInsets = next;
+                LinkCore.emitSystemInsets(next);
+            }
+            // The WebView still gets them for its own handling (the keyboard, the display cutout).
+            return androidx.core.view.ViewCompat.onApplyWindowInsets(v, windowInsets);
+        });
+        androidx.core.view.ViewCompat.requestApplyInsets(view);
+    }
+
     @Override
     public void onWebViewCreate(WebView view) {
         webView = view;
+        watchSystemInsets(view);
         WebSettings settings = view.getSettings();
         settings.setSupportZoom(false);
         settings.setBuiltInZoomControls(false);

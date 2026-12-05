@@ -10,7 +10,9 @@ pub struct Battery {
 #[cfg(windows)]
 pub fn battery() -> Option<Battery> {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: SYSTEM_POWER_STATUS is plain data, for which all-zero bytes are a valid value.
     let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: status is a valid, writable SYSTEM_POWER_STATUS for the duration of the call.
     if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
         return None;
     }
@@ -30,6 +32,7 @@ pub fn battery() -> Option<Battery> {
 
 #[cfg(windows)]
 pub fn lock_workstation() -> bool {
+    // SAFETY: LockWorkStation takes no arguments and touches no memory of ours.
     unsafe { windows_sys::Win32::System::Shutdown::LockWorkStation() != 0 }
 }
 
@@ -43,6 +46,7 @@ pub fn lock_workstation() -> bool {
 pub fn is_locked() -> bool {
     use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, SwitchDesktop};
     const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+    // SAFETY: every handle opened here is closed before returning, and none is used after.
     unsafe {
         let desktop = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
         if desktop.is_null() {

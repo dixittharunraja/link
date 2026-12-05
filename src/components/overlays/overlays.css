@@ -1,0 +1,540 @@
+/* Full-screen remote overlays: Presenter, Remote Input and the TV remote. Class prefix: ov-.
+ *
+ * Buttons: index.css themes every <button> (hover, and a long light-theme selector with ids in it). These
+ * buttons used to pin their colours inline, which beat all of that, so the few properties that differ are
+ * marked !important here to keep them looking the same in both themes. */
+
+/* The surface in portrait, clear of the phone's notch and gesture bar. Sideways, the landscape-overlay class
+   (useLandscapeOrientation) lays it out and .ov-rotated swaps its size. */
+.ov-surface {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: max(16px, var(--inset-top)) max(16px, var(--inset-right))
+    max(16px, var(--inset-bottom)) max(16px, var(--inset-left));
+  background: var(--bg-color);
+  color: var(--text-color);
+  font-family: var(--font-sans);
+  z-index: 10000;
+  overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
+  user-select: none;
+}
+
+/* The TV remote stacks its content from the top and scrolls its app grid, so it keeps default alignment. */
+.ov-surface--top {
+  align-items: normal;
+  justify-content: normal;
+  touch-action: auto;
+}
+
+.ov-rotated {
+  width: 100vh;
+  height: 100vw;
+}
+
+.ov-header {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: bold;
+  color: var(--text-color);
+}
+
+.ov-header--spaced {
+  padding-bottom: 12px;
+}
+
+.ov-title {
+  font: inherit;
+  margin: 0;
+}
+
+.ov-help {
+  font-size: 13px;
+  color: var(--text-muted);
+  white-space: pre-line;
+}
+
+.ov-span-2 { grid-column: span 2; }
+.ov-span-3 { grid-column: span 3; }
+.ov-span-4 { grid-column: span 4; }
+
+.ov-btn {
+  padding: 10px 4px;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.02) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-muted) !important;
+}
+
+.ov-btn--strong {
+  color: var(--text-color) !important;
+  font-weight: bold;
+}
+
+.ov-btn--bold {
+  background: rgba(255, 255, 255, 0.03) !important;
+  font-weight: bold;
+}
+
+/* ----- Presenter ----- */
+
+.ov-pres-drag {
+  width: 100%;
+  flex: 1;
+  margin: 16px 0;
+  padding: 16px;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 14px;
+  text-align: center;
+  touch-action: none;
+}
+
+.ov-pres-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+.ov-pres-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.ov-pres-grid--row {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+/* ----- Remote Input ----- */
+
+.ov-input-surface {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  color: #fff;
+  text-align: center;
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+.ov-toolbar5 {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+  padding-top: 12px;
+}
+
+/* ----- TV remote ----- */
+
+.ov-kbd-header {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ov-kbd-title {
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.ov-tabs {
+  display: flex;
+  width: 100%;
+  margin-top: 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.ov-tab {
+  flex: 1;
+  padding: 8px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  background: rgba(127, 127, 127, 0.08) !important;
+  border: none !important;
+  color: var(--text-color) !important;
+}
+
+.ov-tab--active {
+  background: var(--accent-solid, #0077a8) !important;
+  color: var(--btn-primary-text) !important;
+}
+
+.ov-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  font-size: 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.ov-action--small {
+  padding: 4px 10px;
+}
+
+/* The D-pad and the number pad. Key sizes per layout: a desktop dialog, a phone upright, a phone sideways. */
+.ov-pad {
+  display: grid;
+  grid-template-columns: repeat(3, var(--ov-key));
+  gap: 8px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ov-pad--desktop { --ov-key: 54px; --ov-num-key: 41px; }
+.ov-pad--phone { --ov-key: 72px; --ov-num-key: 54px; }
+.ov-pad--sideways { --ov-key: 56px; --ov-num-key: 42px; }
+
+.ov-key {
+  width: var(--ov-key);
+  height: var(--ov-key);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  font-size: 15px;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.15s ease;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.ov-key--num {
+  height: var(--ov-num-key);
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-key--accent {
+  background: var(--accent-gradient) !important;
+  color: var(--btn-primary-text) !important;
+  font-weight: 700;
+}
+
+.ov-keyrow {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+}
+
+.ov-numpad-glyph {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+}
+
+.ov-volume {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 360px;
+  margin: 0 auto;
+}
+
+.ov-volume-slider {
+  flex: 1;
+  min-width: 0;
+}
+
+.ov-volume-value {
+  width: 34px;
+  flex-shrink: 0;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-volume-label {
+  flex: 1;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* The D-pad screen: a column upright; sideways the pad on the left and the rest beside it. */
+.ov-kbd-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  margin-top: 6px;
+  width: 100%;
+}
+
+.ov-kbd-col--fill {
+  flex: 1;
+  min-height: 0;
+  justify-content: center;
+}
+
+.ov-kbd-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 24px;
+  margin-top: 6px;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+}
+
+.ov-kbd-side {
+  flex: 1;
+  min-width: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  justify-content: center;
+}
+
+/* Touchpad and pen panels */
+.ov-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  width: 100%;
+}
+
+.ov-panel--fill {
+  flex: 1;
+  min-height: 0;
+}
+
+.ov-pad-area,
+.ov-pen-canvas {
+  width: 100%;
+  touch-action: none;
+  border: 1.5px dashed var(--border-color);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.01);
+}
+
+.ov-pad-area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 12px;
+  text-align: center;
+  line-height: 1.6;
+}
+
+.ov-pen-canvas {
+  height: 160px;
+}
+
+.ov-pen-canvas--fill {
+  height: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.ov-pen-help {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ov-toolbar {
+  width: 100%;
+  display: grid;
+  gap: 8px;
+}
+
+.ov-toolbar--6 { grid-template-columns: repeat(6, 1fr); }
+.ov-toolbar--7 { grid-template-columns: repeat(7, 1fr); }
+.ov-toolbar--12 { grid-template-columns: repeat(12, 1fr); }
+
+/* Apps: favourites on the main screens, and the full grid */
+.ov-favs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ov-favs-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+/* Centred, but "safe" keeps a row wider than the screen scrollable from its first app. */
+.ov-favs-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  max-width: 100%;
+  justify-content: safe center;
+}
+
+.ov-fav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: 12px;
+  font-size: 12px;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.ov-fav-label {
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ov-app-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 4.84px;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.ov-app-icon--lg {
+  width: 40px;
+  height: 40px;
+  border-radius: 8.8px;
+  font-size: 20px;
+}
+
+.ov-app-icon--letter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-color);
+  color: #000;
+  font-weight: 700;
+}
+
+.ov-apps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+}
+
+.ov-apps-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ov-apps-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 24px 12px;
+  line-height: 1.6;
+}
+
+.ov-apps-grid {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
+  gap: 8px;
+  align-content: start;
+}
+
+.ov-app-cell {
+  position: relative;
+}
+
+.ov-app {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 6px 8px;
+  border-radius: 14px;
+  font-size: 11.5px;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.04) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.ov-app-label {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.ov-pin {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  background: transparent !important;
+  border: none !important;
+  color: var(--text-muted) !important;
+}
+
+.ov-pin--on {
+  color: #fbbf24 !important;
+}

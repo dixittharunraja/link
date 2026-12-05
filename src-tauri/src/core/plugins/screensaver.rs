@@ -12,6 +12,7 @@ static OWNER: OnceLock<Mutex<Sender<bool>>> = OnceLock::new();
 #[cfg(windows)]
 fn set_awake(on: bool) {
     use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED};
+    // SAFETY: SetThreadExecutionState only takes flags and touches no memory of ours.
     unsafe {
         SetThreadExecutionState(if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED } else { ES_CONTINUOUS });
     }

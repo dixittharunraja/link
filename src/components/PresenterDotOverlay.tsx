@@ -1,4 +1,5 @@
 import React, { useRef, useEffect, useState, MutableRefObject } from 'react';
+import './overlays/presenterDot.css';
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 
@@ -17,7 +18,7 @@ interface PresenterDotOverlayProps {
 
 // Android's in-app fallback dot (when Link may not draw over other apps): a bare dot with no chrome.
 // The desktop draws its own in a native click-through window (core/presenter.rs); here the dot
-// renders in the app's WebView with pointerEvents:'none' so it never blocks touches.
+// renders in the app's WebView with pointer-events: none so it never blocks touches.
 const PresenterDotOverlay: React.FC<PresenterDotOverlayProps> = ({ moveHandlerRef, onClose }) => {
   const posRef = useRef({ x: 0.5, y: 0.5 });
   const dotRef = useRef<HTMLDivElement>(null);
@@ -54,29 +55,10 @@ const PresenterDotOverlay: React.FC<PresenterDotOverlayProps> = ({ moveHandlerRe
   if (!visible) return null;
 
   return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        background: 'transparent',
-        pointerEvents: 'none',
-        zIndex: 9999,
-      }}
-    >
-      <div
-        ref={dotRef}
-        style={{
-          position: 'absolute',
-          width: '14px',
-          height: '14px',
-          borderRadius: '50%',
-          background: 'rgba(255, 0, 0, 0.85)',
-          boxShadow: '0 0 8px 2px rgba(255, 0, 0, 0.5)',
-          transform: 'translate(-50%, -50%)',
-          left: '50%',
-          top: '50%',
-        }}
-      />
+    // Purely visual (the presenter's laser dot), so hidden from screen readers.
+    <div aria-hidden="true" className="ov-dot-layer">
+      {/* The position is the one dynamic value: it starts centred and each move rewrites it. */}
+      <div ref={dotRef} className="ov-dot" style={{ left: '50%', top: '50%' }} />
     </div>
   );
 };

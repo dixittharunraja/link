@@ -6,7 +6,9 @@ package in.rodix.link;
 //
 // A tool's QR carries the host's key fingerprint and a one-time token. The guest that scans it checks
 // the fingerprint before saying anything (so there is no PIN to compare) and presents the token in the
-// address it dials (wss://host:port/?t=TOKEN). The host takes each token once. The host's Accept
+// address it dials (wss://host:port/?t=TOKEN). Every device that scans the code on screen may use its
+// token (several phones join one session), and the token from before the last redraw stays good until
+// it expires. The host's Accept
 // button is still the gate: a token only proves the guest scanned the code on this screen. A guest
 // that typed the address has no token and goes through the PIN as before.
 
@@ -55,7 +57,7 @@ public final class LinkGuestAccess {
      * running the tool on purpose, so it is asked about via the PIN.
      */
     public static LinkPairingWindow.Admission admit(int port, String token) {
-        return window(port).admit(token, true, System.currentTimeMillis());
+        return window(port).admitReusable(token, System.currentTimeMillis());
     }
 
     /** True when the guest must be refused outright (a token this tool did not issue, or one already used). */
@@ -65,7 +67,7 @@ public final class LinkGuestAccess {
                 || admission == LinkPairingWindow.Admission.CONFLICT;
     }
 
-    /** Whom to tell when a second guest presents a token that was already used (set by LinkPlugin). */
+    /** Whom to tell when a second guest presents a token that was already used (set by LinkCore). */
     public static void setConflictListener(Consumer<String> listener) {
         conflictListener = listener;
     }
@@ -126,23 +128,19 @@ public final class LinkGuestAccess {
     }
 
     /**
-     * Whether the host that answered holds the key named by the QR (true when there was no QR to check).
-     * Call from onOpen, once the TLS handshake is done; on false, close the connection and report
-     * MISMATCH without sending anything.
+     * The socket factory for a guest tool's connection. After a QR scan the handshake accepts only the
+     * key the QR named (LinkPinning.exact), so a machine in the middle fails before anything is sent;
+     * without one, any key may answer and the PIN both screens show decides.
      */
-    public static boolean verifyHost(Scan scan, WebSocketClient client) {
-        if (scan == null) return true;
-        try {
-            Socket socket = client.getSocket();
-            if (!(socket instanceof SSLSocket)) return false;
-            Certificate[] chain = ((SSLSocket) socket).getSession().getPeerCertificates();
-            if (chain.length == 0) return false;
-            byte[] hash = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
-            StringBuilder hex = new StringBuilder();
-            for (byte b : hash) hex.append(String.format("%02x", b));
-            return hex.toString().equals(scan.fingerprint);
-        } catch (Exception e) {
-            return false;
-        }
+    public static javax.net.SocketFactory socketFactory(java.security.cert.X509Certificate myCert, java.security.PrivateKey myKey, Scan scan) throws Exception {
+        LinkPinning.Policy policy = scan != null ? LinkPinning.exact(scan.fingerprint) : LinkPinning.presented();
+        return LinkPinning.context(myCert, myKey, policy).getSocketFactory();
+    }
+
+    /** What to tell the user about a failed guest connection: MISMATCH when the host was not the one in
+     *  the QR, else the error's own message. */
+    public static String errorText(Exception error) {
+        if (LinkPinning.isPinMismatch(error)) return MISMATCH;
+        return error != null ? error.getMessage() : null;
     }
 }

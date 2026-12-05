@@ -1,4 +1,6 @@
 // Custom-layout data model and math utilities for virtual joystick overlays.
+import { t } from '../i18n';
+import '../i18n/en/joystick';
 
 export type JoystickLayout = string;
 
@@ -91,12 +93,18 @@ export const BUILTIN_MODES_STORAGE_KEY = 'link-joystick-builtin-modes';
 
 export const genPresetId = () => `preset-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 
-export function nextPresetName(baseName: string, existing: CustomPreset[]): string {
-  const label = baseName === 'Classic' || baseName === 'Driving' ? 'Custom' : `${baseName} copy`;
-  if (!existing.some((p) => p.name === label)) return label;
+/**
+ * A name no existing preset uses: "Custom" for a copy of a built-in layout (pass null), "<name> copy" for a copy of
+ * a preset, with a number added when that is taken ("Custom 2").
+ */
+export function nextPresetName(copiedPresetName: string | null, existing: CustomPreset[]): string {
+  const label =
+    copiedPresetName === null ? t('joystick.preset.custom') : t('joystick.preset.copyOf', { name: copiedPresetName });
+  const taken = (name: string) => existing.some((p) => p.name === name);
+  if (!taken(label)) return label;
   let n = 2;
-  while (existing.some((p) => p.name === `${label} ${n}`)) n++;
-  return `${label} ${n}`;
+  while (taken(t('joystick.preset.numbered', { name: label, n }))) n++;
+  return t('joystick.preset.numbered', { name: label, n });
 }
 
 export interface BuiltinModes {
@@ -108,7 +116,7 @@ const DEFAULT_BUILTIN_MODES: BuiltinModes = {
   driving: { ...DEFAULT_ACTIVE_MODES, ltMode: 'pull', rtMode: 'pull' },
 };
 function normalizeBuiltinModes(stored: unknown): BuiltinModes {
-  const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, any>;
+  const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>;
   return {
     classic: raw.classic ? normalizeActiveModes(raw.classic) : DEFAULT_BUILTIN_MODES.classic,
     driving: raw.driving ? normalizeActiveModes(raw.driving) : DEFAULT_BUILTIN_MODES.driving,
@@ -128,8 +136,8 @@ function normalizeSensitivityValue(v: unknown): number {
 }
 
 function normalizeActiveModes(stored: unknown): ActiveModes {
-  const obj = (stored && typeof stored === 'object' ? stored : {}) as Record<string, any>;
-  const src = (obj.modes && typeof obj.modes === 'object') ? (obj.modes as Record<string, any>) : obj;
+  const obj = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>;
+  const src = (obj.modes && typeof obj.modes === 'object') ? (obj.modes as Record<string, unknown>) : obj;
   return {
     ltMode: normalizeTriggerModeLoose(src.ltMode) ?? 'tap',
     rtMode: normalizeTriggerModeLoose(src.rtMode) ?? 'tap',
@@ -192,10 +200,10 @@ export const DEFAULT_DRIVING_LAYOUT: CustomPositions = {
 
 function normalizeCustomPositions(stored: unknown): CustomPositions {
   const out = {} as CustomPositions;
-  const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, any>;
+  const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>;
   for (const key of Object.keys(DEFAULT_CUSTOM_LAYOUT) as ControlId[]) {
     const fallback = DEFAULT_CUSTOM_LAYOUT[key];
-    const s = raw[key];
+    const s = raw[key] as Record<string, unknown> | null | undefined;
     if (!s || typeof s !== 'object') { out[key] = { ...fallback }; continue; }
     const legacyScale = typeof s.scale === 'number' ? s.scale : undefined;
     out[key] = {
@@ -209,10 +217,10 @@ function normalizeCustomPositions(stored: unknown): CustomPositions {
 }
 
 function normalizeCustomPreset(stored: unknown, fallbackId: string): CustomPreset {
-  const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, any>;
+  const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>;
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : fallbackId,
-    name: typeof raw.name === 'string' && raw.name ? raw.name : 'Custom',
+    name: typeof raw.name === 'string' && raw.name ? raw.name : t('joystick.preset.custom'),
     dpadMode: raw.dpadMode === 'separate' ? 'separate' : 'combined',
     faceMode: raw.faceMode === 'separate' ? 'separate' : 'combined',
     modes: normalizeActiveModes(raw),

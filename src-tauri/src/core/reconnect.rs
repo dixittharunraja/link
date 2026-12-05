@@ -34,8 +34,9 @@ const SETTLE: Duration = Duration::from_secs(30);
 const SWEEP_FIRST_GAP: Duration = Duration::from_secs(10);
 const SWEEP_MAX_GAP: Duration = Duration::from_secs(1800);
 // With nothing paired, or everything connected, the loop only waits for a wake (a connection ending, a device heard,
-// Add Device opening) and checks for a network change this often.
-const PARK: Duration = Duration::from_secs(3);
+// Add Device opening) and checks for a network change this often. A network change that matters drops the
+// connections, and that wakes the loop at once, so this is only a backstop and can be slow.
+const PARK: Duration = Duration::from_secs(30);
 // How often Link devices on the tailnet are announced to (see tailnet_announce_targets).
 const TAILNET_REFRESH: Duration = crate::core::discovery::TAILNET_ANNOUNCE;
 
@@ -136,13 +137,15 @@ impl DeviceManager {
                         let _ = app.emit("local-addresses-changed", ());
                     }
                     manager.probe_connections().await;
+                    // The rendezvous connection and any tunnel ran over the old network.
+                    manager.net.internet.restart();
                 }
                 // Announcements go over Tailscale only while this device is visible and the user allowed
                 // Tailscale: a broadcast does not cross it, so each goes straight to a device's address.
                 let on_tailnet = addresses.iter().any(|ip| is_tailscale_ip(*ip));
-                let remote = manager.settings.lock().is_ok_and(|s| s.get_bool(REMOTE_SETTING, false)) && on_tailnet;
+                let remote = manager.stores.settings.lock().is_ok_and(|s| s.get_bool(REMOTE_SETTING, false)) && on_tailnet;
                 manager.discovery.set_remote_discovery(remote);
-                let pairing = manager.pairing_window.lock().is_ok_and(|w| w.is_open(Instant::now()));
+                let pairing = manager.pairing.pairing_window.lock().is_ok_and(|w| w.is_open(Instant::now()));
                 // Opening Add Device announces at once rather than at the next refresh.
                 let due = tailnet_announced.elapsed() >= TAILNET_REFRESH || (pairing && !tailnet_pairing);
                 tailnet_pairing &= pairing;
@@ -185,9 +188,9 @@ impl DeviceManager {
     /// while the Add Device screen is open does it go to every online tailnet node, which is how a
     /// phone there that has never met this PC finds it (the phone only answers announcements).
     async fn tailnet_announce_targets(&self, pairing: bool) -> Vec<std::net::Ipv4Addr> {
-        let connected: HashSet<String> = self.active_peers.read().await.iter().filter(|(_, p)| p.trusted).map(|(id, _)| id.clone()).collect();
+        let connected: HashSet<String> = self.net.active_peers.read().await.iter().filter(|(_, p)| p.trusted).map(|(id, _)| id.clone()).collect();
         let mut targets: HashSet<std::net::Ipv4Addr> = self
-            .trust_store
+            .stores.trust_store
             .read()
             .await
             .list()
@@ -216,7 +219,7 @@ impl DeviceManager {
     /// does not wait for the heartbeat timeout.
     async fn probe_connections(&self) {
         let peers: Vec<_> = self
-            .active_peers
+            .net.active_peers
             .read()
             .await
             .iter()
@@ -244,14 +247,13 @@ impl DeviceManager {
         // A device heard again after going quiet, or at a new address, has just woken or moved: dial it now
         // rather than after the backoff its silence built up.
         let anew = self.discovery.take_heard_anew();
-        if !anew.is_empty() {
-            if let Ok(mut s) = state.lock() {
+        if !anew.is_empty()
+            && let Ok(mut s) = state.lock() {
                 for id in &anew {
                     s.backoff.remove(id);
                 }
             }
-        }
-        let trusted = self.trust_store.read().await.list();
+        let trusted = self.stores.trust_store.read().await.list();
         // So a paired device with Device Visibility off is still recognised by its anonymous announcement.
         self.discovery.set_paired(&trusted);
         // Nothing paired: nothing to dial, and nothing to announce quickly for (Add Device speeds it up).
@@ -267,7 +269,7 @@ impl DeviceManager {
             trusted.iter().filter_map(|d| map.get(&d.device_id).map(|p| (d.device_id.clone(), p.ip.clone()))).collect()
         };
         // Who is connected, read once rather than locking the peer table per device.
-        let active: HashMap<String, String> = self.active_peers.read().await.iter().filter(|(_, p)| p.trusted).map(|(id, p)| (id.clone(), p.ip.clone())).collect();
+        let active: HashMap<String, String> = self.net.active_peers.read().await.iter().filter(|(_, p)| p.trusted).map(|(id, p)| (id.clone(), p.ip.clone())).collect();
         // The adapters' networks, listed once and only if a device needs the check.
         let mut subnets: Option<Vec<(u32, u32)>> = None;
         for device in trusted {
@@ -276,13 +278,14 @@ impl DeviceManager {
             let lan_ip = discovered.get(&id).cloned().filter(|ip| !is_tailscale_addr(ip));
             let active_ip = active.get(&id).cloned();
             if let Some(active) = &active_ip {
-                if is_tailscale_addr(active) {
+                let remote = crate::core::identity::is_remote_addr(active);
+                if remote {
                     // Keep listening for the LAN while remote, so coming home is noticed quickly.
                     all_connected = false;
                 }
-                // Connected over Tailscale while the peer is heard on the LAN: we are home, so dial
+                // Connected remotely while the peer is heard on the LAN: we are home, so dial
                 // the LAN address; the duplicate rule in transport.rs drops the remote link.
-                if !(is_tailscale_addr(active) && lan_ip.is_some()) {
+                if !(remote && lan_ip.is_some()) {
                     state.lock().map(|mut s| s.backoff.remove(&id)).ok();
                     continue;
                 }

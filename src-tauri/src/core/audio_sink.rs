@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -159,6 +160,10 @@ pub struct AudioSink {
     lifecycle: tokio::sync::Mutex<()>,
     sink_client: Mutex<Option<ClientHandle>>,
     mic_client: Mutex<Option<ClientHandle>>,
+    // Bumped by every join and leave. A join whose dial finishes after a newer join or a leave finds it
+    // changed and closes, instead of playing on a connection nothing tracks any more.
+    sink_join: std::sync::atomic::AtomicU64,
+    mic_join: std::sync::atomic::AtomicU64,
     // Output device and volume for what this PC hears from each service, kept across sessions.
     sink_output: Arc<OutputSettings>,
     mic_output: Arc<OutputSettings>,
@@ -170,6 +175,28 @@ impl AudioSink {
             Service::Sink => &self.sink_client,
             Service::Mic => &self.mic_client,
         }
+    }
+
+    fn join_counter(&self, service: Service) -> &std::sync::atomic::AtomicU64 {
+        match service {
+            Service::Sink => &self.sink_join,
+            Service::Mic => &self.mic_join,
+        }
+    }
+
+    /// Starts a join; the number it returns stays current until a newer join or a leave.
+    pub(crate) fn begin_join(&self, service: Service) -> u64 {
+        self.join_counter(service).fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+    }
+
+    /// Whether `join` is still the latest: a join that finishes dialling after it was superseded must not play.
+    pub(crate) fn join_is_current(&self, service: Service, join: u64) -> bool {
+        self.join_counter(service).load(std::sync::atomic::Ordering::SeqCst) == join
+    }
+
+    /// Supersedes any join still dialling (a leave).
+    pub(crate) fn cancel_joins(&self, service: Service) {
+        self.join_counter(service).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn output(&self, service: Service) -> &Arc<OutputSettings> {
@@ -201,13 +228,13 @@ fn session_key(bytes: &[u8]) -> Option<LessSafeKey> {
 }
 
 /// The Opus encoder for the capture format (always 48 kHz stereo, see loopback.rs).
-fn new_encoder(format: Format) -> Result<OpusEncoder, String> {
+fn new_encoder(format: Format) -> Result<OpusEncoder, LinkError> {
     let channels = if format.channels == 1 { Channels::Mono } else { Channels::Stereo };
     let rate = SampleRate::try_from(format.sample_rate as i32).map_err(|e| format!("Opus cannot take {} Hz: {}", format.sample_rate, e))?;
     // Restricted low delay is Opus's music codec (CELT) on its own: it skips the speech codec's
     // extra 4 ms look-ahead, and at this bitrate music loses nothing by it.
     let mut encoder = OpusEncoder::new(rate, channels, Application::LowDelay).map_err(|e| format!("Opus encoder could not start: {}", e))?;
-    encoder.set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE)).map_err(|e| e.to_string())?;
+    encoder.set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE)).map_err(LinkError::other)?;
     // The best (and still cheap at 10 ms frames) setting, tuned for music rather than voice.
     let _ = encoder.set_complexity(10);
     let _ = encoder.set_signal(audiopus::Signal::Music);
@@ -229,7 +256,7 @@ pub(crate) fn float_sample_to_int16(sample: f32) -> i16 {
 
 // ---- hosting ----
 
-async fn begin_capture(manager: &Arc<DeviceManager>, device_id: Option<String>, udp: Arc<UdpSocket>) -> Result<(Capture, tokio::task::AbortHandle, Value), String> {
+async fn begin_capture(manager: &Arc<DeviceManager>, device_id: Option<String>, udp: Arc<UdpSocket>) -> Result<(Capture, tokio::task::AbortHandle, Value), LinkError> {
     let (capture, format, chunks) = loopback::start(device_id).await?;
     let encoder = new_encoder(format)?;
     let relay = tokio::spawn(relay_audio(manager.clone(), chunks, udp, format, encoder));
@@ -291,7 +318,7 @@ async fn relay_audio(manager: Arc<DeviceManager>, mut chunks: Chunks, udp: Arc<U
     while let Some(chunk) = chunks.recv().await {
         report.chunk_arrived();
         let captured_at = unix_millis();
-        let audible = manager.audio.with_host(|h| !h.muted && !h.listeners.is_empty()).unwrap_or(false);
+        let audible = manager.features.audio.with_host(|h| !h.muted && !h.listeners.is_empty()).unwrap_or(false);
         if !audible {
             pending.clear();
             continue;
@@ -302,7 +329,7 @@ async fn relay_audio(manager: Arc<DeviceManager>, mut chunks: Chunks, udp: Arc<U
             _ => now,
         };
         // The capture is 32-bit float, narrowed to the 16-bit integers the encoder takes.
-        pending.extend(chunk.chunks_exact(4).map(|b| float_sample_to_int16(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))));
+        pending.extend(chunk.as_chunks::<4>().0.iter().map(|b| float_sample_to_int16(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))));
         while pending.len() >= opus_frame_samples {
             // Encoded straight from the queue, then dropped from it: no copy of each frame.
             let encoded = encoder.encode(&pending[..opus_frame_samples], &mut packet);
@@ -325,7 +352,7 @@ async fn receive_hello(manager: Arc<DeviceManager>, udp: Arc<UdpSocket>) {
         let Ok((length, from)) = udp.recv_from(&mut buffer).await else { continue };
         let Ok(conn_id) = std::str::from_utf8(&buffer[..length]) else { continue };
         // A hello for a connection that is no longer admitted is stale, or noise from the network.
-        manager.audio.with_host(|h| {
+        manager.features.audio.with_host(|h| {
             if let Some(listener) = h.listeners.get_mut(conn_id.trim()) {
                 listener.udp = Some(from);
             }
@@ -368,7 +395,7 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
     let (device_id, label) = match join["type"].as_str() {
         Some("join-token") => {
             let token = join["token"].as_str().unwrap_or_default();
-            let entry = manager.audio.with_host(|h| h.tokens.remove(token)).flatten();
+            let entry = manager.features.audio.with_host(|h| h.tokens.remove(token)).flatten();
             let Some((device_id, name)) = entry else { return close_with(&mut guest.ws, 4005, "invalid or expired token").await };
             if manager.is_blocked(&device_id) {
                 return close_with(&mut guest.ws, crate::core::guest::CLOSE_BLOCKED, "blocked").await;
@@ -387,7 +414,7 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
 
     let key_bytes = random_bytes::<32>();
     let Some(key) = session_key(&key_bytes) else { return };
-    let host_name = manager.device_name.read().await.clone();
+    let host_name = manager.stores.device_name.read().await.clone();
     send_json(
         &mut guest.ws,
         json!({ "type": "admitted", "connId": conn_id, "udpKey": base64::engine::general_purpose::STANDARD.encode(key_bytes), "hostName": host_name }),
@@ -395,7 +422,7 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
     .await;
 
     let (tx, mut commands) = mpsc::channel(16);
-    let format = manager.audio.with_host(|h| {
+    let format = manager.features.audio.with_host(|h| {
         h.listeners.insert(conn_id.clone(), Listener { tx, ip: guest.remote_ip.clone(), device_id, label: label.clone(), key, seq: 0, udp: None });
         h.format.clone()
     });
@@ -410,11 +437,10 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
         tokio::select! {
             incoming = guest.ws.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
-                    if let Ok(msg) = serde_json::from_str::<Value>(text.as_str()) {
-                        if msg["type"].as_str() == Some("clock-ping") {
+                    if let Ok(msg) = serde_json::from_str::<Value>(text.as_str())
+                        && msg["type"].as_str() == Some("clock-ping") {
                             reply_clock_ping(&mut guest.ws, &msg).await;
                         }
-                    }
                 }
                 Some(Ok(Message::Pong(_))) => alive = true,
                 None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
@@ -432,7 +458,7 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
             }
         }
     }
-    manager.audio.with_host(|h| h.listeners.remove(&conn_id));
+    manager.features.audio.with_host(|h| h.listeners.remove(&conn_id));
     manager.emit_event("audio-sink-listener-left", json!({ "connId": conn_id })).await;
 }
 
@@ -443,7 +469,7 @@ impl DeviceManager {
         timestamp[2..].copy_from_slice(&(captured_at_ms as u32).to_be_bytes());
 
         let frames: Vec<(SocketAddr, Vec<u8>)> = self
-            .audio
+            .features.audio
             .with_host(|host| {
                 host.listeners
                     .values_mut()
@@ -475,7 +501,7 @@ impl DeviceManager {
     }
 
     fn broadcast_to_listeners(&self, value: Value) {
-        let senders: Vec<_> = self.audio.with_host(|h| h.listeners.values().map(|l| l.tx.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let senders: Vec<_> = self.features.audio.with_host(|h| h.listeners.values().map(|l| l.tx.clone()).collect::<Vec<_>>()).unwrap_or_default();
         for tx in senders {
             let _ = tx.try_send(ListenerCmd::Json(value.clone()));
         }
@@ -494,17 +520,17 @@ impl DeviceManager {
     /// Where this PC plays what it hears from `service`; an empty id follows the system default.
     /// Applies to a running session straight away.
     pub fn set_listen_output_device(&self, service: Service, device_id: Option<String>) {
-        self.audio.output(service).set_device(device_id);
+        self.features.audio.output(service).set_device(device_id);
     }
 
     /// Playback gain for `service`, 1.0 being unchanged.
     pub fn set_listen_volume(&self, service: Service, volume: f32) {
-        self.audio.output(service).set_volume(volume);
+        self.features.audio.output(service).set_volume(volume);
     }
 
-    pub async fn start_audio_sink(self: &Arc<Self>, device_id: Option<String>) -> Result<Value, String> {
-        let _lifecycle = self.audio.lifecycle.lock().await;
-        if self.audio.with_host(|_| ()).is_some() {
+    pub async fn start_audio_sink(self: &Arc<Self>, device_id: Option<String>) -> Result<Value, LinkError> {
+        let _lifecycle = self.features.audio.lifecycle.lock().await;
+        if self.features.audio.with_host(|_| ()).is_some() {
             return Ok(json!({ "started": true, "port": AUDIO_SINK_PORT }));
         }
         let udp_error = |e: std::io::Error| format!("Audio sink could not use UDP port {}: {}", AUDIO_SINK_UDP_PORT, e);
@@ -518,7 +544,7 @@ impl DeviceManager {
         while let Err(e) = raw.bind(&address) {
             attempts += 1;
             if e.kind() != std::io::ErrorKind::AddrInUse || attempts >= 20 {
-                return Err(udp_error(e));
+                return Err((udp_error(e)).into());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -526,7 +552,7 @@ impl DeviceManager {
         let (capture, relay, format) = begin_capture(self, device_id, udp.clone()).await?;
         let server = self.serve_guests(AUDIO_SINK_PORT, "Audio sink", listener_connection).await?;
         let hello = tokio::spawn(receive_hello(self.clone(), udp.clone())).abort_handle();
-        if let Ok(mut host) = self.audio.hosting.lock() {
+        if let Ok(mut host) = self.features.audio.hosting.lock() {
             *host = Some(Hosting { _timer: TimerResolution::request(), server, hello, relay, _capture: capture, udp, format, muted: false, listeners: HashMap::new(), tokens: HashMap::new() });
         }
 
@@ -539,11 +565,16 @@ impl DeviceManager {
     }
 
     async fn offer_audio_sink_to(&self, device_id: &str) {
-        let name = self.trust_store.read().await.get(device_id).map(|d| d.device_name.clone()).unwrap_or_else(|| device_id.to_string());
+        let name = self.stores.trust_store.read().await.get(device_id).map(|d| d.device_name.clone()).unwrap_or_else(|| device_id.to_string());
         let token = uuid::Uuid::new_v4().simple().to_string();
-        if self.audio.with_host(|h| h.tokens.insert(token.clone(), (device_id.to_string(), name))).is_some() {
+        if self.features.audio.with_host(|h| h.tokens.insert(token.clone(), (device_id.to_string(), name))).is_some() {
             let _ = self.send_packet(device_id, "link.audiosink.started", json!({ "token": token, "port": AUDIO_SINK_PORT })).await;
         }
+    }
+
+    /// Whether this PC's audio is playing to that paired device right now (for the heartbeat's pace).
+    pub(crate) fn audio_sink_serves(&self, device_id: &str) -> bool {
+        self.features.audio.with_host(|h| h.listeners.values().any(|l| l.device_id.as_deref() == Some(device_id))).unwrap_or(false)
     }
 
     /// A peer opened its audio sink tab and asks whether this PC is hosting.
@@ -552,8 +583,8 @@ impl DeviceManager {
     }
 
     pub async fn stop_audio_sink(&self) {
-        let _lifecycle = self.audio.lifecycle.lock().await;
-        let Some(host) = self.audio.hosting.lock().ok().and_then(|mut h| h.take()) else { return };
+        let _lifecycle = self.features.audio.lifecycle.lock().await;
+        let Some(host) = self.features.audio.hosting.lock().ok().and_then(|mut h| h.take()) else { return };
         for peer_id in self.paired_peer_ids().await {
             let _ = self.send_packet(&peer_id, "link.audiosink.ended", json!({})).await;
         }
@@ -564,13 +595,14 @@ impl DeviceManager {
         host.server.abort();
         host.hello.abort();
         host.relay.abort();
-        self.emit_event("audio-sink-ended", json!({})).await;
+        // This PC stopped hosting; "audio-sink-ended" is the other role (the host this PC listens to ended).
+        self.emit_event("audio-sink-stopped", json!({})).await;
     }
 
-    pub async fn switch_audio_sink_device(self: &Arc<Self>, device_id: Option<String>) -> Result<(), String> {
-        let Some(udp) = self.audio.with_host(|h| h.udp.clone()) else { return Ok(()) };
+    pub async fn switch_audio_sink_device(self: &Arc<Self>, device_id: Option<String>) -> Result<(), LinkError> {
+        let Some(udp) = self.features.audio.with_host(|h| h.udp.clone()) else { return Ok(()) };
         let (capture, relay, format) = begin_capture(self, device_id, udp).await?;
-        let previous = self.audio.with_host(|h| {
+        let previous = self.features.audio.with_host(|h| {
             h.relay.abort();
             h.format = format.clone();
             (std::mem::replace(&mut h._capture, capture), std::mem::replace(&mut h.relay, relay))
@@ -581,16 +613,16 @@ impl DeviceManager {
     }
 
     pub fn set_audio_sink_muted(&self, muted: bool) {
-        self.audio.with_host(|h| h.muted = muted);
+        self.features.audio.with_host(|h| h.muted = muted);
         self.broadcast_to_listeners(json!({ "type": "hostMuted", "muted": muted }));
     }
 
     pub fn audio_sink_listeners(&self) -> Vec<Value> {
-        self.audio.with_host(|h| h.listeners.iter().map(|(id, l)| json!({ "id": id, "label": l.label })).collect()).unwrap_or_default()
+        self.features.audio.with_host(|h| h.listeners.iter().map(|(id, l)| json!({ "id": id, "label": l.label })).collect()).unwrap_or_default()
     }
 
     pub async fn kick_audio_sink_listener(&self, conn_id: &str) {
-        let tx = self.audio.with_host(|h| h.listeners.get(conn_id).map(|l| l.tx.clone())).flatten();
+        let tx = self.features.audio.with_host(|h| h.listeners.get(conn_id).map(|l| l.tx.clone())).flatten();
         if let Some(tx) = tx {
             let _ = tx.send(ListenerCmd::Close("removed by host")).await;
         }
@@ -598,7 +630,7 @@ impl DeviceManager {
 
     /// Blocks an admitted listener (a paired one by device, a guest by address) and removes it.
     pub async fn block_audio_sink_listener(&self, conn_id: &str) {
-        let info = self.audio.with_host(|h| h.listeners.get(conn_id).map(|l| (l.device_id.clone(), l.label.clone(), l.ip.clone()))).flatten();
+        let info = self.features.audio.with_host(|h| h.listeners.get(conn_id).map(|l| (l.device_id.clone(), l.label.clone(), l.ip.clone()))).flatten();
         let Some((device_id, label, ip)) = info else { return };
         match device_id {
             Some(id) => self.block_guest_device(&id, &label).await,
@@ -608,8 +640,8 @@ impl DeviceManager {
     }
 
     pub fn audio_sink_status(&self) -> Value {
-        let hosting = self.audio.with_host(|_| ()).is_some();
-        let (listening, label) = match self.audio.sink_client.lock().ok().and_then(|c| c.as_ref().map(|c| c.label.clone())) {
+        let hosting = self.features.audio.with_host(|_| ()).is_some();
+        let (listening, label) = match self.features.audio.sink_client.lock().ok().and_then(|c| c.as_ref().map(|c| c.label.clone())) {
             Some(label) => (true, label),
             None => (false, String::new()),
         };
@@ -617,7 +649,7 @@ impl DeviceManager {
     }
 
     pub fn remote_mic_status(&self) -> Value {
-        let streaming = self.audio.mic_client.lock().map(|c| c.is_some()).unwrap_or(false);
+        let streaming = self.features.audio.mic_client.lock().map(|c| c.is_some()).unwrap_or(false);
         json!({ "hosting": false, "streaming": streaming, "listeners": [] })
     }
 
@@ -625,8 +657,9 @@ impl DeviceManager {
 
     /// Joins a session on another device. `host` may list several addresses (comma separated); the
     /// first that answers wins. A token joins as a paired device, none joins as a guest.
-    pub async fn join_audio_session(self: &Arc<Self>, service: Service, host: &str, token: Option<String>, label: String) -> Result<(), String> {
+    pub async fn join_audio_session(self: &Arc<Self>, service: Service, host: &str, token: Option<String>, label: String) -> Result<(), LinkError> {
         self.leave_audio_session(service).await;
+        let join = self.features.audio.begin_join(service);
         let hosts: Vec<&str> = host.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
         if hosts.is_empty() {
             return Err("No address to connect to".into());
@@ -635,10 +668,14 @@ impl DeviceManager {
         let (mut ws, server_cert) = match futures_util::future::select_ok(attempts).await {
             Ok((connected, _)) => connected,
             Err(message) => {
-                self.emit_event(&service.event("error"), json!({ "message": message })).await;
+                self.emit_event(&service.event("error"), json!({ "message": message.message })).await;
                 return Ok(());
             }
         };
+        // A newer join or a leave arrived while dialling: this attempt shows nothing and joins nothing.
+        if !self.features.audio.join_is_current(service, join) {
+            return Ok(());
+        }
         let Some(peer) = ws.get_ref().get_ref().0.peer_addr().ok() else { return Err("The connection closed immediately".into()) };
 
         match &token {
@@ -646,21 +683,28 @@ impl DeviceManager {
                 send_json(&mut ws, json!({ "type": "join-token", "token": token })).await;
             }
             None => {
-                self.emit_event(&service.event("pin-computed"), json!({ "pin": self.client_pin(&server_cert) })).await;
-                let name = self.device_name.read().await.clone();
+                self.emit_event(&service.event("pin-computed"), json!({ "pin": self.client_pin(&ws, &server_cert) })).await;
+                let name = self.stores.device_name.read().await.clone();
                 send_json(&mut ws, json!({ "type": "join-guest", "deviceName": name })).await;
             }
         }
 
         let (tx, leave) = mpsc::channel(1);
-        if let Ok(mut slot) = self.audio.client_slot(service).lock() {
+        {
+            let Ok(mut slot) = self.features.audio.client_slot(service).lock() else { return Ok(()) };
+            // Checked under the slot lock: a newer join or a leave since this one started wins, and this
+            // connection is dropped (closing it) rather than playing unseen.
+            if !self.features.audio.join_is_current(service, join) {
+                log::info!("An audio join was superseded while connecting; closing it");
+                return Ok(());
+            }
             *slot = Some(ClientHandle { tx, label });
         }
         let manager = self.clone();
         tokio::spawn(async move {
             let (ended, reason) = run_listener(&manager, service, ws, peer, leave).await;
             if let Some(reason) = reason {
-                manager.audio.client_slot(service).lock().map(|mut slot| slot.take()).ok();
+                manager.features.audio.client_slot(service).lock().map(|mut slot| slot.take()).ok();
                 let event = if ended { "ended" } else { "closed" };
                 manager.emit_event(&service.event(event), json!({ "reason": reason })).await;
             }
@@ -669,7 +713,8 @@ impl DeviceManager {
     }
 
     pub async fn leave_audio_session(&self, service: Service) {
-        let handle = self.audio.client_slot(service).lock().ok().and_then(|mut slot| slot.take());
+        self.features.audio.cancel_joins(service);
+        let handle = self.features.audio.client_slot(service).lock().ok().and_then(|mut slot| slot.take());
         if let Some(handle) = handle {
             let _ = handle.tx.send(()).await;
         }
@@ -771,11 +816,12 @@ async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientW
                             let channels = msg["channels"].as_u64().unwrap_or(2).clamp(1, 2) as usize;
                             let sample_rate = msg["sampleRate"].as_u64().unwrap_or(48_000) as u32;
                             match OpusDecoder::new(sample_rate, channels) {
-                                Ok(decoder) => stream = Some((decoder, Player::start(manager.audio.output(service).clone(), sample_rate, channels as u16), channels)),
+                                Ok(decoder) => stream = Some((decoder, Player::start(manager.features.audio.output(service).clone(), sample_rate, channels as u16), channels)),
                                 Err(e) => manager.emit_event(&service.event("error"), json!({ "message": format!("Failed to initialize the Opus decoder: {e}") })).await,
                             }
                         }
-                        Some("hostMuted") => manager.emit_event(&service.event("host-muted"), json!({ "muted": msg["muted"].as_bool().unwrap_or(false) })).await,
+                        // Only a sink host mutes; the microphone service has no such message.
+                        Some("hostMuted") if service == Service::Sink => manager.emit_event(&service.event("host-muted"), json!({ "muted": msg["muted"].as_bool().unwrap_or(false) })).await,
                         _ => {}
                     }
                 }
@@ -816,12 +862,11 @@ async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientW
             },
             _ = hello_retry.tick() => {
                 // About ten seconds of retries; a host with nothing to play stays quiet and is not an error.
-                if !heard_audio && hello_attempts < 40 {
-                    if let (Some(socket), Some(id)) = (&udp, &hello_id) {
+                if !heard_audio && hello_attempts < 40
+                    && let (Some(socket), Some(id)) = (&udp, &hello_id) {
                         let _ = socket.send_to(id.as_bytes(), (peer.ip(), service.port() + 1)).await;
                         hello_attempts += 1;
                     }
-                }
             },
             _ = leave.recv() => {
                 let _ = ws.close(None).await;

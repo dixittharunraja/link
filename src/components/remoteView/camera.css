@@ -1,0 +1,122 @@
+/* The phone camera's settings and preview (CameraViewer). Class prefix: cam-.
+   The selected state's colours carry !important to win over the app-wide button rules, as the inline
+   styles they replace did. */
+
+.cam-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: #000;
+  display: flex;
+  flex-direction: column;
+}
+
+.cam-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--modal-bg, #0c0c0e);
+  color: var(--text-color, #fff);
+}
+.cam-title {
+  font-weight: 700;
+  font-size: 14px;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+}
+.cam-state {
+  margin-left: 10px;
+  font-weight: 500;
+  font-size: 12px;
+  color: #f59e0b;
+  flex-shrink: 0;
+}
+.cam-state--live {
+  color: #10b981;
+}
+
+.cam-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.cam-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+.cam-message {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+  color: var(--text-muted, #9aa);
+  font-size: 13px;
+}
+
+.cam-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: var(--modal-bg, #0c0c0e);
+  color: var(--text-color, #fff);
+  font-size: 12.5px;
+}
+.cam-zoom {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 260px;
+  min-width: 220px;
+}
+.cam-zoom-label {
+  font-weight: 600;
+}
+.cam-zoom-range {
+  flex: 1;
+}
+.cam-zoom-value {
+  width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.cam-group {
+  display: flex;
+  gap: 6px;
+}
+
+.cam-btn {
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
+.cam-btn.cam-btn--segment {
+  font-weight: 600;
+}
+.cam-btn.cam-btn--on {
+  color: #10b981 !important;
+  border-color: #10b981 !important;
+}
+
+.cam-footer {
+  padding: 6px 14px 10px;
+  font-size: 11.5px;
+  background: var(--modal-bg, #0c0c0e);
+  color: var(--text-muted, #9aa);
+}
+.cam-footer--error {
+  color: var(--danger-text);
+}

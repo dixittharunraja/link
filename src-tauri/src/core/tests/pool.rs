@@ -14,6 +14,7 @@ fn paired(id: &str, body: &str, ip: Option<&str>) -> TrustedDevice {
         paired_at: 1,
         ip_address: ip.map(str::to_string),
         tailscale_ip: None,
+        device_type: None,
     }
 }
 
@@ -31,7 +32,7 @@ fn a_list_names_every_paired_device_and_this_one() {
     let mut store = TrustStore::new(dir.path());
     store.pair(paired("phone1", "AQID", Some("192.168.1.20")));
     let me_pem = pem("BAUG");
-    let me = Me { device_id: "lap", device_name: "Laptop", cert_pem: &me_pem };
+    let me = Me { device_id: "lap", device_name: "Laptop", cert_pem: &me_pem, device_type: "desktop" };
     let live = HashMap::new();
 
     let list = sync_list(&store, &me, &live);
@@ -47,7 +48,7 @@ fn a_missing_address_falls_back_to_the_live_connection() {
     let mut store = TrustStore::new(dir.path());
     store.pair(paired("phone1", "AQID", None));
     let me_pem = pem("BAUG");
-    let me = Me { device_id: "lap", device_name: "Laptop", cert_pem: &me_pem };
+    let me = Me { device_id: "lap", device_name: "Laptop", cert_pem: &me_pem, device_type: "desktop" };
     let live = HashMap::from([("phone1".to_string(), "10.0.0.7".to_string())]);
     assert_eq!(sync_list(&store, &me, &live)[0]["lastKnownIp"], "10.0.0.7");
 }
@@ -177,4 +178,139 @@ fn removals_survive_a_restart() {
         store.remove_device("tv", 7_000);
     }
     assert_eq!(TrustStore::new(dir.path()).removed_at("tv"), Some(7_000));
+}
+
+// ---- Admitting a live connection for a device the pool vouched for ----
+
+use crate::core::pool::presents_pinned_cert;
+
+#[test]
+fn a_live_connection_is_trusted_only_with_the_vouched_certificate() {
+    let dir = TempDir::new("pool-admit-cert");
+    let mut store = TrustStore::new(dir.path());
+    store.pair(paired("phone1", "AQID", None));
+    // phone1 vouches for phone2 with certificate [4,5,6] ("BAUG").
+    learn(&mut store, &[entry("phone2", "BAUG", "10.0.0.9")], &[], "lap", "phone1", "10.0.0.2", &never_blocked);
+    let pinned = store.get("phone2").map(|d| d.cert_pem.clone());
+
+    assert!(presents_pinned_cert(pinned.as_deref(), &[4, 5, 6]), "the vouched device itself");
+    // Someone connected earlier claiming the id "phone2" with its own certificate: never promoted.
+    assert!(!presents_pinned_cert(pinned.as_deref(), &[1, 2, 3]));
+    assert!(!presents_pinned_cert(pinned.as_deref(), &[]));
+}
+
+#[test]
+fn no_pin_or_an_unreadable_pin_matches_nothing() {
+    assert!(!presents_pinned_cert(None, &[4, 5, 6]));
+    assert!(!presents_pinned_cert(Some("not a certificate %%%"), &[4, 5, 6]));
+    assert!(!presents_pinned_cert(Some(""), &[]));
+}
+
+// ---- Unpairing is durable across pool syncs ----
+
+#[test]
+fn a_device_that_unpaired_this_one_is_not_brought_back_by_the_next_list() {
+    let dir = TempDir::new("pool-unpair-durable");
+    let mut store = TrustStore::new(dir.path());
+    store.pair(paired("phone1", "AQID", None));
+    store.pair(paired("tv", "BAUG", None));
+    // The tv sent "unpair" (it removed this laptop).
+    assert!(store.unpair("tv").is_some());
+    assert!(store.locally_removed_at("tv").is_some());
+    assert_eq!(store.removed_at("tv"), None, "not a pool-wide removal");
+
+    // phone1 still lists the tv with the old pairing.
+    let learned = learn(&mut store, &[entry_at("tv", "BAUG", 1)], &[], "lap", "phone1", "10.0.0.2", &never_blocked);
+    assert!(learned.added.is_empty(), "the unpaired device came back");
+    assert!(learned.stale.is_empty(), "phone1 must not be told to drop the tv: it may still belong in the pool");
+    assert!(!store.is_paired("tv"));
+    assert!(crate::core::pool::removal_list(&store).is_empty(), "a local unpair is not passed on");
+
+    // It survives a restart.
+    drop(store);
+    let mut store = TrustStore::new(dir.path());
+    assert!(store.locally_removed_at("tv").is_some());
+    assert!(learn(&mut store, &[entry_at("tv", "BAUG", 1)], &[], "lap", "phone1", "10.0.0.2", &never_blocked).added.is_empty());
+}
+
+#[test]
+fn a_newer_pairing_or_pairing_again_lifts_a_local_unpair() {
+    let dir = TempDir::new("pool-unpair-lift");
+    let mut store = TrustStore::new(dir.path());
+    store.pair(paired("phone1", "AQID", None));
+    store.pair(paired("tv", "BAUG", None));
+    store.unpair_at("tv", 5_000);
+    // Someone in the pool paired the tv again after that: it comes back.
+    let learned = learn(&mut store, &[entry_at("tv", "BAUG", 6_000)], &[], "lap", "phone1", "10.0.0.2", &never_blocked);
+    assert_eq!(learned.added, vec!["tv".to_string()]);
+    assert_eq!(store.locally_removed_at("tv"), None);
+}
+
+#[test]
+fn leaving_the_pool_does_not_block_joining_it_again() {
+    let dir = TempDir::new("pool-forget");
+    let mut store = TrustStore::new(dir.path());
+    store.pair(paired("phone1", "AQID", None));
+    store.pair(paired("tv", "BAUG", None));
+    store.forget("phone1");
+    store.forget("tv");
+    store.pair(paired("phone1", "AQID", None));
+    let learned = learn(&mut store, &[entry_at("tv", "BAUG", 1)], &[], "lap", "phone1", "10.0.0.2", &never_blocked);
+    assert_eq!(learned.added, vec!["tv".to_string()]);
+}
+
+#[test]
+fn a_far_future_pairing_time_from_a_peer_is_clamped() {
+    let dir = TempDir::new("pool-future-paired");
+    let mut store = TrustStore::new(dir.path());
+    store.pair(paired("phone1", "AQID", None));
+    learn(&mut store, &[entry_at("tv", "BAUG", i64::MAX)], &[], "lap", "phone1", "10.0.0.2", &never_blocked);
+    let paired_at = store.get("tv").expect("learned").paired_at;
+    assert!(paired_at <= crate::core::pool::latest_peer_time(), "a pairing dated {paired_at} would outrank every later removal");
+    // So a removal made now (plus a day of skew) still drops it.
+    assert!(store.remove_device("tv", crate::core::pool::latest_peer_time()));
+    assert!(!store.is_paired("tv"));
+}
+
+#[test]
+fn a_list_carries_device_types_so_the_right_icon_shows_before_a_device_connects() {
+    let dir = TempDir::new("pool-types");
+    let mut store = TrustStore::new(dir.path());
+    let mut tv = paired("tv1", "AQID", Some("192.168.1.40"));
+    tv.device_type = Some("tv".into());
+    store.pair(tv);
+    store.pair(paired("phone1", "BAUG", Some("192.168.1.20")));
+    let me_pem = pem("CAkK");
+    let me = Me { device_id: "lap", device_name: "Laptop", cert_pem: &me_pem, device_type: "desktop" };
+    let list = sync_list(&store, &me, &HashMap::new());
+    let type_of = |id: &str| list.iter().find(|e| e["deviceId"] == id).unwrap().get("deviceType").cloned();
+    assert_eq!(type_of("tv1"), Some(json!("tv")));
+    assert_eq!(type_of("phone1"), None, "an unknown type is left out, not guessed");
+    assert_eq!(type_of("lap"), Some(json!("desktop")));
+}
+
+#[test]
+fn a_listed_type_fills_in_an_unknown_one_but_never_replaces_a_known_one_or_takes_junk() {
+    let dir = TempDir::new("pool-learn-types");
+    let mut store = TrustStore::new(dir.path());
+    store.pair(paired("phone1", "AQID", Some("192.168.1.20")));
+    let mut known = paired("tab1", "BAUG", None);
+    known.device_type = Some("tablet".into());
+    store.pair(known);
+    let typed = |id: &str, body: &str, t: &str| {
+        let mut e = entry(id, body, "");
+        e["deviceType"] = json!(t);
+        e
+    };
+    let entries = vec![
+        typed("phone1", "AQID", "phone"),
+        typed("tv1", "CAkK", "tv"),
+        typed("tab1", "BAUG", "desktop"),
+        typed("odd1", "DAsM", "<script>"),
+    ];
+    learn(&mut store, &entries, &[], "lap", "phone1", "192.168.1.20", &never_blocked);
+    assert_eq!(store.get("phone1").unwrap().device_type.as_deref(), Some("phone"));
+    assert_eq!(store.get("tv1").unwrap().device_type.as_deref(), Some("tv"), "a newly learned device keeps its type");
+    assert_eq!(store.get("tab1").unwrap().device_type.as_deref(), Some("tablet"), "the device's own word wins");
+    assert_eq!(store.get("odd1").unwrap().device_type, None);
 }

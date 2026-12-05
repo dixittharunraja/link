@@ -7,14 +7,12 @@ import app.tauri.plugin.JSObject;
 // hosting one through LinkUinputGamepad) and the input guest host/client for presenter and
 // touchpad guests. Their UDP lines go through LinkInputRelay.
 final class LinkInputGuests extends LinkFeature {
-    LinkInputGuests(LinkPlugin plugin) {
-        super(plugin);
+    LinkInputGuests(LinkCore core) {
+        super(core);
     }
 
-    static LinkJoystickServer sJoystickServer;
-    private static LinkJoystickClient sJoystickClient;
-    static LinkInputGuestServer sInputGuestServer;
-    private static LinkInputGuestClient sInputGuestClient;
+    // Guards replacing the two joystick fields; readers copy a field into a local once.
+    private static final Object JOYSTICK_LOCK = new Object();
 
     /** Joins a joystick host at the scanned or typed address over a LinkJoystickClient TLS
      *  WebSocket. An unpaired phone needs its PIN confirmed on the host (joystickPinRequired); a
@@ -25,8 +23,10 @@ final class LinkInputGuests extends LinkFeature {
         String host = call.getString("host");
         String name = call.getString("name", "Controller");
         if (host != null) {
-            if (sJoystickClient != null) sJoystickClient.disconnect();
-            sJoystickClient = new LinkJoystickClient(new LinkJoystickClient.Listener() {
+            // The callbacks act only for this client; one replaced by a newer hello must not set
+            // or clear the newer one's token.
+            final LinkJoystickClient[] self = new LinkJoystickClient[1];
+            LinkJoystickClient client = new LinkJoystickClient(new LinkJoystickClient.Listener() {
                 @Override
                 public void onPinComputed(String pin) {
                     JSObject data = new JSObject();
@@ -36,8 +36,9 @@ final class LinkInputGuests extends LinkFeature {
 
                 @Override
                 public void onAdmitted(int padIndex, String inputToken) {
-                    LinkJoystickClient admittedClient = sJoystickClient;
-                    if (admittedClient != null && admittedClient.getResolvedHost() != null) {
+                    LinkJoystickClient admittedClient = self[0];
+                    if (admittedClient == null || admittedClient != LinkRuntime.get().joystickClient) return;
+                    if (admittedClient.getResolvedHost() != null) {
                         LinkInputRelay.sUdpHostOverrides.put(host, admittedClient.getResolvedHost());
                     }
                     LinkInputRelay.sJoystickInputTokens.clear();
@@ -69,7 +70,8 @@ final class LinkInputGuests extends LinkFeature {
 
                 @Override
                 public void onClosed(String reason) {
-                    LinkInputRelay.sJoystickInputTokens.clear();
+                    LinkJoystickClient current = LinkRuntime.get().joystickClient;
+                    if (current == null || current == self[0]) LinkInputRelay.sJoystickInputTokens.clear();
                     stopVibration(getContext());
                     JSObject data = new JSObject();
                     data.put("ok", false);
@@ -86,8 +88,15 @@ final class LinkInputGuests extends LinkFeature {
                     notifyListeners("joystickHelloAck", data);
                 }
             });
-            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), plugin.myIdentity != null ? plugin.myIdentity.deviceId : "device");
-            sJoystickClient.connect(host, LinkTransport.JOYSTICK_PORT, name, tls.certificate, tls.privateKey);
+            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), core.myIdentity != null ? core.myIdentity.deviceId : "device");
+            self[0] = client;
+            LinkJoystickClient old;
+            synchronized (JOYSTICK_LOCK) {
+                old = LinkRuntime.get().joystickClient;
+                LinkRuntime.get().joystickClient = client;
+            }
+            if (old != null) old.disconnect();
+            client.connect(host, LinkTransport.JOYSTICK_PORT, name, tls.certificate, tls.privateKey);
         }
         call.resolve();
     }
@@ -96,22 +105,25 @@ final class LinkInputGuests extends LinkFeature {
     public void sendJoystickBye(LinkCall call) {
         LinkInputRelay.sJoystickInputTokens.clear();
         stopVibration(getContext());
-        if (sJoystickClient != null) {
-            sJoystickClient.disconnect();
-            sJoystickClient = null;
+        LinkJoystickClient client;
+        synchronized (JOYSTICK_LOCK) {
+            client = LinkRuntime.get().joystickClient;
+            LinkRuntime.get().joystickClient = null;
         }
+        if (client != null) client.disconnect();
         call.resolve();
     }
 
     @LinkMethod
     public void startJoystickHost(LinkCall call) {
-        if (sJoystickServer != null) {
+        if (LinkRuntime.get().joystickServer != null) {
             call.resolve();
             return;
         }
+        LinkJoystickServer server;
         try {
-            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), plugin.myIdentity != null ? plugin.myIdentity.deviceId : "device");
-            sJoystickServer = new LinkJoystickServer(getContext(), LinkTransport.JOYSTICK_PORT, tls.certificate, tls.privateKey, new LinkJoystickServer.Listener() {
+            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), core.myIdentity != null ? core.myIdentity.deviceId : "device");
+            server = new LinkJoystickServer(getContext(), LinkTransport.JOYSTICK_PORT, tls.certificate, tls.privateKey, new LinkJoystickServer.Listener() {
                 @Override
                 public void onGuestPinPending(String connId, String pin, String remoteAddress, String deviceName) {
                     JSObject data = new JSObject();
@@ -145,9 +157,30 @@ final class LinkInputGuests extends LinkFeature {
                     android.util.Log.e(TAG, "JoystickServer error: " + message);
                 }
             });
-            sJoystickServer.start();
+        } catch (Exception e) {
+            android.util.Log.e(TAG, "Failed to start JoystickServer", e);
+            call.reject("Failed to start Joystick host: " + e.getMessage());
+            return;
+        }
+        // Installed in one step, so two calls cannot both bind the port.
+        boolean lostRace;
+        synchronized (JOYSTICK_LOCK) {
+            lostRace = LinkRuntime.get().joystickServer != null;
+            if (!lostRace) LinkRuntime.get().joystickServer = server;
+        }
+        if (lostRace) {
+            // Another call started one meanwhile: release this unstarted one's gamepad driver.
+            server.stopServer();
+            call.resolve();
+            return;
+        }
+        try {
+            server.start();
             call.resolve();
         } catch (Exception e) {
+            synchronized (JOYSTICK_LOCK) {
+                if (LinkRuntime.get().joystickServer == server) LinkRuntime.get().joystickServer = null;
+            }
             android.util.Log.e(TAG, "Failed to start JoystickServer", e);
             call.reject("Failed to start Joystick host: " + e.getMessage());
         }
@@ -155,29 +188,32 @@ final class LinkInputGuests extends LinkFeature {
 
     @LinkMethod
     public void stopJoystickHost(LinkCall call) {
-        if (sJoystickServer != null) {
-            sJoystickServer.stopServer();
-            sJoystickServer = null;
+        LinkJoystickServer old;
+        synchronized (JOYSTICK_LOCK) {
+            old = LinkRuntime.get().joystickServer;
+            LinkRuntime.get().joystickServer = null;
         }
+        if (old != null) old.stopServer();
         call.resolve();
     }
 
     @LinkMethod
     public void getJoystickStatus(LinkCall call) {
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
         JSObject ret = new JSObject();
-        boolean hosting = sJoystickServer != null;
+        boolean hosting = joystickServer != null;
         ret.put("hosting", hosting);
 
         JSArray controllers = new JSArray();
-        if (sJoystickServer != null) {
-            for (LinkJoystickServer.ControllerInfo ci : sJoystickServer.getConnectedControllers()) {
+        if (joystickServer != null) {
+            for (LinkJoystickServer.ControllerInfo ci : joystickServer.getConnectedControllers()) {
                 JSObject c = new JSObject();
                 c.put("ip", ci.ip);
                 c.put("name", ci.name);
                 c.put("padIndex", ci.padIndex);
                 controllers.put(c);
             }
-            LinkUinputGamepad driver = sJoystickServer.getGamepadDriver();
+            LinkUinputGamepad driver = joystickServer.getGamepadDriver();
             boolean shizukuReady = driver != null && driver.hasShizukuPermission();
             boolean shizukuRunning = driver != null && driver.isShizukuAvailable();
             ret.put("driverStatus", shizukuReady ? "ready" : "missing");
@@ -192,8 +228,9 @@ final class LinkInputGuests extends LinkFeature {
 
     @LinkMethod
     public void checkJoystickDriver(LinkCall call) {
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
         JSObject ret = new JSObject();
-        LinkUinputGamepad driver = sJoystickServer != null ? sJoystickServer.getGamepadDriver() : new LinkUinputGamepad(getContext(), null);
+        LinkUinputGamepad driver = joystickServer != null ? joystickServer.getGamepadDriver() : new LinkUinputGamepad(getContext(), null);
         boolean shizukuReady = driver.hasShizukuPermission();
         boolean shizukuRunning = driver.isShizukuAvailable();
         ret.put("driverStatus", shizukuReady ? "ready" : "missing");
@@ -203,43 +240,48 @@ final class LinkInputGuests extends LinkFeature {
 
     @LinkMethod
     public void requestShizukuPermission(LinkCall call) {
-        LinkUinputGamepad driver = sJoystickServer != null ? sJoystickServer.getGamepadDriver() : new LinkUinputGamepad(getContext(), null);
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
+        LinkUinputGamepad driver = joystickServer != null ? joystickServer.getGamepadDriver() : new LinkUinputGamepad(getContext(), null);
         driver.requestShizukuPermission(1748);
         call.resolve();
     }
 
     @LinkMethod
     public void acceptJoystickGuest(LinkCall call) {
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
         String connId = call.getString("connId");
-        if (sJoystickServer != null && connId != null) {
-            sJoystickServer.acceptGuest(connId);
+        if (joystickServer != null && connId != null) {
+            joystickServer.acceptGuest(connId);
         }
         call.resolve();
     }
 
     @LinkMethod
     public void rejectJoystickGuest(LinkCall call) {
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
         String connId = call.getString("connId");
-        if (sJoystickServer != null && connId != null) {
-            sJoystickServer.rejectGuest(connId);
+        if (joystickServer != null && connId != null) {
+            joystickServer.rejectGuest(connId);
         }
         call.resolve();
     }
 
     @LinkMethod
     public void blockJoystickGuest(LinkCall call) {
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
         String connId = call.getString("connId");
-        if (sJoystickServer != null && connId != null) {
-            sJoystickServer.blockGuest(connId);
+        if (joystickServer != null && connId != null) {
+            joystickServer.blockGuest(connId);
         }
         call.resolve();
     }
 
     @LinkMethod
     public void kickJoystickController(LinkCall call) {
+        LinkJoystickServer joystickServer = LinkRuntime.get().joystickServer;
         String ip = call.getString("ip");
-        if (sJoystickServer != null && ip != null) {
-            sJoystickServer.kickController(ip, "removed by host");
+        if (joystickServer != null && ip != null) {
+            joystickServer.kickController(ip, "removed by host");
         }
         call.resolve();
     }
@@ -247,11 +289,10 @@ final class LinkInputGuests extends LinkFeature {
     @LinkMethod
     public void joinInputGuest(LinkCall call) {
         String host = call.getString("host");
-        String name = call.getString("name", plugin.myIdentity != null && plugin.myIdentity.deviceName != null ? plugin.myIdentity.deviceName : "Phone Remote");
+        String name = call.getString("name", core.myIdentity != null && core.myIdentity.deviceName != null ? core.myIdentity.deviceName : "Phone Remote");
         String mode = call.getString("mode", "touchpad");
         if (host != null) {
-            if (sInputGuestClient != null) sInputGuestClient.disconnect();
-            sInputGuestClient = new LinkInputGuestClient(new LinkInputGuestClient.Listener() {
+            LinkInputGuestClient client = new LinkInputGuestClient(new LinkInputGuestClient.Listener() {
                 @Override
                 public void onPinComputed(String pin) {
                     JSObject data = new JSObject();
@@ -298,21 +339,47 @@ final class LinkInputGuests extends LinkFeature {
                     notifyListeners("inputGuestError", data);
                 }
             });
-            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), plugin.myIdentity != null ? plugin.myIdentity.deviceId : "device");
-            sInputGuestClient.connect(host, LinkTransport.INPUT_GUEST_PORT, name, mode, tls.certificate, tls.privateKey);
+            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), core.myIdentity != null ? core.myIdentity.deviceId : "device");
+            // Swapped in one step so a racing join or leave cannot leave two clients connected.
+            LinkInputGuestClient old;
+            synchronized (INPUT_GUEST_LOCK) {
+                old = LinkRuntime.get().inputGuestClient;
+                LinkRuntime.get().inputGuestClient = client;
+            }
+            if (old != null) old.disconnect();
+            client.connect(host, LinkTransport.INPUT_GUEST_PORT, name, mode, tls.certificate, tls.privateKey);
         }
         call.resolve();
     }
 
+    // Guards replacing LinkRuntime.get().inputGuestServer. Readers take one local copy; start and stop swap the field
+    // under this lock so two calls cannot both see "none running" and bind the port twice.
+    private static final Object INPUT_GUEST_LOCK = new Object();
+
+    /** The mode the running guest host admitted the guest at this address in, or null. */
+    static String admittedGuestMode(String remoteAddress) {
+        LinkInputGuestServer server = LinkRuntime.get().inputGuestServer;
+        return server != null ? server.admittedMode(remoteAddress) : null;
+    }
+
+    /** Clears the field only if it still holds `expected`, so a late error from an old server
+     *  cannot drop a newer one. */
+    private static void clearInputGuestServer(LinkInputGuestServer expected) {
+        synchronized (INPUT_GUEST_LOCK) {
+            if (LinkRuntime.get().inputGuestServer == expected) LinkRuntime.get().inputGuestServer = null;
+        }
+    }
+
     @LinkMethod
     public void startInputGuestHost(LinkCall call) {
-        if (sInputGuestServer != null) {
+        if (LinkRuntime.get().inputGuestServer != null) {
             call.resolve();
             return;
         }
+        final LinkInputGuestServer[] self = new LinkInputGuestServer[1];
         try {
-            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), plugin.myIdentity != null ? plugin.myIdentity.deviceId : "device");
-            sInputGuestServer = new LinkInputGuestServer(getContext(), LinkTransport.INPUT_GUEST_PORT, tls.certificate, tls.privateKey, plugin.myIdentity != null ? plugin.myIdentity.deviceType : "phone", new LinkInputGuestServer.Listener() {
+            LinkTls.TlsIdentity tls = LinkTls.loadOrCreate(getContext(), core.myIdentity != null ? core.myIdentity.deviceId : "device");
+            self[0] = new LinkInputGuestServer(getContext(), LinkTransport.INPUT_GUEST_PORT, tls.certificate, tls.privateKey, core.myIdentity != null ? core.myIdentity.deviceType : "phone", new LinkInputGuestServer.Listener() {
                 // Settles `call` only once: onError() can also fire later for per-connection
                 // problems on a running server.
                 private boolean startResultSent = false;
@@ -330,11 +397,11 @@ final class LinkInputGuests extends LinkFeature {
 
                 @Override
                 public void onGuestJoined(String remoteAddress, String deviceName, String mode) {
-                    if ("remotecontrol".equals(mode) && plugin.deviceManager != null) {
+                    if ("remotecontrol".equals(mode) && core.deviceManager != null) {
                         // The screen-share code addresses its viewer by device id; a guest gets a
                         // stand-in id whose packets travel over the socket it joined on.
-                        plugin.deviceManager.registerVirtualPeer(LinkRemoteControlServer.GUEST_PREFIX + remoteAddress, packet -> {
-                            LinkInputGuestServer server = sInputGuestServer;
+                        core.deviceManager.registerVirtualPeer(LinkRemoteControlServer.GUEST_PREFIX + remoteAddress, packet -> {
+                            LinkInputGuestServer server = LinkRuntime.get().inputGuestServer;
                             if (server != null) server.sendPacket(remoteAddress, packet);
                         });
                     }
@@ -344,24 +411,22 @@ final class LinkInputGuests extends LinkFeature {
                 @Override
                 public void onGuestLeft(String remoteAddress) {
                     String guestId = LinkRemoteControlServer.GUEST_PREFIX + remoteAddress;
-                    if (plugin.deviceManager != null) plugin.deviceManager.unregisterVirtualPeer(guestId);
+                    if (core.deviceManager != null) core.deviceManager.unregisterVirtualPeer(guestId);
                     // The guest was the viewer: stop sharing the screen with nobody.
-                    if (LinkRemoteControl.sRemoteControlServer != null && guestId.equals(LinkRemoteControl.sRemoteControlServer.getTargetDeviceId())) {
-                        LinkRemoteControl.sRemoteControlServer.stop();
-                        LinkRemoteControl.sRemoteControlServer = null;
-                    }
+                    LinkRemoteControl.stopIfTarget(guestId, null);
                     notifyListeners("inputGuestRosterChanged", new JSObject());
                 }
 
                 @Override
                 public void onGuestPacket(String remoteAddress, String packetType, String bodyJson) {
-                    String guestId = LinkRemoteControlServer.GUEST_PREFIX + remoteAddress;
+                    // Guest packets go to the guest entry points, which check the admitted mode in the
+                    // guest registry; the paired entry points refuse any guest stand-in id.
                     try {
                         LinkPacket packet = new LinkPacket(packetType, new org.json.JSONObject(bodyJson));
                         if ("link.remotecontrol.signal".equals(packetType)) {
-                            plugin.remoteControl.handleRemoteControlSignalPacket(guestId, packet);
+                            core.remoteControl.handleGuestSignalPacket(remoteAddress, packet);
                         } else if ("link.remotecontrol.input".equals(packetType)) {
-                            plugin.remoteControl.handleRemoteControlInputPacket(guestId, packet);
+                            core.remoteControl.handleGuestInputPacket(remoteAddress, packet);
                         }
                     } catch (Exception e) {
                         android.util.Log.w(TAG, "Bad packet from remote control guest " + remoteAddress, e);
@@ -383,14 +448,28 @@ final class LinkInputGuests extends LinkFeature {
                         startResultSent = true;
                         // The bind failed, so clear the unusable server (as the catch block does)
                         // or later calls would think it is running.
-                        sInputGuestServer = null;
+                        clearInputGuestServer(self[0]);
                         call.reject("Failed to start Input Guest server: " + message);
                     }
                 }
             });
-            sInputGuestServer.start();
         } catch (Exception e) {
-            sInputGuestServer = null;
+            android.util.Log.e(TAG, "Failed to start InputGuestServer", e);
+            call.reject("Failed to start Input Guest server: " + e.getMessage());
+            return;
+        }
+        synchronized (INPUT_GUEST_LOCK) {
+            if (LinkRuntime.get().inputGuestServer != null) {
+                // Another call started one meanwhile; this unstarted one never bound the port.
+                call.resolve();
+                return;
+            }
+            LinkRuntime.get().inputGuestServer = self[0];
+        }
+        try {
+            self[0].start();
+        } catch (Exception e) {
+            clearInputGuestServer(self[0]);
             android.util.Log.e(TAG, "Failed to start InputGuestServer", e);
             call.reject("Failed to start Input Guest server: " + e.getMessage());
         }
@@ -398,22 +477,25 @@ final class LinkInputGuests extends LinkFeature {
 
     @LinkMethod
     public void stopInputGuestHost(LinkCall call) {
-        if (sInputGuestServer != null) {
-            sInputGuestServer.stopServer();
-            sInputGuestServer = null;
+        LinkInputGuestServer old;
+        synchronized (INPUT_GUEST_LOCK) {
+            old = LinkRuntime.get().inputGuestServer;
+            LinkRuntime.get().inputGuestServer = null;
         }
+        if (old != null) old.stopServer();
         call.resolve();
     }
 
     @LinkMethod
     public void getInputGuestStatus(LinkCall call) {
         JSObject ret = new JSObject();
-        boolean hosting = sInputGuestServer != null;
+        LinkInputGuestServer guestServer = LinkRuntime.get().inputGuestServer;
+        boolean hosting = guestServer != null;
         ret.put("hosting", hosting);
 
         JSArray guests = new JSArray();
-        if (sInputGuestServer != null) {
-            for (LinkInputGuestServer.GuestInfo gi : sInputGuestServer.getAdmittedGuests()) {
+        if (guestServer != null) {
+            for (LinkInputGuestServer.GuestInfo gi : guestServer.getAdmittedGuests()) {
                 JSObject g = new JSObject();
                 g.put("ip", gi.ip);
                 g.put("name", gi.name);
@@ -426,10 +508,10 @@ final class LinkInputGuests extends LinkFeature {
         // A paired device controlling this screen through its device panel has no guest socket;
         // the screen share itself is the session.
         JSArray pairedSessions = new JSArray();
-        LinkRemoteControlServer sharing = LinkRemoteControl.sRemoteControlServer;
+        LinkRemoteControlServer sharing = LinkRemoteControl.current();
         String viewerId = sharing != null && sharing.isRunning() ? sharing.getTargetDeviceId() : null;
         if (viewerId != null && !viewerId.startsWith(LinkRemoteControlServer.GUEST_PREFIX)) {
-            LinkTrustStore.TrustedDevice viewer = plugin.deviceManager != null ? plugin.deviceManager.getTrustStore().get(viewerId) : null;
+            LinkTrustStore.TrustedDevice viewer = core.deviceManager != null ? core.deviceManager.getTrustStore().get(viewerId) : null;
             JSObject session = new JSObject();
             session.put("deviceId", viewerId);
             session.put("name", viewer != null ? viewer.deviceName : viewerId);
@@ -443,8 +525,9 @@ final class LinkInputGuests extends LinkFeature {
     @LinkMethod
     public void acceptInputGuest(LinkCall call) {
         String connId = call.getString("connId");
-        if (sInputGuestServer != null && connId != null) {
-            sInputGuestServer.acceptGuest(connId);
+        LinkInputGuestServer server = LinkRuntime.get().inputGuestServer;
+        if (server != null && connId != null) {
+            server.acceptGuest(connId);
         }
         call.resolve();
     }
@@ -452,8 +535,9 @@ final class LinkInputGuests extends LinkFeature {
     @LinkMethod
     public void rejectInputGuest(LinkCall call) {
         String connId = call.getString("connId");
-        if (sInputGuestServer != null && connId != null) {
-            sInputGuestServer.rejectGuest(connId);
+        LinkInputGuestServer server = LinkRuntime.get().inputGuestServer;
+        if (server != null && connId != null) {
+            server.rejectGuest(connId);
         }
         call.resolve();
     }
@@ -461,8 +545,9 @@ final class LinkInputGuests extends LinkFeature {
     @LinkMethod
     public void blockInputGuest(LinkCall call) {
         String connId = call.getString("connId");
-        if (sInputGuestServer != null && connId != null) {
-            sInputGuestServer.blockGuest(connId);
+        LinkInputGuestServer server = LinkRuntime.get().inputGuestServer;
+        if (server != null && connId != null) {
+            server.blockGuest(connId);
         }
         call.resolve();
     }
@@ -470,25 +555,23 @@ final class LinkInputGuests extends LinkFeature {
     @LinkMethod
     public void kickInputGuest(LinkCall call) {
         String ip = call.getString("ip");
-        if (sInputGuestServer != null && ip != null) {
-            sInputGuestServer.kickGuest(ip);
+        LinkInputGuestServer server = LinkRuntime.get().inputGuestServer;
+        if (server != null && ip != null) {
+            server.kickGuest(ip);
         }
         // The argument is a device id when the session belongs to a paired device.
-        if (ip != null && LinkRemoteControl.sRemoteControlServer != null && ip.equals(LinkRemoteControl.sRemoteControlServer.getTargetDeviceId())) {
-            LinkRemoteControl.sRemoteControlServer.stop("ended");
-            LinkRemoteControl.sRemoteControlServer = null;
-        }
+        LinkRemoteControl.stopIfTarget(ip, "ended");
         // A paired controller (by device id or address) has no socket to close: it is told to close
         // its screen, as desktop's kick_input does, and its UDP input token is replaced so lines
         // already in flight under the old one are dropped.
         String pairedId = null;
-        if (ip != null && plugin.deviceManager != null) {
-            pairedId = plugin.deviceManager.hasTrustedPeer(ip) ? ip : plugin.deviceManager.deviceIdForAddress(ip);
+        if (ip != null && core.deviceManager != null) {
+            pairedId = core.deviceManager.hasTrustedPeer(ip) ? ip : core.deviceManager.deviceIdForAddress(ip);
         }
         if (pairedId != null) {
             LinkInputRelay.sIssuedInputTokens.remove(pairedId);
-            plugin.deviceManager.sendTo(pairedId, new LinkPacket("link.input.kicked", new org.json.JSONObject()));
-            plugin.inputRelay.sendInputToken(pairedId);
+            core.deviceManager.sendTo(pairedId, new LinkPacket("link.input.kicked", new org.json.JSONObject()));
+            core.inputRelay.sendInputToken(pairedId);
         }
         call.resolve();
     }
@@ -496,17 +579,20 @@ final class LinkInputGuests extends LinkFeature {
     @LinkMethod
     public void sendInputGuestMessage(LinkCall call) {
         String message = call.getString("message");
-        if (sInputGuestClient != null && message != null) sInputGuestClient.send(message);
+        LinkInputGuestClient client = LinkRuntime.get().inputGuestClient;
+        if (client != null && message != null) client.send(message);
         call.resolve();
     }
 
     @LinkMethod
     public void leaveInputGuest(LinkCall call) {
         LinkInputRelay.sGuestInputTokens.clear();
-        if (sInputGuestClient != null) {
-            sInputGuestClient.disconnect();
-            sInputGuestClient = null;
+        LinkInputGuestClient client;
+        synchronized (INPUT_GUEST_LOCK) {
+            client = LinkRuntime.get().inputGuestClient;
+            LinkRuntime.get().inputGuestClient = null;
         }
+        if (client != null) client.disconnect();
         call.resolve();
     }
 
@@ -523,7 +609,7 @@ final class LinkInputGuests extends LinkFeature {
         int lt = call.getInt("lt", 0);
         int rt = call.getInt("rt", 0);
         int buttons = call.getInt("buttons", 0);
-        plugin.inputRelay.sendUdpMessageToHost(host, "js " + lx + " " + ly + " " + rx + " " + ry + " " + lt + " " + rt + " " + buttons);
+        core.inputRelay.sendUdpMessageToHost(host, "js " + lx + " " + ly + " " + rx + " " + ry + " " + lt + " " + rt + " " + buttons);
         call.resolve();
     }
 

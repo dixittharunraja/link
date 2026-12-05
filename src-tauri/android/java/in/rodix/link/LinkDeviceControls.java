@@ -5,12 +5,12 @@ import app.tauri.plugin.JSObject;
 // Small device controls between paired devices: battery, Find My Device, run commands, flashlight,
 // Do Not Disturb, screen lock and Speed Test, each a packet from the peer and a call from the UI.
 final class LinkDeviceControls extends LinkFeature {
-    LinkDeviceControls(LinkPlugin plugin) {
-        super(plugin);
+    LinkDeviceControls(LinkCore core) {
+        super(core);
     }
 
     @Override
-    void registerPackets(java.util.Map<String, LinkPlugin.PacketHandler> handlers) {
+    void registerPackets(java.util.Map<String, LinkCore.PacketHandler> handlers) {
         handlers.put(LinkBattery.PACKET_TYPE_BATTERY, this::handleBatteryPacket);
         handlers.put(LinkFindMyDevice.PACKET_TYPE_FINDMYDEVICE_REQUEST, this::handleFindMyDevicePacket);
         handlers.put(LinkRunCommand.PACKET_TYPE_RUNCOMMAND, (deviceId, packet) -> {
@@ -60,14 +60,14 @@ final class LinkDeviceControls extends LinkFeature {
     }
 
     private void handleLocationRequestPacket(String deviceId, LinkPacket packet) {
-        // On by default per device, like the other permissions; the user can switch it off.
+        // Per device: part of the Recommended set, and the user can switch it off.
         if (!LinkDevicePermissions.check(getContext(), deviceId, "location")) {
             android.util.Log.i(TAG, "Blocked location request from " + deviceId + " (Permission disabled)");
-            plugin.deviceManager.sendTo(deviceId, LinkLocation.statusPacket("notAllowed"));
+            core.effects.send(deviceId, LinkLocation.statusPacket("notAllowed"));
             return;
         }
         android.util.Log.i(TAG, "Location requested by " + deviceId);
-        LinkLocation.locate(getContext(), (reply) -> plugin.deviceManager.sendTo(deviceId, reply));
+        core.effects.locate(deviceId);
     }
 
     // A peer's position or a status about it ("noPermission", "off", "done", ...), for the Locate screen.
@@ -160,7 +160,7 @@ final class LinkDeviceControls extends LinkFeature {
             lockResult = LinkLock.lockDevice();
             android.util.Log.i(TAG, "Remote lock executed: success=" + lockResult);
         }
-        plugin.deviceManager.sendTo(deviceId, LinkLock.createLockPacket(getContext(), lockResult));
+        core.deviceManager.sendTo(deviceId, LinkLock.createLockPacket(getContext(), lockResult));
     }
 
     private void handleSpeedTestRequestPacket(String deviceId, LinkPacket packet) {
@@ -178,8 +178,8 @@ final class LinkDeviceControls extends LinkFeature {
     public void sendFlashlightToggle(LinkCall call) {
         String deviceId = call.getString("deviceId");
         boolean enabled = call.getBoolean("enabled", false);
-        if (plugin.deviceManager != null && deviceId != null) {
-            plugin.deviceManager.sendTo(deviceId, LinkFlashlight.createCommandPacket(enabled));
+        if (core.deviceManager != null && deviceId != null) {
+            core.deviceManager.sendTo(deviceId, LinkFlashlight.createCommandPacket(enabled));
         }
         call.resolve();
     }
@@ -188,8 +188,8 @@ final class LinkDeviceControls extends LinkFeature {
     public void sendDndSet(LinkCall call) {
         String deviceId = call.getString("deviceId");
         boolean enabled = call.getBoolean("enabled", false);
-        if (plugin.deviceManager != null && deviceId != null) {
-            plugin.deviceManager.sendTo(deviceId, LinkDND.createCommandPacket(enabled));
+        if (core.deviceManager != null && deviceId != null) {
+            core.deviceManager.sendTo(deviceId, LinkDND.createCommandPacket(enabled));
         }
         call.resolve();
     }
@@ -197,7 +197,7 @@ final class LinkDeviceControls extends LinkFeature {
     @LinkMethod
     public void sendFindMyDevice(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        plugin.deviceManager.sendTo(deviceId, LinkFindMyDevice.createPacket());
+        core.deviceManager.sendTo(deviceId, LinkFindMyDevice.createPacket());
         call.resolve();
     }
 
@@ -209,7 +209,7 @@ final class LinkDeviceControls extends LinkFeature {
             deviceId = activeRingerDeviceId;
         }
         if (deviceId != null) {
-            plugin.deviceManager.sendTo(deviceId, LinkFindMyDevice.createPacket(true));
+            core.deviceManager.sendTo(deviceId, LinkFindMyDevice.createPacket(true));
             JSObject data = new JSObject();
             data.put("deviceId", deviceId);
             notifyListeners("findMyDeviceStopped", data);
@@ -221,8 +221,8 @@ final class LinkDeviceControls extends LinkFeature {
     @LinkMethod
     public void requestDeviceLocation(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        if (plugin.deviceManager != null && deviceId != null) {
-            plugin.deviceManager.sendTo(deviceId, LinkLocation.createRequestPacket());
+        if (core.deviceManager != null && deviceId != null) {
+            core.deviceManager.sendTo(deviceId, LinkLocation.createRequestPacket());
         }
         call.resolve();
     }
@@ -233,13 +233,13 @@ final class LinkDeviceControls extends LinkFeature {
         JSObject ret = new JSObject();
         ret.put("granted", LinkLocation.hasPermission(getContext()));
         ret.put("precise", LinkLocation.hasPrecise(getContext()));
+        ret.put("background", LinkLocation.hasBackground(getContext()));
         call.resolve(ret);
     }
 
     /** Called after the OS location permission was granted: lets the background service use it. */
     @LinkMethod
     public void refreshLocationAccess(LinkCall call) {
-        if (LinkLocation.hasPermission(getContext())) LinkForegroundService.refreshTypes(getContext());
         call.resolve();
     }
 
@@ -247,7 +247,7 @@ final class LinkDeviceControls extends LinkFeature {
     public void triggerCommand(LinkCall call) {
         String deviceId = call.getString("deviceId");
         String key = call.getString("key");
-        plugin.deviceManager.sendTo(deviceId, LinkRunCommand.createTriggerPacket(key));
+        core.deviceManager.sendTo(deviceId, LinkRunCommand.createTriggerPacket(key));
         call.resolve();
     }
 
@@ -255,14 +255,14 @@ final class LinkDeviceControls extends LinkFeature {
     public void sendLockRequest(LinkCall call) {
         String deviceId = call.getString("deviceId");
         boolean setLocked = call.getBoolean("setLocked", true);
-        plugin.deviceManager.sendTo(deviceId, LinkLock.createLockRequestPacket(setLocked, null));
+        core.deviceManager.sendTo(deviceId, LinkLock.createLockRequestPacket(setLocked, null));
         call.resolve();
     }
 
     @LinkMethod
     public void sendLockQuery(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        plugin.deviceManager.sendTo(deviceId, LinkLock.createLockRequestPacket(null, true));
+        core.deviceManager.sendTo(deviceId, LinkLock.createLockRequestPacket(null, true));
         call.resolve();
     }
 

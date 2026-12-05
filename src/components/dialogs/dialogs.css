@@ -1,0 +1,743 @@
+/* Dialogs, cards and fields shared by the pairing and tool screens (ModalDialog.tsx, DialogCard.tsx and the
+   files in this folder). Classes are prefixed `dlg-`.
+
+   Why some declarations are !important: index.css gives every light-theme button a white background, border
+   and text colour through a selector that carries an id (`:not(#connectBtn)`), which no class can outrank.
+   These buttons used to set their colours inline, which did; the flagged declarations keep that look. */
+
+/* ----- ModalDialog ----- */
+.dlg-title {
+  font-size: 18px;
+  font-weight: 800;
+  color: var(--text-color);
+  margin: 0;
+}
+
+.dlg-message {
+  font-size: 13.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.dlg-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.dlg-btn-secondary,
+.dlg-btn-primary {
+  flex: 1;
+  padding: 10px 16px;
+  font-size: 13px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+
+.dlg-btn-secondary {
+  background: transparent !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+  font-weight: 600;
+}
+
+.dlg-btn-primary {
+  background: var(--accent-solid) !important;
+  border: none !important;
+  color: var(--btn-primary-text) !important;
+  font-weight: 700;
+}
+
+.dlg-btn-primary.dlg-btn-danger {
+  background: var(--danger) !important;
+}
+
+.dlg-speed {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding: 14px 8px;
+  border-radius: 12px;
+  background: var(--input-bg);
+  border: 1px solid var(--border-color);
+}
+
+.dlg-speed-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dlg-speed-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+
+.dlg-speed-value {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-color);
+}
+
+.dlg-speed-value--up {
+  color: var(--active-dot);
+}
+
+.dlg-speed-value--down {
+  color: var(--accent-blue);
+}
+
+.dlg-speed-unit {
+  font-size: 11px;
+  font-weight: 400;
+}
+
+/* ----- PIN box ----- */
+.dlg-pin {
+  background: var(--input-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.dlg-pin-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 1px;
+}
+
+/* A monospace face where 0/D and 8/B differ, with a slashed zero, so a code is easy to compare. */
+.dlg-pin-value {
+  font-size: 32px;
+  font-weight: 800;
+  font-family: Consolas, 'Cascadia Mono', 'Roboto Mono', 'Droid Sans Mono', monospace;
+  font-variant-numeric: slashed-zero;
+  color: var(--accent-color);
+  letter-spacing: 3px;
+  white-space: pre;
+}
+
+/* ----- QR scanner ----- */
+.dlg-scanner-card {
+  z-index: 30000;
+}
+
+.dlg-scanner-head {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  align-items: center;
+}
+
+.dlg-scanner-title {
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--text-color);
+}
+
+.dlg-scanner-close {
+  background: transparent !important;
+  border: none !important;
+  color: var(--text-muted) !important;
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.dlg-scanner-view {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: #000;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.dlg-scanner-wait {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.dlg-scanner-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.dlg-scanner-video--ready {
+  opacity: 1;
+}
+
+.dlg-hidden {
+  display: none;
+}
+
+.dlg-scanner-frame {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 200px;
+  height: 200px;
+  border: 2px solid var(--accent-color);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  overflow: hidden;
+}
+
+/* The laser is drawn only while the camera is live and a frame is being looked for (ScannerModal removes it
+   otherwise), so the loop never runs on its own; with reduced motion it is a still line across the middle. */
+.dlg-scanner-laser {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--accent-gradient, #3b82f6);
+  box-shadow: 0 0 8px var(--accent-color, #3b82f6);
+  animation: dlgQrScanLaser 2s linear infinite;
+}
+
+@keyframes dlgQrScanLaser {
+  0% { top: 0%; }
+  50% { top: 100%; }
+  100% { top: 0%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dlg-scanner-laser {
+    animation: none;
+    top: 50%;
+  }
+}
+
+.dlg-scanner-hint {
+  font-size: 11.5px;
+  color: #9a9aa3;
+}
+
+/* ----- Address field with a scan button ----- */
+.dlg-ipfield {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+/* Matches index.css's text-input selector plus a class, so the size below wins over it. */
+input.dlg-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 13px;
+}
+
+input.dlg-ipfield-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
+  padding: 10px 14px;
+}
+
+input.dlg-ipfield-input--scan:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
+  padding: 10px 44px 10px 14px;
+}
+
+.dlg-ipfield-scan {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: 10px;
+  border: none !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* ----- Buttons and cards for connecting ----- */
+.dlg-primary-btn {
+  width: 100%;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--accent-color, #007acc) !important;
+  color: var(--btn-primary-text) !important;
+  border: none !important;
+  font-weight: 600;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.dlg-primary-btn:disabled {
+  background: var(--input-bg) !important;
+  color: var(--text-muted) !important;
+  border: 1px solid var(--border-color) !important;
+  cursor: not-allowed;
+}
+
+.dlg-connecting {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  text-align: center;
+}
+
+.dlg-connecting-title {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dlg-connecting-note {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.dlg-outline-btn {
+  border-radius: 10px;
+  border: 1px solid var(--border-color) !important;
+  background: transparent !important;
+  color: var(--text-color) !important;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.dlg-connecting-cancel {
+  padding: 8px 16px;
+}
+
+/* ----- Guest requests ----- */
+.dlg-guests-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  background-color: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.dlg-guests-list {
+  width: 100%;
+  max-width: 380px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dlg-guests-item {
+  background-color: var(--modal-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 22px;
+  box-shadow: 0 20px 50px var(--modal-shadow);
+}
+
+.dlg-guest {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.dlg-guest-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.dlg-guest-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(0, 122, 204, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-color);
+  flex-shrink: 0;
+}
+
+.dlg-guest-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.dlg-guest-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-color);
+}
+
+.dlg-guest-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.dlg-guest-note {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.dlg-guest-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.dlg-guest-reject {
+  flex: 1;
+  padding: 10px;
+}
+
+.dlg-guest-accept {
+  flex: 1.4;
+  padding: 10px;
+  border-radius: 10px;
+  border: none !important;
+  background: var(--accent-color) !important;
+  color: var(--btn-primary-text) !important;
+  cursor: pointer;
+  font-weight: 700;
+}
+
+.dlg-guest-block {
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: none !important;
+  background: var(--inactive-dot) !important;
+  color: #fff !important;
+  cursor: pointer;
+  font-weight: 600;
+}
+
+/* ----- DialogCard ----- */
+.popup-overlay.dlg-overlay {
+  backdrop-filter: blur(10px);
+}
+
+/* Outranks index.css's `.card`, its light-theme and hover variants. */
+.dlg-overlay > .card.dlg-card,
+.dlg-overlay > .card.dlg-card:hover {
+  width: 90%;
+  max-width: 380px;
+  background: var(--modal-bg);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 25px 60px var(--modal-shadow);
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dlg-card-title {
+  font-size: 16px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.dlg-card-sub {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+.dlg-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.dlg-footer-cancel,
+.dlg-footer-confirm {
+  padding: 7px 16px;
+  font-size: 12.5px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+
+.dlg-footer-cancel {
+  background: transparent !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.dlg-footer-confirm {
+  background: var(--accent-gradient, #3b82f6) !important;
+  border: none !important;
+  color: var(--btn-primary-text) !important;
+  font-weight: 600;
+}
+
+.dlg-footer-confirm--danger {
+  background: var(--danger) !important;
+  border: 1px solid var(--danger) !important;
+  color: #fff !important;
+}
+
+.dlg-footer-confirm:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.dlg-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  border-radius: 50%;
+  padding: 0;
+  font-size: 16px;
+  background: rgba(255, 255, 255, 0.08) !important;
+  border: none !important;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.dlg-close:hover {
+  background: rgba(255, 255, 255, 0.16) !important;
+  color: var(--text-color) !important;
+}
+
+input.dlg-card-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
+  padding: 8px 12px;
+}
+
+.dlg-delete-list {
+  margin: 0;
+  padding: 10px 12px 10px 28px;
+  border-radius: 12px;
+  background: var(--input-bg);
+  font-size: 12.5px;
+  line-height: 1.6;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.dlg-delete-item {
+  overflow-wrap: anywhere;
+}
+
+.dlg-delete-more {
+  color: var(--text-muted);
+  list-style: none;
+  margin-left: -16px;
+}
+
+.dlg-confirm-label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.dlg-confirm-word {
+  color: var(--text-color);
+}
+
+/* ----- Side dialogs (.modal-content): Locate and device permissions ----- */
+.modal-content.dlg-sheet {
+  text-align: left;
+  background: var(--modal-bg);
+  border: 1px solid transparent;
+  box-shadow: 0 25px 60px var(--modal-shadow);
+  overflow-y: auto;
+}
+
+.modal-content.dlg-locate {
+  width: 92%;
+  max-width: 520px;
+  padding: 22px 24px 24px;
+  max-height: 92vh;
+}
+
+.modal-content.dlg-perms {
+  width: 90%;
+  max-width: 440px;
+  padding: 28px;
+  max-height: 90vh;
+}
+
+.dlg-sheet-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.dlg-locate-head {
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.dlg-perms-head {
+  margin-bottom: 20px;
+  padding-bottom: 12px;
+}
+
+.dlg-sheet-title {
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 700;
+  min-width: 0;
+  margin: 0;
+}
+
+.dlg-locate-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dlg-perms-title {
+  overflow-wrap: anywhere;
+}
+
+.dlg-noshrink {
+  flex-shrink: 0;
+}
+
+.dlg-map {
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  height: 260px;
+  background: var(--slider-track);
+}
+
+.dlg-map-frame {
+  width: 100%;
+  height: 100%;
+  border: none;
+}
+
+.dlg-locate-details {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.dlg-strong {
+  font-weight: 600;
+}
+
+.dlg-muted {
+  color: var(--text-muted);
+}
+
+.dlg-coords {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.dlg-locate-empty {
+  padding: 28px 12px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  border: 1px dashed var(--border-color);
+  border-radius: 14px;
+}
+
+.dlg-note {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+
+.dlg-lh {
+  line-height: 1.45;
+}
+
+.dlg-locate-status {
+  padding: 9px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+}
+
+.dlg-error {
+  color: var(--danger-text);
+}
+
+.dlg-locate-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.dlg-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.dlg-perms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.dlg-perms-hint {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  margin-top: -8px;
+}
+
+.dlg-text-link {
+  padding: 0;
+  background: none !important;
+  border: none !important;
+  color: var(--accent-color) !important;
+  cursor: pointer;
+  font-size: inherit;
+}
+
+/* ----- ToolModalHeader ----- */
+.dlg-tool-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.dlg-tool-title {
+  font-family: var(--font-display);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.3px;
+  color: var(--text-color);
+  margin: 0;
+}

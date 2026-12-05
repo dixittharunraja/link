@@ -3,12 +3,12 @@ package in.rodix.link;
 // Calls and notifications: this phone's call state and notifications mirrored to paired devices
 // (with replies from them), and a peer's calls shown here with Mute, Answer and Decline.
 final class LinkTelephonyNotifications extends LinkFeature {
-    LinkTelephonyNotifications(LinkPlugin plugin) {
-        super(plugin);
+    LinkTelephonyNotifications(LinkCore core) {
+        super(core);
     }
 
     @Override
-    void registerPackets(java.util.Map<String, LinkPlugin.PacketHandler> handlers) {
+    void registerPackets(java.util.Map<String, LinkCore.PacketHandler> handlers) {
         handlers.put(LinkTelephony.PACKET_TYPE_TELEPHONY, this::handleTelephonyPacket);
         handlers.put(LinkTelephony.PACKET_TYPE_TELEPHONY_REQUEST, this::handleTelephonyRequestPacket);
         handlers.put("link.notification.reply", this::handleNotificationReplyPacket);
@@ -54,29 +54,18 @@ final class LinkTelephonyNotifications extends LinkFeature {
                     LinkPacket np = LinkNotification.createPostedPacket(getContext(), sbn, appName, replyId);
                     boolean hasIcon = np.body.has("iconBase64");
                     LinkPacket npWithoutIcon = null;
-                    java.util.Set<String> sentTo = new java.util.HashSet<>();
-                    for (String peerId : plugin.deviceManager.trustedConnectedDeviceIds()) {
+                    // The "Notifications" switch is the only gate. There is no second path: the old
+                    // mesh copy keyed on notificationMirroring, which had no switch, is gone.
+                    for (String peerId : core.deviceManager.trustedConnectedDeviceIds()) {
                         if (!LinkDevicePermissions.check(getContext(), peerId, "notification")) continue;
                         // The app icon goes to each peer once per connection.
                         java.util.Set<String> icons = notificationIconsSent.computeIfAbsent(peerId, k -> java.util.concurrent.ConcurrentHashMap.newKeySet());
                         if (!hasIcon || icons.add(packageName)) {
-                            plugin.deviceManager.sendTo(peerId, np);
+                            core.deviceManager.sendTo(peerId, np);
                         } else {
                             if (npWithoutIcon == null) npWithoutIcon = LinkNotification.withoutIcon(np);
-                            plugin.deviceManager.sendTo(peerId, npWithoutIcon);
+                            core.deviceManager.sendTo(peerId, npWithoutIcon);
                         }
-                        sentTo.add(peerId);
-                    }
-
-                    // Mesh-wide mirroring to peers with the notificationMirroring permission. A
-                    // peer that just got the notification itself is not sent a second copy.
-                    String deviceName = plugin.myIdentity != null ? plugin.myIdentity.deviceName : "Unknown Device";
-                    LinkPacket meshNotif = null;
-                    for (String peerId : plugin.deviceManager.trustedConnectedDeviceIds()) {
-                        if (sentTo.contains(peerId) || !LinkDevicePermissions.check(getContext(), peerId, "notificationMirroring")) continue;
-                        if (meshNotif == null) meshNotif = LinkNotificationBroadcast.createNotificationBroadcastPacket(sbn, deviceName);
-                        if (meshNotif == null) break;
-                        plugin.deviceManager.sendTo(peerId, meshNotif);
                     }
                 }
             }
@@ -113,12 +102,12 @@ final class LinkTelephonyNotifications extends LinkFeature {
                     String number = intent.getStringExtra(android.telephony.TelephonyManager.EXTRA_INCOMING_NUMBER);
                     // Contact lookups and the photo encode run on the worker thread, in order,
                     // not on the main thread this receiver is called on.
-                    plugin.telephonyHandler.post(() -> onPhoneStateChanged(state, number));
+                    core.telephonyHandler.post(() -> onPhoneStateChanged(state, number));
                 }
             }
         };
         android.content.IntentFilter filter = new android.content.IntentFilter(android.telephony.TelephonyManager.ACTION_PHONE_STATE_CHANGED);
-        plugin.registerSystemReceiver(telephonyReceiver, filter, android.content.Context.RECEIVER_EXPORTED);
+        core.registerSystemReceiver(telephonyReceiver, filter, androidx.core.content.ContextCompat.RECEIVER_EXPORTED);
 
         // "Mute" action on a peer's incoming-call notification (LinkTelephony.
         // showRemoteCallNotification): asks the ringing peer to silence its ringer through a
@@ -129,12 +118,12 @@ final class LinkTelephonyNotifications extends LinkFeature {
             @Override
             public void onReceive(android.content.Context context, android.content.Intent intent) {
                 String targetDeviceId = intent.getStringExtra(EXTRA_MUTE_DEVICE_ID);
-                if (targetDeviceId == null || plugin.deviceManager == null) return;
-                plugin.deviceManager.sendTo(targetDeviceId, LinkTelephony.createRequestPacket("mute"));
+                if (targetDeviceId == null || core.deviceManager == null) return;
+                core.deviceManager.sendTo(targetDeviceId, LinkTelephony.createRequestPacket("mute"));
             }
         };
         android.content.IntentFilter muteFilter = new android.content.IntentFilter(ACTION_MUTE_REMOTE_RINGER);
-        plugin.registerSystemReceiver(muteRemoteRingerReceiver, muteFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        core.registerSystemReceiver(muteRemoteRingerReceiver, muteFilter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED);
     }
 
     private void handleTelephonyPacket(String deviceId, LinkPacket packet) {
@@ -166,7 +155,7 @@ final class LinkTelephonyNotifications extends LinkFeature {
         lastIncomingNumber = number;
 
         if (pendingRingingBroadcast != null) {
-            plugin.telephonyHandler.removeCallbacks(pendingRingingBroadcast);
+            core.telephonyHandler.removeCallbacks(pendingRingingBroadcast);
             pendingRingingBroadcast = null;
         }
 
@@ -181,7 +170,7 @@ final class LinkTelephonyNotifications extends LinkFeature {
                 lastTelephonyPacket = np2;
                 broadcastToPermittedPeers("telephony", np2);
             };
-            plugin.telephonyHandler.postDelayed(pendingRingingBroadcast, 800);
+            core.telephonyHandler.postDelayed(pendingRingingBroadcast, 800);
         } else if (android.telephony.TelephonyManager.EXTRA_STATE_RINGING.equals(state)) {
             String[] contact = LinkTelephony.lookupContact(getContext(), number);
             LinkPacket np = LinkTelephony.createCallPacket("ringing", number, contact[0], contact[1]);
@@ -221,13 +210,7 @@ final class LinkTelephonyNotifications extends LinkFeature {
         }
         String action = packet.body.optString("action", "");
         android.util.Log.i(TAG, "Received telephony request action: " + action + " from " + deviceId);
-        if ("mute".equalsIgnoreCase(action)) {
-            LinkTelephony.silenceRinger(getContext());
-        } else if ("reject".equalsIgnoreCase(action) || "decline".equalsIgnoreCase(action)) {
-            LinkTelephony.endCall(getContext());
-        } else if ("accept".equalsIgnoreCase(action)) {
-            LinkTelephony.acceptCall(getContext());
-        }
+        core.effects.telephony(action);
     }
 
     private void handleNotificationReplyPacket(String deviceId, LinkPacket packet) {
@@ -238,11 +221,12 @@ final class LinkTelephonyNotifications extends LinkFeature {
         String replyId = packet.body.optString("requestReplyId");
         String message = packet.body.optString("message");
         if (replyId != null && message != null) {
-            replyToNotification(replyId, message);
+            core.effects.replyToNotification(replyId, message);
         }
     }
 
-    private void replyToNotification(String replyId, String message) {
+    /** Sends a reply to a mirrored notification; the caller checked the "notification" switch. */
+    void replyToNotificationNow(String replyId, String message) {
         LinkRepliableNotification rn = pendingReplies.remove(replyId);
         if (rn == null) return;
 

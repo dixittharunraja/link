@@ -1,5 +1,8 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+
 import android.content.Context;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -35,7 +38,7 @@ public class LinkRemoteMicCapture {
     private final Context context;
     private final Listener listener;
     private AudioRecord audioRecord;
-    private Thread readThread;
+    private LinkExecutors.Loop readThread;
     private volatile boolean running = false;
     private int activeBitsPerSample;
     private boolean activeIsFloat;
@@ -73,16 +76,24 @@ public class LinkRemoteMicCapture {
                     .setBufferSizeInBytes(minBuf * 2)
                     .build();
             if (record.getState() != AudioRecord.STATE_INITIALIZED) {
-                try { record.release(); } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> record.release());
                 return null;
             }
             return record;
+        } catch (SecurityException e) {
+            // RECORD_AUDIO revoked between start()'s check and here; start() reports the failure.
+            return null;
         } catch (Exception e) {
             return null;
         }
     }
 
     public void start() {
+        // The UI asks for the microphone before starting; this covers a grant revoked in Settings since.
+        if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            listener.onError("Microphone permission is not granted");
+            return;
+        }
         boolean unprocessedOk = isUnprocessedSupported();
         // Best first: unprocessed source and 32-bit float (headroom for loud transients), then
         // step down. 16-bit int from MIC is supported everywhere.
@@ -97,6 +108,10 @@ public class LinkRemoteMicCapture {
                 new Candidate(MediaRecorder.AudioSource.MIC, AudioFormat.ENCODING_PCM_FLOAT, 32, true),
                 new Candidate(MediaRecorder.AudioSource.MIC, AudioFormat.ENCODING_PCM_16BIT, 16, false),
               };
+        // The microphone foreground type, for this capture only and before recording starts (Android
+        // keeps a background app's microphone silent without it); stop() drops it.
+        holdingMicType = true;
+        LinkForegroundService.beginUse(LinkForegroundService.TYPE_MICROPHONE);
         startWithCandidates(candidates, 0);
     }
 
@@ -105,6 +120,7 @@ public class LinkRemoteMicCapture {
      *  ERROR_INVALID_OPERATION, so one probe read is required before accepting a candidate. */
     private void startWithCandidates(Candidate[] candidates, int index) {
         if (index >= candidates.length) {
+            stop();
             listener.onError("Unsupported mic capture format on this device");
             return;
         }
@@ -118,12 +134,12 @@ public class LinkRemoteMicCapture {
         try {
             record.startRecording();
         } catch (Exception e) {
-            try { record.release(); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> record.release());
             startWithCandidates(candidates, index + 1);
             return;
         }
         if (record.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-            try { record.release(); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> record.release());
             startWithCandidates(candidates, index + 1);
             return;
         }
@@ -136,8 +152,8 @@ public class LinkRemoteMicCapture {
         if (n < 0) {
             Log.w(TAG, "Capture candidate failed on first read (source=" + c.source + " float=" + c.isFloat
                 + " bits=" + c.bitsPerSample + "), error=" + n + " — falling back");
-            try { record.stop(); } catch (Exception ignored) {}
-            try { record.release(); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> record.stop());
+            LinkQuiet.bestEffort(() -> record.release());
             startWithCandidates(candidates, index + 1);
             return;
         }
@@ -155,7 +171,7 @@ public class LinkRemoteMicCapture {
         }
 
         running = true;
-        readThread = new Thread(() -> {
+        readThread = LinkExecutors.startLoop("remote-mic-read", () -> {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
             byte[] buf = new byte[readChunkBytes];
             while (running) {
@@ -169,14 +185,19 @@ public class LinkRemoteMicCapture {
                     break;
                 }
             }
-        }, "remote-mic-read");
-        readThread.start();
+        });
     }
+
+    private boolean holdingMicType;
 
     public void stop() {
         running = false;
+        if (holdingMicType) {
+            holdingMicType = false;
+            LinkForegroundService.endUse(LinkForegroundService.TYPE_MICROPHONE);
+        }
         if (readThread != null) {
-            try { readThread.join(1000); } catch (InterruptedException ignored) {}
+            try { readThread.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             readThread = null;
         }
         if (audioRecord != null) {
@@ -185,7 +206,9 @@ public class LinkRemoteMicCapture {
                     audioRecord.stop();
                 }
                 audioRecord.release();
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // Already released; nothing is held.
+            }
             audioRecord = null;
         }
     }

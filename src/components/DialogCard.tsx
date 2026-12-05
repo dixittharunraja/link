@@ -1,54 +1,52 @@
-import React from 'react';
+import React, { createContext, useContext, useId, useRef } from 'react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
+import { useEscapeAndBack } from '../hooks/useEscapeAndBack';
+import { t } from '../i18n';
+import './dialogs/dialogs.css';
+
+// The id of the open card's title, so DialogHeader can name the dialog for screen readers.
+const TitleIdContext = createContext<string | undefined>(undefined);
 
 interface DialogCardProps {
   children: React.ReactNode;
   onCancel: () => void;
+  /** Defaults to 380px (dialogs.css). */
   maxWidth?: string;
+  /** Defaults to the overlay's own stacking level. */
   zIndex?: number;
+  /** The dialog's accessible name when it has no DialogHeader (otherwise the header names it). */
+  ariaLabel?: string;
 }
 
 export const DialogCard: React.FC<DialogCardProps> = ({
   children,
   onCancel,
-  maxWidth = '380px',
-  zIndex = 25000,
-}) => (
-  <div
-    className="popup-overlay"
-    style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      background: 'rgba(0,0,0,0.75)',
-      backdropFilter: 'blur(10px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex,
-    }}
-    onClick={onCancel}
-  >
-    <div
-      className="card"
-      style={{
-        width: '90%',
-        maxWidth,
-        background: 'var(--modal-bg)',
-        border: '1px solid var(--border-color)',
-        boxShadow: '0 25px 60px var(--modal-shadow)',
-        padding: '24px',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '14px',
-      }}
-      onClick={(e) => e.stopPropagation()}
-    >
-      {children}
+  maxWidth,
+  zIndex,
+  ariaLabel,
+}) => {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  useDialogFocus(cardRef);
+  useEscapeAndBack(onCancel);
+  return (
+    <div className="popup-overlay dlg-overlay" style={zIndex === undefined ? undefined : { zIndex }} onClick={onCancel}>
+      <div
+        ref={cardRef}
+        className="card dlg-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={ariaLabel ? undefined : titleId}
+        aria-label={ariaLabel}
+        tabIndex={-1}
+        style={maxWidth === undefined ? undefined : { maxWidth }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <TitleIdContext.Provider value={titleId}>{children}</TitleIdContext.Provider>
+      </div>
     </div>
-  </div>
-);
+  );
+};
 
 interface DialogHeaderProps {
   title: string;
@@ -57,8 +55,8 @@ interface DialogHeaderProps {
 
 const DialogHeader: React.FC<DialogHeaderProps> = ({ title, subtitle }) => (
   <>
-    <div style={{ fontSize: '16px', fontWeight: 700 }}>{title}</div>
-    {subtitle && <div style={{ fontSize: '13px', color: 'var(--text-muted)', lineHeight: 1.5 }}>{subtitle}</div>}
+    <h2 id={useContext(TitleIdContext)} className="dlg-card-title">{title}</h2>
+    {subtitle && <div className="dlg-card-sub">{subtitle}</div>}
   </>
 );
 
@@ -74,40 +72,19 @@ interface DialogFooterProps {
 const DialogFooter: React.FC<DialogFooterProps> = ({
   onCancel,
   onConfirm,
-  cancelLabel = 'Cancel',
-  confirmLabel = 'Confirm',
+  cancelLabel = t('common.cancel'),
+  confirmLabel = t('common.confirm'),
   danger = false,
   confirmDisabled = false,
 }) => (
-  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '6px' }}>
-    <button
-      onClick={onCancel}
-      style={{
-        padding: '7px 16px',
-        fontSize: '12.5px',
-        background: 'transparent',
-        border: '1px solid var(--border-color)',
-        borderRadius: '6px',
-        color: 'var(--text-color)',
-        cursor: 'pointer',
-      }}
-    >
+  <div className="dlg-footer">
+    <button onClick={onCancel} className="dlg-footer-cancel">
       {cancelLabel}
     </button>
     <button
       onClick={onConfirm}
       disabled={confirmDisabled}
-      style={{
-        padding: '7px 16px',
-        fontSize: '12.5px',
-        background: danger ? '#ef4444' : 'var(--accent-gradient, #3b82f6)',
-        border: danger ? '1px solid #ef4444' : 'none',
-        color: danger ? '#fff' : 'var(--btn-primary-text)',
-        borderRadius: '6px',
-        cursor: confirmDisabled ? 'not-allowed' : 'pointer',
-        fontWeight: 600,
-        opacity: confirmDisabled ? 0.6 : 1,
-      }}
+      className={danger ? 'dlg-footer-confirm dlg-footer-confirm--danger' : 'dlg-footer-confirm'}
     >
       {confirmLabel}
     </button>
@@ -119,36 +96,9 @@ interface ModalCloseButtonProps {
   ariaLabel?: string;
 }
 
-export const ModalCloseButton: React.FC<ModalCloseButtonProps> = ({ onClose, ariaLabel = 'Close' }) => (
-  <button
-    onClick={onClose}
-    aria-label={ariaLabel}
-    style={{
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      width: '30px',
-      height: '30px',
-      minWidth: '30px',
-      borderRadius: '50%',
-      padding: 0,
-      fontSize: '16px',
-      background: 'rgba(255, 255, 255, 0.08)',
-      border: 'none',
-      color: 'var(--text-muted)',
-      cursor: 'pointer',
-      transition: 'background 0.15s ease, color 0.15s ease',
-    }}
-    onMouseEnter={(e) => {
-      e.currentTarget.style.background = 'rgba(255, 255, 255, 0.16)';
-      e.currentTarget.style.color = 'var(--text-color)';
-    }}
-    onMouseLeave={(e) => {
-      e.currentTarget.style.background = 'rgba(255, 255, 255, 0.08)';
-      e.currentTarget.style.color = 'var(--text-muted)';
-    }}
-  >
-    &times;
+export const ModalCloseButton: React.FC<ModalCloseButtonProps> = ({ onClose, ariaLabel = t('common.close') }) => (
+  <button onClick={onClose} aria-label={ariaLabel} className="dlg-close">
+    <span aria-hidden="true">&times;</span>
   </button>
 );
 
@@ -164,8 +114,8 @@ interface ConfirmDialogProps {
 export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   title,
   message,
-  confirmLabel = 'Confirm',
-  cancelLabel = 'Cancel',
+  confirmLabel = t('common.confirm'),
+  cancelLabel = t('common.cancel'),
   onConfirm,
   onCancel,
 }) => {
@@ -201,28 +151,20 @@ export const InputDialog: React.FC<InputDialogProps> = ({
   onChange,
   onSubmit,
   onCancel,
-  confirmLabel = 'Confirm',
-  cancelLabel = 'Cancel',
+  confirmLabel = t('common.confirm'),
+  cancelLabel = t('common.cancel'),
 }) => {
   return (
     <DialogCard onCancel={onCancel}>
       <DialogHeader title={title} subtitle={subtitle} />
       <input
         type="text"
+        aria-label={title}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         autoFocus
         onKeyDown={(e) => e.key === 'Enter' && onSubmit()}
-        style={{
-          padding: '8px 12px',
-          borderRadius: '8px',
-          border: '1px solid var(--border-color)',
-          background: 'var(--input-bg)',
-          color: 'var(--text-color)',
-          fontSize: '13px',
-          width: '100%',
-          boxSizing: 'border-box',
-        }}
+        className="dlg-input dlg-card-input"
       />
       <DialogFooter
         onCancel={onCancel}
@@ -242,7 +184,7 @@ interface DeleteConfirmDialogProps {
   onCancel: () => void;
 }
 
-const DELETE_WORD = 'delete';
+const DELETE_WORD = t('common.deleteWord');
 const DELETE_LIST_MAX = 5;
 
 /** Deleting from another device is permanent (there is no recycle bin on the other end), so the
@@ -252,20 +194,22 @@ export const DeleteConfirmDialog: React.FC<DeleteConfirmDialogProps> = ({ names,
   const confirmed = typed.trim().toLowerCase() === DELETE_WORD;
   const count = names.length;
   const shown = names.slice(0, DELETE_LIST_MAX);
+  // The word is shown in bold, so the sentence is split around its placeholder.
+  const [typeBefore, typeAfter = ''] = t('common.typeToConfirm', { word: '{word}' }).split('{word}');
   return (
     <DialogCard onCancel={onCancel}>
       <DialogHeader
-        title={count === 1 ? 'Delete permanently?' : `Delete ${count} items permanently?`}
-        subtitle={`This cannot be undone.${includesFolders ? ' Folders are deleted with everything inside them.' : ''}`}
+        title={count === 1 ? t('common.deleteOneTitle') : t('common.deleteManyTitle', { count })}
+        subtitle={includesFolders ? `${t('common.cannotUndo')} ${t('common.foldersIncluded')}` : t('common.cannotUndo')}
       />
-      <ul style={{ margin: 0, padding: '10px 12px 10px 28px', borderRadius: '8px', background: 'var(--input-bg)', fontSize: '12.5px', lineHeight: 1.6, maxHeight: '140px', overflowY: 'auto' }}>
+      <ul className="dlg-delete-list">
         {shown.map((name) => (
-          <li key={name} style={{ overflowWrap: 'anywhere' }}>{name}</li>
+          <li key={name} className="dlg-delete-item">{name}</li>
         ))}
-        {count > shown.length && <li style={{ color: 'var(--text-muted)', listStyle: 'none', marginLeft: '-16px' }}>and {count - shown.length} more</li>}
+        {count > shown.length && <li className="dlg-delete-more">{t('common.andMore', { count: count - shown.length })}</li>}
       </ul>
-      <label style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12.5px', color: 'var(--text-muted)' }}>
-        <span>Type <strong style={{ color: 'var(--text-color)' }}>{DELETE_WORD}</strong> to confirm</span>
+      <label className="dlg-confirm-label">
+        <span>{typeBefore}<strong className="dlg-confirm-word">{DELETE_WORD}</strong>{typeAfter}</span>
         <input
           type="text"
           value={typed}
@@ -275,13 +219,10 @@ export const DeleteConfirmDialog: React.FC<DeleteConfirmDialogProps> = ({ names,
           autoComplete="off"
           autoCapitalize="off"
           spellCheck={false}
-          style={{
-            padding: '8px 12px', borderRadius: '8px', border: '1px solid var(--border-color)',
-            background: 'var(--input-bg)', color: 'var(--text-color)', fontSize: '13px', width: '100%', boxSizing: 'border-box',
-          }}
+          className="dlg-input dlg-card-input"
         />
       </label>
-      <DialogFooter onCancel={onCancel} onConfirm={onConfirm} confirmLabel="Delete" confirmDisabled={!confirmed} danger />
+      <DialogFooter onCancel={onCancel} onConfirm={onConfirm} confirmLabel={t('common.delete')} confirmDisabled={!confirmed} danger />
     </DialogCard>
   );
 };

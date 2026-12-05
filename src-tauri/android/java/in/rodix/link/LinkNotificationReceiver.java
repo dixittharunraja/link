@@ -4,14 +4,14 @@ import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 
 public class LinkNotificationReceiver extends NotificationListenerService {
-    public static LinkNotificationReceiver instance = null;
+    public static volatile LinkNotificationReceiver instance = null;
 
     public interface Listener {
         void onNotificationPosted(StatusBarNotification sbn);
         void onNotificationRemoved(StatusBarNotification sbn);
     }
 
-    private static Listener listener = null;
+    private static volatile Listener listener = null;
 
     public static void setListener(Listener l) {
         listener = l;

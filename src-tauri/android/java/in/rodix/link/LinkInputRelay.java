@@ -1,27 +1,21 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkInputCrypto;
+
 import app.tauri.plugin.JSObject;
 
 // Input between paired devices: presenter pointer, touchpad, special keys and the digitizer, sent
-// as raw UDP lines on port 1717 (and a few TCP packets), plus the receiving side of that relay and
-// the per-peer tokens that authenticate its lines.
+// as sealed UDP datagrams on port 1717 (LinkInputCrypto; and a few TCP packets), plus the receiving
+// side of that relay and the per-connection tokens its keys are derived from.
 final class LinkInputRelay extends LinkFeature {
-    LinkInputRelay(LinkPlugin plugin) {
-        super(plugin);
+    LinkInputRelay(LinkCore core) {
+        super(core);
     }
 
     @Override
-    void stopPreviousInstance() {
-        if (sInputUdpSocket != null) {
-            try {
-                sInputUdpSocket.close();
-            } catch (Exception ignored) {}
-            sInputUdpSocket = null;
-        }
-    }
-
-    @Override
-    void registerPackets(java.util.Map<String, LinkPlugin.PacketHandler> handlers) {
+    void registerPackets(java.util.Map<String, LinkCore.PacketHandler> handlers) {
         handlers.put(PACKET_TYPE_INPUT_TOKEN, (deviceId, packet) -> {
             String token = packet.body != null ? packet.body.optString("token", "") : "";
             if (!token.isEmpty()) sPeerInputTokens.put(deviceId, token);
@@ -41,15 +35,14 @@ final class LinkInputRelay extends LinkFeature {
                 android.util.Log.i(TAG, "Blocked app list request from " + deviceId + " (Permission disabled)");
                 return;
             }
-            // Reading every icon takes a moment; keep it off the network thread.
-            new Thread(() -> plugin.deviceManager.sendTo(deviceId, LinkApps.buildListPacket(getContext())), "LinkApps-list").start();
+            core.effects.sendAppList(deviceId);
         });
         handlers.put(LinkApps.PACKET_LAUNCH, (deviceId, packet) -> {
             if (!LinkDevicePermissions.check(getContext(), deviceId, "remoteinput")) {
                 android.util.Log.i(TAG, "Blocked app launch from " + deviceId + " (Permission disabled)");
                 return;
             }
-            LinkApps.launch(getContext(), packet.getBody().optString("package"));
+            core.effects.launchApp(packet.getBody().optString("package"));
         });
         handlers.put(LinkApps.PACKET_LIST, (deviceId, packet) -> {
             JSObject data = new JSObject();
@@ -60,21 +53,25 @@ final class LinkInputRelay extends LinkFeature {
         });
         handlers.put(LinkPointer.PACKET_TYPE_POINTER, (deviceId, packet) -> {
             if (LinkDevicePermissions.check(getContext(), deviceId, "remoteinput")) {
-                LinkPointer.handle(getContext(), packet.getBody());
+                core.effects.pointer(packet.getBody());
             } else {
                 android.util.Log.i(TAG, "Blocked pointer packet from " + deviceId + " (Permission disabled)");
             }
         });
         handlers.put(LinkRemoteInput.PACKET_TYPE_REMOTEINPUT_SEND, (deviceId, packet) -> {
             if (LinkDevicePermissions.check(getContext(), deviceId, "remoteinput")) {
-                LinkRemoteInput.handleRemoteInput(getContext(), packet);
+                core.effects.remoteInput(packet);
             } else {
                 android.util.Log.w(TAG, "Blocked remoteinput packet from " + deviceId + " — permission denied");
             }
         });
     }
 
-    private final java.util.concurrent.ExecutorService udpSendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
+    // The presenter's pointer dot; owned here rather than held in statics.
+    final LinkPresenterOverlay presenterOverlay = new LinkPresenterOverlay();
+    // The receiving side of the UDP input relay (port 1717).
+    private final LinkInputUdpReceiver udpReceiver = new LinkInputUdpReceiver(this);
+    private final java.util.concurrent.ExecutorService udpSendExecutor = LinkExecutors.newSerial("link-input-relay");
     private java.net.DatagramSocket outboundUdpSocket = null;
 
     // Presenter packets with this device as the target (mirrors core/presenter.rs): after the
@@ -87,12 +84,12 @@ final class LinkInputRelay extends LinkFeature {
         boolean stop = packet.body.optBoolean("stop", false);
         if (stop) {
             // Hide the system overlay too in case it is showing; a no-op otherwise.
-            LinkPresenterOverlay.hide(true);
+            presenterOverlay.hide(true);
         }
         if (!stop && LinkPresenterOverlay.isPermissionGranted(getContext())) {
             // System overlay, drawn over whichever app is in the foreground (as for the UDP path).
             android.util.DisplayMetrics dm = getContext().getResources().getDisplayMetrics();
-            LinkPresenterOverlay.updatePosition(getContext(), packet.body.optDouble("dx", 0), packet.body.optDouble("dy", 0),
+            presenterOverlay.updatePosition(getContext(), packet.body.optDouble("dx", 0), packet.body.optDouble("dy", 0),
                     (double) dm.widthPixels / dm.heightPixels);
             return;
         }
@@ -137,7 +134,7 @@ final class LinkInputRelay extends LinkFeature {
         if (!LinkDevicePermissions.check(getContext(), deviceId, "remoteinput")) {
             return;
         }
-        injectDigitizerEvent(
+        core.effects.digitizer(
             packet.getBody().optInt("x", 0),
             packet.getBody().optInt("y", 0),
             packet.getBody().optBoolean("touching", false)
@@ -146,7 +143,7 @@ final class LinkInputRelay extends LinkFeature {
 
     // Injects a system-wide touch through LinkAccessibilityService.injectDigitizerTouch. Posted to
     // the main thread because dispatchGesture needs a Looper and callers run on background threads.
-    private void injectDigitizerEvent(int x, int y, boolean touching) {
+    void injectDigitizerEvent(int x, int y, boolean touching) {
         LinkAccessibilityService service = LinkAccessibilityService.getInstance();
         if (service == null) return;
 
@@ -165,12 +162,12 @@ final class LinkInputRelay extends LinkFeature {
         String deviceId = call.getString("deviceId");
         String text = call.getString("text");
         String specialKey = call.getString("specialKey");
-        if (plugin.deviceManager != null && deviceId != null) {
+        if (core.deviceManager != null && deviceId != null) {
             try {
                 org.json.JSONObject body = new org.json.JSONObject();
                 if (text != null) body.put("text", text);
                 if (specialKey != null) body.put("specialKey", specialKey);
-                plugin.deviceManager.sendTo(deviceId, new LinkPacket(LinkRemoteInput.PACKET_TYPE_REMOTEINPUT_SEND, body));
+                core.deviceManager.sendTo(deviceId, new LinkPacket(LinkRemoteInput.PACKET_TYPE_REMOTEINPUT_SEND, body));
             } catch (Exception e) {
                 android.util.Log.e(TAG, "Failed to send remote input packet", e);
             }
@@ -182,8 +179,8 @@ final class LinkInputRelay extends LinkFeature {
     @LinkMethod
     public void requestDeviceApps(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        if (plugin.deviceManager != null && deviceId != null) {
-            plugin.deviceManager.sendTo(deviceId, new LinkPacket(LinkApps.PACKET_REQUEST, new org.json.JSONObject()));
+        if (core.deviceManager != null && deviceId != null) {
+            core.deviceManager.sendTo(deviceId, new LinkPacket(LinkApps.PACKET_REQUEST, new org.json.JSONObject()));
         }
         call.resolve();
     }
@@ -192,9 +189,9 @@ final class LinkInputRelay extends LinkFeature {
     public void launchDeviceApp(LinkCall call) {
         String deviceId = call.getString("deviceId");
         String packageName = call.getString("packageName");
-        if (plugin.deviceManager != null && deviceId != null && packageName != null) {
+        if (core.deviceManager != null && deviceId != null && packageName != null) {
             try {
-                plugin.deviceManager.sendTo(deviceId, new LinkPacket(LinkApps.PACKET_LAUNCH, new org.json.JSONObject().put("package", packageName)));
+                core.deviceManager.sendTo(deviceId, new LinkPacket(LinkApps.PACKET_LAUNCH, new org.json.JSONObject().put("package", packageName)));
             } catch (org.json.JSONException ignored) {
                 // a plain string put cannot fail
             }
@@ -216,10 +213,8 @@ final class LinkInputRelay extends LinkFeature {
     @LinkMethod
     public void cycleTargetDisplay(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        if (plugin.deviceManager != null && deviceId != null) {
-            try {
-                plugin.deviceManager.sendTo(deviceId, new LinkPacket("link.target.display", new org.json.JSONObject()));
-            } catch (Exception ignored) {}
+        if (core.deviceManager != null && deviceId != null) {
+            LinkQuiet.bestEffort(() -> core.deviceManager.sendTo(deviceId, new LinkPacket("link.target.display", new org.json.JSONObject())));
         }
         call.resolve();
     }
@@ -241,7 +236,7 @@ final class LinkInputRelay extends LinkFeature {
     public void sendPresenterStop(LinkCall call) {
         String deviceId = call.getString("deviceId");
         if (deviceId != null) {
-            plugin.deviceManager.sendTo(deviceId, LinkPresenter.createStopPacket());
+            core.deviceManager.sendTo(deviceId, LinkPresenter.createStopPacket());
             sendUdpMessage(deviceId, "pstop");
         }
         call.resolve();
@@ -299,15 +294,15 @@ final class LinkInputRelay extends LinkFeature {
     public void sendDigitizerSession(LinkCall call) {
         String deviceId = call.getString("deviceId");
         String action = call.getString("action");
-        if (plugin.deviceManager != null && deviceId != null) {
+        if (core.deviceManager != null && deviceId != null) {
             if ("start".equals(action)) {
                 int width = call.getInt("width", 0);
                 int height = call.getInt("height", 0);
                 int resolutionX = call.getInt("resolutionX", 100);
                 int resolutionY = call.getInt("resolutionY", 100);
-                plugin.deviceManager.sendTo(deviceId, LinkDigitizer.createSessionStart(width, height, resolutionX, resolutionY));
+                core.deviceManager.sendTo(deviceId, LinkDigitizer.createSessionStart(width, height, resolutionX, resolutionY));
             } else {
-                plugin.deviceManager.sendTo(deviceId, LinkDigitizer.createSessionEnd());
+                core.deviceManager.sendTo(deviceId, LinkDigitizer.createSessionEnd());
             }
         }
         call.resolve();
@@ -337,150 +332,44 @@ final class LinkInputRelay extends LinkFeature {
         call.resolve();
     }
 
-    static java.net.DatagramSocket sInputUdpSocket;
+    static volatile java.net.DatagramSocket sInputUdpSocket;
 
-    // UDP input secrets (see core/input_relay.rs). Input lines are "<token> <command>"; each
-    // receiver hands its senders a token over TLS. These hold the token this device issued to each
-    // paired peer and expects on its lines, the token each paired peer issued for lines sent to it,
-    // and the tokens hosts issued on guest and joystick admission, keyed by host address.
+    void startInputUdpServer() {
+        udpReceiver.start();
+    }
+
+    // UDP input secrets (see core/input_relay.rs and LinkInputCrypto). Each receiver hands its
+    // senders a token over TLS; both sides derive the datagram key from it, and the token itself
+    // never goes on the UDP wire. These hold the token this device issued to each paired peer for
+    // its current connection, the token each paired peer issued for lines sent to it, and the
+    // tokens hosts issued on guest and joystick admission, keyed by host address.
     static final String PACKET_TYPE_INPUT_TOKEN = "link.input.token";
     static final java.util.Map<String, String> sIssuedInputTokens = new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.Map<String, String> sPeerInputTokens = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.Map<String, String> sGuestInputTokens = new java.util.concurrent.ConcurrentHashMap<>();
     static final java.util.Map<String, String> sJoystickInputTokens = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** Sends a paired peer the token its UDP input lines must carry to be heard here. */
+    // Sending side: per token a sealer whose counter starts at 1. A new token (a new connection, a
+    // new admission, a kick) gets a new sealer, so the counter restarts only with a new key.
+    private static final java.util.Map<String, LinkInputCrypto.Sealer> sSealers = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Issues a paired peer a fresh token for this connection: the key its UDP input lines here must
+     *  be sealed with. Called once per new control connection and after a kick; the token it
+     *  replaces stops being accepted at once. */
     void sendInputToken(String deviceId) {
-        if (plugin.deviceManager == null) return;
-        String token = sIssuedInputTokens.computeIfAbsent(deviceId, id -> LinkTransport.newInputToken());
+        if (core.deviceManager == null) return;
+        String token = LinkTransport.newInputToken();
+        sIssuedInputTokens.put(deviceId, token);
         try {
-            plugin.deviceManager.sendTo(deviceId, new LinkPacket(PACKET_TYPE_INPUT_TOKEN, new org.json.JSONObject().put("token", token)));
-        } catch (org.json.JSONException ignored) {}
+            core.deviceManager.sendTo(deviceId, new LinkPacket(PACKET_TYPE_INPUT_TOKEN, new org.json.JSONObject().put("token", token)));
+        } catch (org.json.JSONException ignored) {
+            // put() with a non-null string cannot fail; the checked exception is only the signature.
+        }
     }
 
     static void forgetInputTokens(String deviceId) {
         sIssuedInputTokens.remove(deviceId);
         sPeerInputTokens.remove(deviceId);
-    }
-
-    /** The paired device that was issued this token and is connected from this address, or null. */
-    private String pairedSenderFor(String token, String senderIp) {
-        if (plugin.deviceManager == null) return null;
-        for (java.util.Map.Entry<String, String> entry : sIssuedInputTokens.entrySet()) {
-            String deviceId = entry.getKey();
-            if (entry.getValue().equals(token) && plugin.deviceManager.hasTrustedPeer(deviceId) && senderIp.equals(plugin.deviceManager.remoteAddressOf(deviceId))) {
-                return deviceId;
-            }
-        }
-        return null;
-    }
-
-    // Receiving side of the raw UDP input relay on port 1717 (mirrors desktop's
-    // core/input_relay.rs): joystick reports, presenter moves, special keys and digitizer events.
-    // Datagrams are unauthenticated, so a line acts only when its token belongs to a paired peer,
-    // admitted input guest or joystick controller connected from the sender's address.
-    void startInputUdpServer() {
-        new Thread(() -> {
-            try {
-                java.net.DatagramSocket socket = new java.net.DatagramSocket(null);
-                socket.setReuseAddress(true);
-                socket.bind(new java.net.InetSocketAddress(java.net.InetAddress.getByName("0.0.0.0"), 1717));
-                sInputUdpSocket = socket;
-                android.util.Log.i(TAG, "High-speed UDP Input Relay listening on port 1717");
-                byte[] buf = new byte[1024];
-                while (sInputUdpSocket != null && !sInputUdpSocket.isClosed()) {
-                    java.net.DatagramPacket packet = new java.net.DatagramPacket(buf, buf.length);
-                    sInputUdpSocket.receive(packet);
-                    // Each datagram is handled on its own, so a malformed one cannot stop the listener.
-                    try {
-                        handleInputDatagram(packet);
-                    } catch (Exception e) {
-                        android.util.Log.w(TAG, "Dropped a malformed UDP input line", e);
-                    }
-                }
-            } catch (Exception e) {
-                android.util.Log.e(TAG, "UDP Input Relay error", e);
-            }
-        }, "udp-input-listener").start();
-    }
-
-    private void handleInputDatagram(java.net.DatagramPacket packet) throws Exception {
-        String senderIp = packet.getAddress().getHostAddress();
-        String line = new String(packet.getData(), 0, packet.getLength(), "UTF-8").trim();
-
-        // Every line is "<token> <command>"; the token was issued over TLS to the sender.
-        int space = line.indexOf(' ');
-        if (space <= 0) return;
-        String token = line.substring(0, space);
-        line = line.substring(space + 1).trim();
-
-        // Joystick report while this device hosts. The controller joined by address and need not
-        // be paired; LinkJoystickServer checks its token and address.
-        if (line.startsWith("js ")) {
-            LinkJoystickServer joystickServer = LinkInputGuests.sJoystickServer;
-            String[] parts = line.split(" ");
-            if (joystickServer != null && parts.length >= 8) {
-                joystickServer.handleUdpJoystickReport(senderIp, token,
-                        Integer.parseInt(parts[1]), Integer.parseInt(parts[2]),
-                        Integer.parseInt(parts[3]), Integer.parseInt(parts[4]),
-                        Integer.parseInt(parts[5]), Integer.parseInt(parts[6]),
-                        Integer.parseInt(parts[7]));
-            }
-            return;
-        }
-
-        String senderId = pairedSenderFor(token, senderIp);
-        LinkInputGuestServer guestServer = LinkInputGuests.sInputGuestServer;
-        String guestMode = senderId == null && guestServer != null ? guestServer.modeForToken(senderIp, token) : null;
-        if (senderId == null && guestMode == null) return;
-        // A guest may do only what it was admitted for; remote control rides its socket.
-        boolean isPresenterAllowed = senderId != null
-                ? LinkDevicePermissions.check(getContext(), senderId, "presenter")
-                : "presenter".equals(guestMode);
-        boolean isRemoteInputAllowed = senderId != null
-                ? LinkDevicePermissions.check(getContext(), senderId, "remoteinput")
-                : "touchpad".equals(guestMode);
-
-        if (line.startsWith("pmove ")) {
-            if (!isPresenterAllowed) return;
-            String[] parts = line.split(" ");
-            double dx = Double.parseDouble(parts[1]);
-            double dy = Double.parseDouble(parts[2]);
-
-            if (LinkPresenterOverlay.isPermissionGranted(getContext())) {
-                // System overlay, drawn over whichever app is in the foreground.
-                android.util.DisplayMetrics dm = getContext().getResources().getDisplayMetrics();
-                double aspectRatio = (double) dm.widthPixels / dm.heightPixels;
-                LinkPresenterOverlay.updatePosition(getContext(), dx, dy, aspectRatio);
-            } else {
-                // Fallback: the in-app dot (PresenterDotOverlay.tsx), visible only while Link is
-                // in the foreground.
-                JSObject data = new JSObject();
-                data.put("deviceId", senderId != null ? senderId : senderIp);
-                data.put("dx", dx);
-                data.put("dy", dy);
-                notifyListeners("presenterPositionReceived", data);
-            }
-        } else if (line.equals("pstop")) {
-            if (!isPresenterAllowed) return;
-            LinkPresenterOverlay.hide(true);
-            JSObject data = new JSObject();
-            data.put("deviceId", senderId != null ? senderId : senderIp);
-            data.put("stop", true);
-            notifyListeners("presenterPositionReceived", data);
-        } else if (line.startsWith("special ")) {
-            if (!isPresenterAllowed && !isRemoteInputAllowed) return;
-            String[] parts = line.split(" ");
-            int key = Integer.parseInt(parts[1]);
-            LinkRemoteInput.injectSpecialKey(getContext(), key);
-        } else if (line.startsWith("dig ")) {
-            if (!isRemoteInputAllowed) return;
-            String[] parts = line.split(" ");
-            int x = Integer.parseInt(parts[1]);
-            int y = Integer.parseInt(parts[2]);
-            boolean touching = Boolean.parseBoolean(parts[3]);
-            injectDigitizerEvent(x, y, touching);
-        }
     }
 
     private synchronized java.net.DatagramSocket getOrCreateOutboundSocket() {
@@ -502,13 +391,13 @@ final class LinkInputRelay extends LinkFeature {
      * peer already holds always works. Returns true when the line was sent that way.
      */
     private boolean sendToAndroidOverLink(String deviceId, String message) {
-        if (plugin.deviceManager == null) return false;
-        String type = plugin.deviceManager.deviceTypeOf(deviceId);
+        if (core.deviceManager == null) return false;
+        String type = core.deviceManager.deviceTypeOf(deviceId);
         if (!"tv".equals(type) && !"phone".equals(type) && !"tablet".equals(type)) return false;
         try {
             String[] parts = message.split(" ");
             if (parts.length == 3 && parts[0].equals("pmove")) {
-                plugin.deviceManager.sendTo(deviceId, LinkPresenter.createMovePacket(Double.parseDouble(parts[1]), Double.parseDouble(parts[2])));
+                core.deviceManager.sendTo(deviceId, LinkPresenter.createMovePacket(Double.parseDouble(parts[1]), Double.parseDouble(parts[2])));
                 return true;
             }
             // The phone touchpad: relative moves and clicks for the TV's own cursor (LinkPointer).
@@ -517,18 +406,18 @@ final class LinkInputRelay extends LinkFeature {
                 body.put("action", parts[0]);
                 body.put("dx", Double.parseDouble(parts[1]));
                 body.put("dy", Double.parseDouble(parts[2]));
-                plugin.deviceManager.sendTo(deviceId, new LinkPacket(LinkPointer.PACKET_TYPE_POINTER, body));
+                core.deviceManager.sendTo(deviceId, new LinkPacket(LinkPointer.PACKET_TYPE_POINTER, body));
                 return true;
             }
             if (parts.length == 2 && (parts[0].equals("click") || parts[0].equals("hold") || parts[0].equals("release"))) {
                 org.json.JSONObject body = new org.json.JSONObject();
                 body.put("action", parts[0]);
                 body.put("button", parts[1]);
-                plugin.deviceManager.sendTo(deviceId, new LinkPacket(LinkPointer.PACKET_TYPE_POINTER, body));
+                core.deviceManager.sendTo(deviceId, new LinkPacket(LinkPointer.PACKET_TYPE_POINTER, body));
                 return true;
             }
             if (parts.length == 4 && parts[0].equals("dig")) {
-                plugin.deviceManager.sendTo(deviceId, LinkDigitizer.createEvent(
+                core.deviceManager.sendTo(deviceId, LinkDigitizer.createEvent(
                         Integer.parseInt(parts[1]), Integer.parseInt(parts[2]), Boolean.parseBoolean(parts[3]), null, null, null));
                 return true;
             }
@@ -538,10 +427,32 @@ final class LinkInputRelay extends LinkFeature {
         return false;
     }
 
+    /** The datagram carrying `message` under `token`'s key, numbered by that token's sealer. Sealed
+     *  on the calling thread so the counter order follows the call order. Sealers of tokens no
+     *  longer held are dropped; a token is never reissued, so its counter is never restarted. */
+    private static byte[] sealFor(String token, String message) {
+        LinkInputCrypto.Sealer sealer = sSealers.get(token);
+        if (sealer == null) {
+            java.util.Set<String> held = new java.util.HashSet<>(sPeerInputTokens.values());
+            held.addAll(sGuestInputTokens.values());
+            held.addAll(sJoystickInputTokens.values());
+            sSealers.keySet().retainAll(held);
+            sealer = new LinkInputCrypto.Sealer(token);
+            LinkInputCrypto.Sealer raced = sSealers.putIfAbsent(token, sealer);
+            if (raced != null) sealer = raced;
+        }
+        byte[] sealed = sealer.seal(message);
+        if (sealed == null) android.util.Log.w(TAG, "Input counter used up for this token; dropping input line");
+        return sealed;
+    }
+
     private void sendUdpMessage(String deviceId, String message) {
+        // Input in use: the heartbeat to this device runs at its short interval and the low-latency
+        // Wi-Fi lock is held until it has been idle a few seconds (LinkSessions).
+        LinkSessions.touch(deviceId, LinkSessions.Kind.INPUT);
         if (deviceId == null) return;
         if (sendToAndroidOverLink(deviceId, message)) return;
-        String ip = plugin.deviceManager != null ? plugin.deviceManager.remoteAddressOf(deviceId) : null;
+        String ip = core.deviceManager != null ? core.deviceManager.remoteAddressOf(deviceId) : null;
         if (ip == null) {
             // Not a paired device: an address from a guest session.
             sendUdpMessageToHost(deviceId, message);
@@ -555,13 +466,13 @@ final class LinkInputRelay extends LinkFeature {
             android.util.Log.w(TAG, "No input token from " + deviceId + " yet; dropping input line");
             return;
         }
-        final String datagram = token + " " + message;
+        final byte[] buffer = sealFor(token, message);
+        if (buffer == null) return;
 
         udpSendExecutor.execute(() -> {
             try {
                 java.net.DatagramSocket socket = getOrCreateOutboundSocket();
                 if (socket == null) return;
-                byte[] buffer = datagram.getBytes("UTF-8");
                 java.net.InetAddress address = java.net.InetAddress.getByName(ip);
                 java.net.DatagramPacket packet = new java.net.DatagramPacket(buffer, buffer.length, address, 1717);
                 socket.send(packet);
@@ -582,22 +493,22 @@ final class LinkInputRelay extends LinkFeature {
         final String targetIp = udpTargetIp(host);
         boolean joystick = message.startsWith("js ");
         String token = (joystick ? sJoystickInputTokens : sGuestInputTokens).get(targetIp);
-        if (token == null && !joystick && plugin.deviceManager != null) {
+        if (token == null && !joystick && core.deviceManager != null) {
             // A paired device addressed by its IP.
-            String pairedId = plugin.deviceManager.deviceIdForAddress(targetIp);
+            String pairedId = core.deviceManager.deviceIdForAddress(targetIp);
             if (pairedId != null) token = sPeerInputTokens.get(pairedId);
         }
         if (token == null) {
             android.util.Log.w(TAG, "No input token from " + targetIp + " yet; dropping input line");
             return;
         }
-        final String datagram = token + " " + message;
+        final byte[] buffer = sealFor(token, message);
+        if (buffer == null) return;
 
         udpSendExecutor.execute(() -> {
             try {
                 java.net.DatagramSocket socket = getOrCreateOutboundSocket();
                 if (socket == null) return;
-                byte[] buffer = datagram.getBytes("UTF-8");
                 java.net.InetAddress address = java.net.InetAddress.getByName(targetIp);
                 java.net.DatagramPacket packet = new java.net.DatagramPacket(buffer, buffer.length, address, 1717);
                 socket.send(packet);

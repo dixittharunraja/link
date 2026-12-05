@@ -1,4 +1,11 @@
 import React, { useState } from 'react';
+import { BellOff } from 'lucide-react';
+import EmptyState from './shared/EmptyState';
+import { t } from '../i18n';
+import '../i18n/en/notifications';
+import { toast } from '../utils/toast';
+import { errorMessage } from '../utils/errors';
+import './tabs/notifications.css';
 
 interface NotificationItem {
   key: string;
@@ -11,12 +18,11 @@ interface NotificationItem {
     ticker?: string;
     requestReplyId?: string;
   };
-  isMeshSync?: boolean;
 }
 
 interface NotificationsTabProps {
   notifications: NotificationItem[];
-  peers?: Map<string, any>;
+  peers?: Map<string, { name?: string }>;
   onReply: (deviceId: string, replyId: string, message: string, notifKey: string) => Promise<void>;
 }
 
@@ -30,13 +36,16 @@ const NotificationsTab: React.FC<NotificationsTabProps> = ({
   const handleSendReply = (item: NotificationItem) => {
     const text = replies[item.key]?.trim();
     if (!text || !item.body.requestReplyId) return;
-    onReply(item.deviceId, item.body.requestReplyId, text, item.key).then(() => {
-      setReplies((prev) => {
-        const copy = { ...prev };
-        delete copy[item.key];
-        return copy;
-      });
-    });
+    onReply(item.deviceId, item.body.requestReplyId, text, item.key).then(
+      () => {
+        setReplies((prev) => {
+          const copy = { ...prev };
+          delete copy[item.key];
+          return copy;
+        });
+      },
+      (err: unknown) => toast.error(t('notifications.replyFailed', { reason: errorMessage(err) })),
+    );
   };
 
   const handleKeyPress = (e: React.KeyboardEvent, item: NotificationItem) => {
@@ -50,54 +59,58 @@ const NotificationsTab: React.FC<NotificationsTabProps> = ({
   };
 
   return (
-    <div id="tab-notifications" className="tab-content active" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+    <div id="tab-notifications" className="tab-content active tab-notif">
       <div className="card">
-        <div className="card-title">Pool Notifications</div>
-        <div id="notifications-list">
-          {notifications.length === 0 ? (
-            <div style={{ color: 'var(--text-muted)', fontSize: '13px', fontStyle: 'italic' }}>
-              No notifications
-            </div>
-          ) : (
-            notifications.map((item) => {
+        <h2 className="card-title">{t('notifications.cardTitle')}</h2>
+        {notifications.length === 0 ? (
+          <EmptyState icon={BellOff} title={t('notifications.emptyTitle')} hint={t('notifications.emptyHint')} />
+        ) : (
+          <div id="notifications-list" role="list" aria-label={t('notifications.listLabel')}>
+            {notifications.map((item) => {
               const body = item.body;
               const titleText = body.title ? body.title : body.appName;
               const deviceName = getDeviceDisplayName(item.deviceId);
+              const source = deviceName
+                ? t('notifications.source', { device: deviceName, app: body.appName })
+                : body.appName;
               const hasReply = !!body.requestReplyId;
 
               return (
-                <div key={item.key} className="notif-card" style={{ marginBottom: '12px' }}>
+                <div key={item.key} role="listitem" className="notif-card tab-notif-item">
                   {body.title && (
-                    <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginBottom: '2px' }}>
-                      {deviceName ? `${deviceName} • ${body.appName}` : body.appName}
+                    <div className="truncate tab-notif-source" title={source}>
+                      {source}
                     </div>
                   )}
-                  <div style={{ fontWeight: 600 }}>{titleText}</div>
-                  {body.text && <div style={{ fontSize: '13px', marginTop: '2px', color: 'var(--text-color)' }}>{body.text}</div>}
-                  
+                  <div className="tab-notif-title">{titleText}</div>
+                  {body.text && <div className="tab-notif-text">{body.text}</div>}
+
                   {hasReply && (
-                    <div className="flex-row" style={{ marginTop: '10px' }}>
+                    <div className="flex-row tab-notif-reply">
                       <input
                         type="text"
-                        placeholder="Type a reply..."
+                        className="tab-notif-input"
+                        placeholder={t('notifications.replyPlaceholder')}
+                        aria-label={t('notifications.replyLabel', { app: body.appName })}
                         value={replies[item.key] || ''}
                         onChange={(e) => setReplies((prev) => ({ ...prev, [item.key]: e.target.value }))}
                         onKeyDown={(e) => handleKeyPress(e, item)}
-                        style={{ flexGrow: 1, fontSize: '12px', padding: '6px 10px' }}
                       />
                       <button
+                        type="button"
+                        className="tab-notif-send"
                         onClick={() => handleSendReply(item)}
-                        style={{ fontSize: '12px', padding: '6px 12px' }}
+                        aria-label={t('notifications.sendReplyTo', { app: body.appName })}
                       >
-                        Send
+                        {t('notifications.send')}
                       </button>
                     </div>
                   )}
                 </div>
               );
-            })
-          )}
-        </div>
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -20,6 +20,7 @@ pub struct DeviceIdentity {
     #[serde(skip_serializing)]
     pub key_pem: String,
     pub fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ip_address: Option<String>,
     pub ip_addresses: Vec<String>,
 }
@@ -41,6 +42,11 @@ pub fn is_tailscale_ip(ip: std::net::IpAddr) -> bool {
 
 pub fn is_tailscale_addr(ip: &str) -> bool {
     ip.parse().is_ok_and(is_tailscale_ip)
+}
+
+/// Whether a connection at this address leaves the LAN: through Tailscale or Link's own internet tunnel.
+pub fn is_remote_addr(ip: &str) -> bool {
+    is_tailscale_addr(ip) || crate::core::internet::is_tunnel_addr(ip)
 }
 
 // This device's Tailscale address as of the last look at the adapters: Some(None) when it has none,
@@ -74,14 +80,13 @@ pub fn get_local_ips() -> (Option<String>, Vec<String>) {
     let mut ips: Vec<String> = Vec::new();
     if let Ok(ifas) = local_ip_address::list_afinet_netifas() {
         for (_name, ip) in ifas {
-            if let std::net::IpAddr::V4(ipv4) = ip {
-                if !ipv4.is_loopback() && !ipv4.is_unspecified() && !ipv4.is_link_local() {
+            if let std::net::IpAddr::V4(ipv4) = ip
+                && !ipv4.is_loopback() && !ipv4.is_unspecified() && !ipv4.is_link_local() {
                     let s = ipv4.to_string();
                     if !ips.contains(&s) {
                         ips.push(s);
                     }
                 }
-            }
         }
     }
 
@@ -90,11 +95,10 @@ pub fn get_local_ips() -> (Option<String>, Vec<String>) {
         _ => ips.first().cloned(),
     };
 
-    if let Some(ref p) = primary {
-        if !ips.contains(p) {
+    if let Some(ref p) = primary
+        && !ips.contains(p) {
             ips.insert(0, p.clone());
         }
-    }
 
     (primary, ips)
 }
@@ -143,15 +147,29 @@ pub fn load_or_create_identity(config_dir: &Path) -> Result<DeviceIdentity, Box<
         generate_new_identity_meta(config_dir)?
     };
 
-    let (cert_pem, key_pem) = if cert_file.exists() && key_file.exists() {
+    let sealed_file = config_dir.join(SEALED_KEY_FILE);
+    let existing = if cert_file.exists() && (sealed_file.exists() || key_file.exists()) {
         let cert = fs::read_to_string(&cert_file)?;
-        let key = fs::read_to_string(&key_file)?;
-        (cert, key)
+        match load_private_key(&key_file, &sealed_file) {
+            Some(key) => Some((cert, key)),
+            None => {
+                // Sealed for a Windows account this profile no longer unlocks (e.g. a password reset by an
+                // administrator): the key is gone, so a new identity is made and devices must pair again.
+                log::error!("The TLS key could not be unsealed; making a new identity (paired devices must pair again)");
+                None
+            }
+        }
     } else {
-        let (cert, key) = generate_self_signed_cert(&device_id)?;
-        fs::write(&cert_file, &cert)?;
-        fs::write(&key_file, &key)?;
-        (cert, key)
+        None
+    };
+    let (cert_pem, key_pem) = match existing {
+        Some(pair) => pair,
+        None => {
+            let (cert, key) = generate_self_signed_cert(&device_id)?;
+            fs::write(&cert_file, &cert)?;
+            store_private_key(&key, &key_file, &sealed_file)?;
+            (cert, key)
+        }
     };
 
     let fingerprint = compute_cert_fingerprint(&cert_pem);
@@ -170,6 +188,94 @@ pub fn load_or_create_identity(config_dir: &Path) -> Result<DeviceIdentity, Box<
         ip_address,
         ip_addresses,
     })
+}
+
+// The TLS private key at rest. On Windows it is sealed with DPAPI for the current user (CryptProtectData,
+// with an app-specific entropy), so another account, an offline copy of the disk or a backup of the folder
+// does not yield it; the folder's ACL already limits it to the user, SYSTEM and administrators. A key.pem
+// left by an older version is sealed on first start (same key, so the certificate, fingerprint and every
+// pairing stay) and removed once the sealed copy reads back. Elsewhere the PEM is kept as is.
+const SEALED_KEY_FILE: &str = "key.dpapi";
+
+fn load_private_key(key_file: &Path, sealed_file: &Path) -> Option<String> {
+    if sealed_file.exists() {
+        let sealed = fs::read(sealed_file).ok()?;
+        return key_seal::open(&sealed).and_then(|bytes| String::from_utf8(bytes).ok());
+    }
+    let key = fs::read_to_string(key_file).ok()?;
+    // Migration; on any failure the plaintext file stays and is used, so nothing breaks.
+    if store_private_key(&key, key_file, sealed_file).is_err() {
+        log::warn!("Could not seal the TLS key; it stays in key.pem");
+    }
+    Some(key)
+}
+
+/// Writes the key sealed when sealing works (and reads back), removing any plaintext copy; else as PEM.
+fn store_private_key(key_pem: &str, key_file: &Path, sealed_file: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let sealed = key_seal::seal(key_pem.as_bytes()).filter(|s| key_seal::open(s).as_deref() == Some(key_pem.as_bytes()));
+    let Some(sealed) = sealed else {
+        fs::write(key_file, key_pem)?;
+        return Ok(());
+    };
+    let tmp = sealed_file.with_extension("dpapi.tmp");
+    fs::write(&tmp, &sealed)?;
+    fs::rename(&tmp, sealed_file)?;
+    if fs::read(sealed_file).ok().and_then(|s| key_seal::open(&s)).as_deref() != Some(key_pem.as_bytes()) {
+        let _ = fs::remove_file(sealed_file);
+        fs::write(key_file, key_pem)?;
+        return Ok(());
+    }
+    if key_file.exists() {
+        fs::remove_file(key_file)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) mod key_seal {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+
+    const ENTROPY: &[u8] = b"link.tls.key.v1";
+
+    fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
+        CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 }
+    }
+
+    fn take(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
+        // SAFETY: on success the API returns a LocalAlloc'd buffer of cbData bytes, freed here once copied.
+        let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+        unsafe { LocalFree(out.pbData.cast()) };
+        bytes
+    }
+
+    /// DPAPI-seals `data` for the current Windows user.
+    pub fn seal(data: &[u8]) -> Option<Vec<u8>> {
+        let (input, entropy) = (blob(data), blob(ENTROPY));
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        // SAFETY: all blobs point at live buffers; `out` receives an allocation freed by `take`.
+        let ok = unsafe { CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) } != 0;
+        ok.then(|| take(out))
+    }
+
+    /// Opens what `seal` produced, for the same user; None for anything else.
+    pub fn open(sealed: &[u8]) -> Option<Vec<u8>> {
+        let (input, entropy) = (blob(sealed), blob(ENTROPY));
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        // SAFETY: as in `seal`.
+        let ok = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) } != 0;
+        ok.then(|| take(out))
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) mod key_seal {
+    pub fn seal(_data: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    pub fn open(_sealed: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 fn generate_new_identity_meta(config_dir: &Path) -> Result<(String, String), Box<dyn std::error::Error>> {
@@ -200,34 +306,9 @@ fn generate_self_signed_cert(common_name: &str) -> Result<(String, String), Box<
     Ok((cert.pem(), key_pair.serialize_pem()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cert_generation() {
-        let res = generate_self_signed_cert("test_device");
-        assert!(res.is_ok(), "Cert generation failed: {:?}", res.err());
-        let (cert, key) = res.unwrap();
-        assert!(cert.contains("BEGIN CERTIFICATE"));
-        assert!(key.contains("PRIVATE KEY"));
-    }
-
-    #[test]
-    fn test_load_or_create_identity() {
-        let temp_dir = std::env::temp_dir().join(format!("link_test_{}", Uuid::new_v4()));
-        let res = load_or_create_identity(&temp_dir);
-        assert!(res.is_ok(), "Load/create identity failed: {:?}", res.err());
-        let id = res.unwrap();
-        assert_eq!(id.device_id.len(), 32);
-        assert!(!id.fingerprint.is_empty());
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-}
-
 // Protocol packet types this desktop receives and sends. Peers gate their UI on these exact strings
 // (the phone shows Presenter only if "link.presenter" is listed, Remote Input only if
-// "link.touchpad.request" is, and so on), so this must stay in step with what core/host.rs handles.
+// "link.touchpad.request" is, and so on), so this must stay in step with what core/handlers/ handles.
 fn incoming_capabilities() -> Vec<String> {
     [
         "link.clipboard", "link.clipboard.connect", "link.battery",
@@ -291,4 +372,29 @@ pub fn save_device_name(config_dir: &Path, new_name: &str) -> Result<String, Box
     stored.device_name = filtered.clone();
     crate::core::settings::write_atomic(&id_file, serde_json::to_string_pretty(&stored)?)?;
     Ok(filtered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cert_generation() {
+        let res = generate_self_signed_cert("test_device");
+        assert!(res.is_ok(), "Cert generation failed: {:?}", res.err());
+        let (cert, key) = res.unwrap();
+        assert!(cert.contains("BEGIN CERTIFICATE"));
+        assert!(key.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn test_load_or_create_identity() {
+        let temp_dir = std::env::temp_dir().join(format!("link_test_{}", Uuid::new_v4()));
+        let res = load_or_create_identity(&temp_dir);
+        assert!(res.is_ok(), "Load/create identity failed: {:?}", res.err());
+        let id = res.unwrap();
+        assert_eq!(id.device_id.len(), 32);
+        assert!(!id.fingerprint.is_empty());
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
 }

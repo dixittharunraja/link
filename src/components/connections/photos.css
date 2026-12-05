@@ -1,0 +1,173 @@
+/* The Recent photos strip in a phone's device panel. The strip's buttons draw their own background, border
+   and colour; those three carry !important so the generic button rules in index.css (including the
+   light theme's high-specificity one and its :hover) do not repaint them, as the inline styles they replace
+   did not let them. */
+
+.conn-photos {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border-color);
+}
+
+.conn-photos-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.conn-photos-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0;
+  border: none !important;
+  background: transparent !important;
+  color: var(--text-color) !important;
+  text-align: left;
+  cursor: pointer;
+}
+
+.conn-photos-chevron {
+  flex-shrink: 0;
+  transition: transform 0.15s;
+}
+
+.conn-photos-chevron-open {
+  transform: rotate(90deg);
+}
+
+.conn-photos-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.conn-photos-subtitle {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.conn-photos-refresh {
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color) !important;
+  background: transparent !important;
+  color: var(--text-color) !important;
+  cursor: pointer;
+}
+
+.conn-photos-refresh:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.conn-photos-error {
+  color: var(--danger-text);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.conn-photos-empty {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.conn-photos-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+}
+
+.conn-photos-more {
+  width: 104px;
+  height: 104px;
+  flex-shrink: 0;
+  border-radius: 12px;
+  border: 1px dashed var(--border-color) !important;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.conn-photos-more:disabled {
+  cursor: default;
+}
+
+.conn-photos-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* One photo tile */
+.conn-photo-tile {
+  width: 104px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Two classes, to outrank .btn-reset's padding and border. */
+.btn-reset.conn-photo-thumb {
+  width: 104px;
+  height: 104px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border-color) !important;
+  background: rgba(255, 255, 255, 0.04) !important;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+}
+
+.conn-photo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.conn-photo-name {
+  font-size: 11px;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conn-photo-size {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.conn-photo-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.conn-photo-action {
+  flex: 1;
+  padding: 3px 0;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border-color) !important;
+  background: rgba(255, 255, 255, 0.04) !important;
+  color: var(--text-color) !important;
+  cursor: pointer;
+}

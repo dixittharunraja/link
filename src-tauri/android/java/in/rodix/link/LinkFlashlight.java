@@ -8,7 +8,7 @@ import org.json.JSONObject;
 public class LinkFlashlight {
     public static final String PACKET_TYPE_FLASHLIGHT = "link.flashlight";
     private static final String TAG = "LinkFlashlight";
-    private static boolean isFlashlightOn = false;
+    private static volatile boolean isFlashlightOn = false;
 
     public static void setTorchMode(Context context, boolean enabled) {
         try {

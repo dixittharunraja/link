@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+
 // Find My Device plugin. Loops the ringtone
 // at maximum alarm volume, vibrates and blinks the flashlight. Instead of a
 // tap-to-dismiss notification it stops automatically after RING_DURATION_MS, like
@@ -29,9 +31,7 @@ public class LinkFindMyDevice {
     public static LinkPacket createPacket(boolean cancel) {
         JSONObject body = new JSONObject();
         if (cancel) {
-            try {
-                body.put("cancel", true);
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> body.put("cancel", true));
         }
         return new LinkPacket(PACKET_TYPE_FINDMYDEVICE_REQUEST, body);
     }
@@ -50,7 +50,7 @@ public class LinkFindMyDevice {
     // timer would cut a later one short.
     private static final Handler autoStopHandler = new Handler(Looper.getMainLooper());
     private static Runnable autoStopRunnable;
-    // While ringing the torch blinks twice a second; LinkPlugin's torch callback does not tell peers
+    // While ringing the torch blinks twice a second; LinkCore's torch callback does not tell peers
     // about each blink, only the final state once ringing stops.
     private static volatile boolean ringing = false;
 
@@ -119,6 +119,7 @@ public class LinkFindMyDevice {
                 if (mediaPlayer.isPlaying()) mediaPlayer.stop();
                 mediaPlayer.release();
             } catch (Exception ignored) {
+                // The player may already be stopped or released by the system; the ring is over either way.
             }
             mediaPlayer = null;
         }
@@ -128,9 +129,7 @@ public class LinkFindMyDevice {
             previousVolume = -1;
         }
         if (vibrator != null) {
-            try {
-                vibrator.cancel();
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> vibrator.cancel());
             vibrator = null;
         }
         if (blinkHandler != null && blinkRunnable != null) {

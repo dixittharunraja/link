@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.security.LinkShareUris;
+
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ContentResolver;
@@ -20,7 +24,8 @@ import java.util.List;
 import java.util.UUID;
 
 // Target of the system share sheet. Two ways in, both from the one activity:
-//  - a paired device's own tile ("Shadow (Link)", a Direct Share shortcut): sends the files straight to that device;
+//  - a paired device's own tile ("Shadow (Link)", a Direct Share shortcut): sends the files to that device after
+//    one tap on a dialog naming it and the files;
 //  - the "File Transfer (Link)" tile: opens the app's File Transfer tool with the files staged (MainActivity).
 // Transparent: it opens the files and hands them to LinkShare, which carries on after this Activity is gone. The files are
 // opened here, while the share sheet's URI grant is still valid.
@@ -35,22 +40,23 @@ public class ShareActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        List<Uri> uris = collectUris(getIntent());
+        List<Uri> uris = acceptableOnly(collectUris(getIntent()), getPackageName());
         if (uris.isEmpty()) {
             toast("Nothing to send — Link shares files, not text");
             finish();
             return;
         }
 
-        // Direct Share: the tapped device's own tile ("Shadow (Link)"). The files go straight to that device.
-        String targetId = LinkShare.deviceIdFromShortcut(getIntent().getStringExtra(Intent.EXTRA_SHORTCUT_ID));
+        // Direct Share: the tapped device's own tile ("Shadow (Link)"). The files go to that device once the user confirms.
+        String targetId = LinkShareShortcuts.deviceIdFromShortcut(getIntent().getStringExtra(Intent.EXTRA_SHORTCUT_ID));
         if (targetId != null) {
-            LinkDeviceManager dm = LinkPlugin.sDeviceManager;
+            LinkDeviceManager dm = LinkRuntime.get().deviceManager;
             if (dm == null) {
                 toast("Open Link first, then share again");
                 finish();
             } else if (dm.hasTrustedPeer(targetId)) {
-                begin(uris, targetId);
+                LinkTrustStore.TrustedDevice d = dm.getTrustStore().get(targetId);
+                begin(uris, targetId, d != null && d.deviceName != null ? d.deviceName : "your device");
             } else {
                 LinkTrustStore.TrustedDevice d = dm.getTrustStore().get(targetId);
                 toast((d != null ? d.deviceName : "That device") + " isn't connected");
@@ -73,6 +79,16 @@ public class ShareActivity extends Activity {
 
     private void toast(String text) {
         Toast.makeText(getApplicationContext(), text, Toast.LENGTH_SHORT).show();
+    }
+
+    /** Drops what Link must not read for a caller (see LinkShareUris). */
+    static List<Uri> acceptableOnly(List<Uri> uris, String ownPackage) {
+        List<Uri> kept = new ArrayList<>();
+        for (Uri uri : uris) {
+            if (LinkShareUris.acceptable(uri, ownPackage)) kept.add(uri);
+            else Log.w(TAG, "Refused a shared item that is not another app's content: URI");
+        }
+        return kept;
     }
 
     static List<Uri> collectUris(Intent intent) {
@@ -101,31 +117,67 @@ public class ShareActivity extends Activity {
         return uris;
     }
 
-    private void begin(List<Uri> uris, String deviceId) {
-        new Thread(() -> {
+    // Any app can start this activity with a device's shortcut id, and the system does not say who
+    // did (the referrer can be forged), so a share through the chooser cannot be told from one sent
+    // straight here. Every send therefore waits for one tap on a dialog that names the device and the
+    // files. The files are opened first, while this activity still holds the caller's grant.
+    private void begin(List<Uri> uris, String deviceId, String deviceName) {
+        LinkExecutors.run(() -> {
             List<LinkShare.Item> items = new ArrayList<>();
             List<Uri> chosen = uris.size() > MAX_FILES ? uris.subList(0, MAX_FILES) : uris;
-            if (uris.size() > MAX_FILES) runOnUiThread(() -> toast("Sending the first " + MAX_FILES + " files"));
             for (Uri uri : chosen) {
                 try {
                     LinkShare.Item item = open(uri);
                     if (item != null) items.add(item);
                 } catch (Exception e) {
-                    Log.w(TAG, "Skipping unreadable item " + uri, e);
+                    Log.w(TAG, "Skipping unreadable item", e);
                 }
             }
-            if (items.isEmpty()) {
-                runOnUiThread(() -> toast("Couldn't read the shared files"));
-            } else {
-                LinkShare.sendItems(getApplicationContext(), deviceId, items);
-                // Tells the system this device was just used, so it climbs the share sheet's own device row over time.
-                LinkShare.reportUsed(getApplicationContext(), deviceId);
-            }
             runOnUiThread(() -> {
-                finish();
-                overridePendingTransition(0, 0);
+                if (items.isEmpty()) {
+                    toast("Couldn't read the shared files");
+                    close();
+                } else if (isFinishing() || isDestroyed()) {
+                    discard(items);
+                } else {
+                    confirm(items, deviceId, deviceName, uris.size() > MAX_FILES);
+                }
             });
-        }, "link-share-prepare").start();
+        });
+    }
+
+    private void confirm(List<LinkShare.Item> items, String deviceId, String deviceName, boolean truncated) {
+        final boolean[] sent = {false};
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Send to " + deviceName + "?")
+                .setMessage(describe(items, truncated))
+                .setPositiveButton("Send", (dialog, which) -> {
+                    sent[0] = true;
+                    LinkShare.sendItems(getApplicationContext(), deviceId, items);
+                    // Tells the system this device was just used, so it climbs the share sheet's own device row over time.
+                    LinkShareShortcuts.reportUsed(getApplicationContext(), deviceId);
+                })
+                .setNegativeButton("Cancel", null)
+                .setOnDismissListener(dialog -> {
+                    if (!sent[0]) discard(items);
+                    close();
+                })
+                .show();
+    }
+
+    private static String describe(List<LinkShare.Item> items, boolean truncated) {
+        List<String> names = new ArrayList<>();
+        for (LinkShare.Item item : items) names.add(item.name);
+        return LinkShareUris.summary(names, items.size(), truncated ? MAX_FILES : 0);
+    }
+
+    private static void discard(List<LinkShare.Item> items) {
+        for (LinkShare.Item item : items) item.release();
+    }
+
+    private void close() {
+        finish();
+        overridePendingTransition(0, 0);
     }
 
     private LinkShare.Item open(Uri uri) throws Exception {
@@ -140,6 +192,7 @@ public class ShareActivity extends Activity {
                 if (s >= 0 && !cursor.isNull(s)) columnSize = cursor.getLong(s);
             }
         } catch (Exception ignored) {
+            // The provider gave no metadata; the defaults (uri name, unknown size) are used.
         }
         if (name == null || name.trim().isEmpty()) name = uri.getLastPathSegment();
         name = safeName(name);
@@ -148,12 +201,13 @@ public class ShareActivity extends Activity {
         try {
             pfd = resolver.openFileDescriptor(uri, "r");
         } catch (Exception ignored) {
+            // A file that cannot be opened has no known size; it is still offered.
         }
         if (pfd != null) {
             long size = pfd.getStatSize();
             boolean trustworthy = size > 0 || (size == 0 && columnSize <= 0);
             if (trustworthy) return new LinkShare.Item(name, size, pfd, null);
-            try { pfd.close(); } catch (Exception ignored) { }
+            LinkQuiet.close(pfd);
         }
 
         // Size unknown (a pipe or virtual file): copy it to the cache to learn the real length.

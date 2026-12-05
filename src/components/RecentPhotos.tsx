@@ -1,157 +1,49 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { LinkApi } from '../vite-env';
-
-const linkApi = (window as any).link as LinkApi;
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { RecentPhoto } from '../types/link';
+import { errorMessage } from '../utils/errors';
+import { t } from '../i18n';
+import Spinner from './shared/Spinner';
+import PhotoTile from './connections/PhotoTile';
+import ImageViewer from './files/ImageViewer';
+import { useImageViewer, type ViewableImage } from './files/useImageViewer';
+import { link } from '../bridge/link';
+import { DEVICE_DECODE_RE } from './files/fileTypes';
 
 // The newest photos on a paired phone, pulled on demand: the list comes first, then a small thumbnail for each photo that
-// scrolls into view. Nothing is synced or stored on this PC; a photo's full file is only fetched when it is saved, opened or
-// copied. (Dragging a photo out into another app is not possible from this window, so each photo has Save, Copy and Open.)
-
-interface RecentPhoto {
-  path: string;
-  name: string;
-  size: number;
-  modified: number;
-}
+// scrolls into view. Nothing is synced or stored on this PC. A photo opens in Link's viewer (a screen-sized preview, the
+// original only on "Full quality"); its full file is fetched only when it is saved or copied. (Dragging a photo out into another app is not possible from this window, so each photo has Save, Copy and Open.)
 
 const PAGE_SIZE = 30;
-const MAX_CONCURRENT_THUMBNAILS = 3;
-const MAX_CACHED_THUMBNAILS = 300;
-
-// Thumbnails already fetched this session, so scrolling back (or reopening the panel) costs nothing.
-const thumbnailCache = new Map<string, string>();
-
-// At most a few thumbnail requests at a time, so a long strip does not flood the phone.
-let running = 0;
-const waiting: Array<() => void> = [];
-function limited<T>(task: () => Promise<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const run = () => {
-      running++;
-      task()
-        .then(resolve, reject)
-        .finally(() => {
-          running--;
-          waiting.shift()?.();
-        });
-    };
-    if (running < MAX_CONCURRENT_THUMBNAILS) run();
-    else waiting.push(run);
-  });
-}
-
-function formatSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
+// How long a status line ("Saved …") stays before it clears.
+const STATUS_MS = 4000;
 
 function reasonOf(err: unknown): string {
-  const text = typeof err === 'string' ? err : (err as any)?.message || 'Something went wrong';
-  if (/permission denied|fileaccess/i.test(text)) return 'File access is switched off for this device (Permissions).';
+  const text = errorMessage(err, t('common.errorTitle'));
+  if (/permission denied|fileaccess/i.test(text)) return t('devices.photos.noFileAccess');
   return text;
 }
 
-const actionButton: React.CSSProperties = {
-  flex: 1,
-  padding: '3px 0',
-  fontSize: '11px',
-  borderRadius: '5px',
-  border: '1px solid var(--border-color)',
-  background: 'rgba(255, 255, 255, 0.04)',
-  color: 'var(--text-color)',
-  cursor: 'pointer',
-};
-
-interface TileProps {
-  deviceId: string;
-  photo: RecentPhoto;
-  onOpen: (photo: RecentPhoto) => void;
-  onSave: (photo: RecentPhoto) => void;
-  onCopy: (photo: RecentPhoto) => void;
+/** Thrown when this build cannot do what a button asks, so the status says so rather than claiming success. */
+function unavailable(): Error {
+  return new Error(t('devices.photos.unavailable'));
 }
 
-const PhotoTile: React.FC<TileProps> = ({ deviceId, photo, onOpen, onSave, onCopy }) => {
-  const key = `${deviceId}|${photo.path}|${photo.modified}`;
-  const [src, setSrc] = useState<string | null>(thumbnailCache.get(key) ?? null);
-  const [failed, setFailed] = useState(false);
-  const tileRef = useRef<HTMLDivElement | null>(null);
-
-  // Fetch the thumbnail only once the tile is (nearly) on screen.
-  useEffect(() => {
-    if (src || failed) return;
-    const node = tileRef.current;
-    if (!node) return;
-    let cancelled = false;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        observer.disconnect();
-        limited(() => linkApi.getPhotoThumbnail!(deviceId, photo.path, photo.size, photo.modified))
-          .then((url) => {
-            if (thumbnailCache.size >= MAX_CACHED_THUMBNAILS) {
-              const oldest = thumbnailCache.keys().next().value;
-              if (oldest !== undefined) thumbnailCache.delete(oldest);
-            }
-            thumbnailCache.set(key, url);
-            if (!cancelled) setSrc(url);
-          })
-          .catch(() => {
-            if (!cancelled) setFailed(true);
-          });
-      },
-      { rootMargin: '0px 240px 0px 240px' },
-    );
-    observer.observe(node);
-    return () => {
-      cancelled = true;
-      observer.disconnect();
-    };
-  }, [src, failed, key, deviceId, photo.path]);
-
-  return (
-    <div ref={tileRef} style={{ width: '104px', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: '4px' }}>
-      <div
-        onClick={() => onOpen(photo)}
-        title={`Open ${photo.name}`}
-        style={{
-          width: '104px',
-          height: '104px',
-          borderRadius: '8px',
-          overflow: 'hidden',
-          border: '1px solid var(--border-color)',
-          background: 'rgba(255, 255, 255, 0.04)',
-          cursor: 'pointer',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          color: 'var(--text-muted)',
-          fontSize: '11px',
-        }}
-      >
-        {src ? (
-          <img src={src} alt={photo.name} draggable={false} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
-        ) : failed ? (
-          'No preview'
-        ) : (
-          '…'
-        )}
-      </div>
-      <div style={{ fontSize: '11px', lineHeight: 1.25, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={photo.name}>
-        {photo.name}
-      </div>
-      <div style={{ fontSize: '10.5px', color: 'var(--text-muted)' }}>{formatSize(photo.size)}</div>
-      <div style={{ display: 'flex', gap: '4px' }}>
-        <button style={actionButton} onClick={() => onSave(photo)} title="Save to a folder on this PC">
-          Save
-        </button>
-        <button style={actionButton} onClick={() => onCopy(photo)} title="Copy the image to the clipboard">
-          Copy
-        </button>
-      </div>
-    </div>
-  );
-};
+const Chevron: React.FC<{ open: boolean }> = ({ open }) => (
+  <svg
+    viewBox="0 0 24 24"
+    width="14"
+    height="14"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2.5"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    className={`conn-photos-chevron${open ? ' conn-photos-chevron-open' : ''}`}
+    aria-hidden="true"
+  >
+    <polyline points="9 6 15 12 9 18" />
+  </svg>
+);
 
 interface RecentPhotosProps {
   deviceId: string;
@@ -159,6 +51,10 @@ interface RecentPhotosProps {
 
 const RecentPhotos: React.FC<RecentPhotosProps> = ({ deviceId }) => {
   const [photos, setPhotos] = useState<RecentPhoto[]>([]);
+  // "Load more" pages from the oldest photo shown; read through a ref so `load` keeps one identity and the
+  // first-load effect does not run again every time a page arrives.
+  const photosRef = useRef(photos);
+  useEffect(() => { photosRef.current = photos; }, [photos]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -170,7 +66,7 @@ const RecentPhotos: React.FC<RecentPhotosProps> = ({ deviceId }) => {
   const say = useCallback((message: string) => {
     setStatus(message);
     if (statusTimer.current) clearTimeout(statusTimer.current);
-    statusTimer.current = setTimeout(() => setStatus(null), 4000);
+    statusTimer.current = setTimeout(() => setStatus(null), STATUS_MS);
   }, []);
 
   useEffect(
@@ -182,12 +78,14 @@ const RecentPhotos: React.FC<RecentPhotosProps> = ({ deviceId }) => {
 
   const load = useCallback(
     async (more: boolean) => {
-      if (!linkApi?.getRecentPhotos) return;
+      const api = link;
+      if (!api.supports('recentPhotos')) return;
       setLoading(true);
       setError(null);
       try {
-        const before = more && photos.length > 0 ? photos[photos.length - 1].modified : undefined;
-        const page: RecentPhoto[] = await linkApi.getRecentPhotos(deviceId, PAGE_SIZE, before);
+        const shown = photosRef.current;
+        const before = more && shown.length > 0 ? shown[shown.length - 1].modified : undefined;
+        const page: RecentPhoto[] = await api.getRecentPhotos(deviceId, PAGE_SIZE, before);
         setPhotos((prev) => (more ? [...prev, ...page.filter((p) => !prev.some((q) => q.path === p.path))] : page));
         setHasMore(page.length >= PAGE_SIZE);
       } catch (err) {
@@ -198,7 +96,7 @@ const RecentPhotos: React.FC<RecentPhotosProps> = ({ deviceId }) => {
         setLoading(false);
       }
     },
-    [deviceId, photos],
+    [deviceId],
   );
 
   // First load when the strip is opened (or the device changes while it is open).
@@ -206,130 +104,108 @@ const RecentPhotos: React.FC<RecentPhotosProps> = ({ deviceId }) => {
     if (!expanded) return;
     setPhotos([]);
     void load(false);
-  }, [deviceId, expanded]);
+  }, [expanded, load]);
 
-  const open = async (photo: RecentPhoto) => {
-    try {
-      await linkApi.fsOpenDocument?.(deviceId, photo.path);
-    } catch (err) {
-      say(`Could not open ${photo.name}: ${reasonOf(err)}`);
-    }
+  // The viewer steps through the photos in the strip, in the order shown.
+  const viewables = useMemo<ViewableImage[]>(
+    () => photos.map((p) => ({ name: p.name, path: p.path, size: p.size, mtime: p.modified })),
+    [photos],
+  );
+  const viewablesRef = useRef(viewables);
+  useEffect(() => { viewablesRef.current = viewables; }, [viewables]);
+  const viewer = useImageViewer(deviceId, viewables, viewablesRef);
+  const viewing = viewer.viewingItem;
+
+  const view = (photo: RecentPhoto) => {
+    const item = viewablesRef.current.find((v) => v.path === photo.path);
+    if (item) viewer.openImage(item);
   };
 
   const save = async (photo: RecentPhoto) => {
     try {
-      const target = await linkApi.fsPickSavePath?.(photo.name);
+      const api = link;
+      if (!api.fsPickSavePath || !api.fsDownloadFile) throw unavailable();
+      const target = await api.fsPickSavePath(photo.name);
       if (!target) return;
-      say(`Saving ${photo.name}…`);
-      await linkApi.fsDownloadFile?.(deviceId, photo.path, target);
-      say(`Saved ${photo.name}`);
+      say(t('devices.photos.saving', { name: photo.name }));
+      await api.fsDownloadFile(deviceId, photo.path, target);
+      say(t('devices.photos.saved', { name: photo.name }));
     } catch (err) {
-      say(`Could not save ${photo.name}: ${reasonOf(err)}`);
+      say(t('devices.photos.saveFailed', { name: photo.name, reason: reasonOf(err) }));
     }
   };
 
   const copy = async (photo: RecentPhoto) => {
     try {
-      say(`Copying ${photo.name}…`);
-      await linkApi.copyPhotoToClipboard?.(deviceId, photo.path);
-      say(`Copied ${photo.name} to the clipboard`);
+      const api = link;
+      if (!api.copyPhotoToClipboard) throw unavailable();
+      say(t('devices.photos.copying', { name: photo.name }));
+      await api.copyPhotoToClipboard(deviceId, photo.path);
+      say(t('devices.photos.copied', { name: photo.name }));
     } catch (err) {
-      say(`Could not copy ${photo.name}: ${reasonOf(err)}`);
+      say(t('devices.photos.copyFailed', { name: photo.name, reason: reasonOf(err) }));
     }
   };
 
-  if (!linkApi?.getRecentPhotos) return null;
+  if (!link.supports('recentPhotos')) return null;
+
+  const renderBody = () => {
+    if (error) {
+      return (
+        <div role="alert" className="conn-photos-error">
+          {t('devices.photos.loadFailed', { reason: error })}
+        </div>
+      );
+    }
+    if (photos.length === 0) {
+      return loading ? <Spinner label={t('devices.photos.loading')} /> : <div className="conn-photos-empty">{t('devices.photos.empty')}</div>;
+    }
+    return (
+      <div className="conn-photos-strip">
+        {photos.map((photo) => (
+          <PhotoTile key={photo.path} deviceId={deviceId} photo={photo} onOpen={view} onSave={save} onCopy={copy} />
+        ))}
+        {hasMore && (
+          <button type="button" className="conn-photos-more" onClick={() => void load(true)} disabled={loading}>
+            {loading ? t('common.loading') : t('devices.photos.more')}
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '16px', paddingTop: '16px', borderTop: '1px solid var(--border-color)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
-        <button
-          onClick={() => setExpanded((v) => !v)}
-          aria-expanded={expanded}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: '12px',
-            flex: 1,
-            minWidth: 0,
-            padding: '2px 0',
-            border: 'none',
-            background: 'transparent',
-            color: 'var(--text-color)',
-            textAlign: 'left',
-            cursor: 'pointer',
-          }}
-        >
-          <svg
-            viewBox="0 0 24 24"
-            width="14"
-            height="14"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2.5"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            style={{ flexShrink: 0, transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform 0.15s' }}
-          >
-            <polyline points="9 6 15 12 9 18" />
-          </svg>
+    <div className="conn-photos">
+      {viewing && (
+        <ImageViewer
+          url={viewer.viewingUrl}
+          name={viewing.name}
+          onClose={viewer.closeImage}
+          onPrev={viewer.showPrevImage}
+          onNext={viewer.showNextImage}
+          hasMultiple={viewer.hasMultiple}
+          onFullQuality={viewer.viewingIsPreview && !DEVICE_DECODE_RE.test(viewing.name) ? viewer.showFullQuality : undefined}
+          failed={viewer.viewingFailed}
+        />
+      )}
+      <div className="conn-photos-header">
+        <button type="button" className="conn-photos-toggle" onClick={() => setExpanded((v) => !v)} aria-expanded={expanded}>
+          <Chevron open={expanded} />
           <span>
-            <span style={{ display: 'block', fontSize: '13px', fontWeight: 600 }}>Recent photos</span>
-            <span style={{ display: 'block', marginTop: '2px', fontSize: '11.5px', lineHeight: 1.4, color: 'var(--text-muted)' }}>Newest on this phone. Nothing is copied until you save one.</span>
+            <span className="conn-photos-title">{t('devices.photos.title')}</span>
+            <span className="conn-photos-subtitle">{t('devices.photos.subtitle')}</span>
           </span>
         </button>
         {expanded && (
-        <button
-          onClick={() => void load(false)}
-          disabled={loading}
-          style={{
-            padding: '5px 10px',
-            fontSize: '12px',
-            borderRadius: '6px',
-            border: '1px solid var(--border-color)',
-            background: 'transparent',
-            color: 'var(--text-color)',
-            cursor: loading ? 'default' : 'pointer',
-            opacity: loading ? 0.6 : 1,
-          }}
-        >
-          {loading ? 'Loading…' : 'Refresh'}
-        </button>
+          <button type="button" className="conn-photos-refresh" onClick={() => void load(false)} disabled={loading}>
+            {loading ? t('common.loading') : t('devices.locate.refresh')}
+          </button>
         )}
       </div>
 
-      {!expanded ? null : error ? (
-        <div style={{ color: '#e05c5c', fontSize: '12px', overflowWrap: 'anywhere' }}>{error}</div>
-      ) : photos.length === 0 && !loading ? (
-        <div style={{ color: 'var(--text-muted)', fontSize: '12px' }}>No photos found on this phone.</div>
-      ) : (
-        <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '6px' }}>
-          {photos.map((photo) => (
-            <PhotoTile key={photo.path} deviceId={deviceId} photo={photo} onOpen={open} onSave={save} onCopy={copy} />
-          ))}
-          {hasMore && (
-            <button
-              onClick={() => void load(true)}
-              disabled={loading}
-              style={{
-                width: '104px',
-                height: '104px',
-                flexShrink: 0,
-                borderRadius: '8px',
-                border: '1px dashed var(--border-color)',
-                background: 'transparent',
-                color: 'var(--text-muted)',
-                fontSize: '12px',
-                cursor: loading ? 'default' : 'pointer',
-              }}
-            >
-              {loading ? '…' : 'More'}
-            </button>
-          )}
-        </div>
-      )}
+      {expanded && renderBody()}
 
-      {status && <div style={{ fontSize: '11.5px', color: 'var(--text-muted)', overflowWrap: 'anywhere' }}>{status}</div>}
+      <div aria-live="polite" className="conn-photos-status">{status}</div>
     </div>
   );
 };

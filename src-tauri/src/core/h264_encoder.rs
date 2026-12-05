@@ -52,10 +52,11 @@ enum Backend {
     /// The hardware encoder, started with the first picture (it is set up for one picture size).
     #[cfg(windows)]
     Hardware { encoder: Option<hardware::MfEncoder>, worked: bool },
-    Software(Encoder),
+    // Boxed: OpenH264's encoder is several times the size of the hardware variant.
+    Software(Box<Encoder>),
 }
 
-fn software(config_dir: &Path, max_bitrate: u32, frame_rate: f32) -> Result<Encoder, String> {
+fn software(config_dir: &Path, max_bitrate: u32, frame_rate: f32) -> Result<Encoder, crate::error::LinkError> {
     let config = EncoderConfig::new()
         // The highest any picture may get, which is also the encoder's own limit; the real one is
         // set once the picture's size is known, and follows the viewer's feedback.
@@ -71,20 +72,20 @@ fn software(config_dir: &Path, max_bitrate: u32, frame_rate: f32) -> Result<Enco
         .qp(QpRange::new(10, 36))
         // Constrained Baseline, which is what the offer's profile-level-id (42e01f) promises.
         .profile(Profile::Baseline);
-    Encoder::with_api_config(crate::core::openh264_lib::load_api(config_dir)?, config).map_err(|e| e.to_string())
+    Encoder::with_api_config(crate::core::openh264_lib::load_api(config_dir)?, config).map_err(crate::error::LinkError::other)
 }
 
 impl H264Encoder {
     /// The hardware encoder when there is one, OpenH264 otherwise (an error if it is not installed).
-    pub fn new(config_dir: &Path, max_bitrate: u32, frame_rate: f32) -> Result<Self, String> {
+    pub fn new(config_dir: &Path, max_bitrate: u32, frame_rate: f32) -> Result<Self, crate::error::LinkError> {
         #[cfg(windows)]
         let backend = if hardware_available() {
             Backend::Hardware { encoder: None, worked: false }
         } else {
-            Backend::Software(software(config_dir, max_bitrate, frame_rate)?)
+            Backend::Software(Box::new(software(config_dir, max_bitrate, frame_rate)?))
         };
         #[cfg(not(windows))]
-        let backend = Backend::Software(software(config_dir, max_bitrate, frame_rate)?);
+        let backend = Backend::Software(Box::new(software(config_dir, max_bitrate, frame_rate)?));
         Ok(Self { backend, config_dir: config_dir.to_path_buf(), max_bitrate, frame_rate, bitrate: max_bitrate, keyframe: false, software_bitrate: None })
     }
 
@@ -104,7 +105,7 @@ impl H264Encoder {
 
     /// Encodes one picture as H.264 (Annex B). Empty when the encoder produced nothing for it; an
     /// error only when there is no encoder left to use, which ends the session.
-    pub fn encode(&mut self, picture: &I420) -> Result<Vec<u8>, String> {
+    pub fn encode(&mut self, picture: &I420) -> Result<Vec<u8>, crate::error::LinkError> {
         let keyframe = std::mem::take(&mut self.keyframe);
         #[cfg(windows)]
         if let Backend::Hardware { encoder, worked } = &mut self.backend {
@@ -120,7 +121,7 @@ impl H264Encoder {
                     }
                     log::warn!("[H264] the hardware encoder failed ({e}); OpenH264 encodes the rest of this session");                    // Shut down before OpenH264 starts.
                     *encoder = None;
-                    self.backend = Backend::Software(software(&self.config_dir, self.max_bitrate, self.frame_rate)?);
+                    self.backend = Backend::Software(Box::new(software(&self.config_dir, self.max_bitrate, self.frame_rate)?));
                     // A new encoder starts with a keyframe anyway.
                 }
             }
@@ -217,15 +218,18 @@ mod hardware {
     }
 
     impl Runtime {
-        fn start() -> Result<Self, String> {
+        fn start() -> Result<Self, crate::error::LinkError> {
             // S_FALSE (already initialised) also has to be balanced; a thread already in a
             // single-threaded apartment keeps it, which Media Foundation works in as well.
+            // SAFETY: CoInitializeEx takes no pointers; a success is paired with CoUninitialize in Drop.
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+            // SAFETY: MFStartup takes no pointers; it is paired with MFShutdown in Drop.
             if let Err(e) = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) } {
                 if com {
+                    // SAFETY: undoes the CoInitializeEx above that succeeded, on the same thread.
                     unsafe { CoUninitialize() };
                 }
-                return Err(error("Media Foundation did not start", e));
+                return Err((error("Media Foundation did not start", e)).into());
             }
             Ok(Self { com })
         }
@@ -233,6 +237,7 @@ mod hardware {
 
     impl Drop for Runtime {
         fn drop(&mut self) {
+            // SAFETY: pairs the MFStartup (and CoInitializeEx, when it succeeded) that made this runtime, on the same thread.
             unsafe {
                 let _ = MFShutdown();
                 if self.com {
@@ -243,11 +248,12 @@ mod hardware {
     }
 
     /// The hardware encoders that take NV12 and make H.264, best first.
-    fn encoders() -> Result<Vec<IMFActivate>, String> {
+    fn encoders() -> Result<Vec<IMFActivate>, crate::error::LinkError> {
         let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
         let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
         let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
         let mut count = 0u32;
+        // SAFETY: the type filters outlive the call; list and count receive an array the code below frees with CoTaskMemFree.
         unsafe {
             MFTEnumEx(
                 MFT_CATEGORY_VIDEO_ENCODER,
@@ -273,6 +279,7 @@ mod hardware {
     fn friendly_name(activate: &IMFActivate) -> String {
         let mut name = [0u16; 128];
         let mut len = 0u32;
+        // SAFETY: name is a buffer of the length passed, and len a valid out value.
         match unsafe { activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut name, Some(&mut len)) } {
             Ok(()) => String::from_utf16_lossy(&name[..(len as usize).min(name.len())]),
             Err(_) => "hardware H.264 encoder".into(),
@@ -301,7 +308,7 @@ mod hardware {
 
     /// Encodes with the encoder in `slot`, starting one first when there is none or the picture's
     /// size changed (an encoder is set up for one size).
-    pub fn encode(slot: &mut Option<MfEncoder>, picture: &I420, keyframe: bool, bitrate: u32, frame_rate: f32) -> Result<Vec<u8>, String> {
+    pub fn encode(slot: &mut Option<MfEncoder>, picture: &I420, keyframe: bool, bitrate: u32, frame_rate: f32) -> Result<Vec<u8>, crate::error::LinkError> {
         let size = picture.dimensions();
         if slot.as_ref().is_none_or(|encoder| encoder.size != size) {
             // The old one goes first: consumer GPUs allow only a few encoding sessions at once.
@@ -330,7 +337,9 @@ mod hardware {
         }
 
         fn Invoke(&self, result: Ref<'_, IMFAsyncResult>) -> windows::core::Result<()> {
+            // SAFETY: result is the async result the generator handed this callback.
             let event = result.ok().and_then(|result| unsafe { self.generator.EndGetEvent(result) });
+            // SAFETY: the event was just returned by the generator and is ours.
             let event = event.and_then(|event| unsafe { Ok((event.GetType()?, event.GetStatus()?)) });
             // The encoder may already be gone (its session ended while this was pending).
             let _ = self.events.send(event);
@@ -367,6 +376,7 @@ mod hardware {
     unsafe impl Send for MfEncoder {}
 
     fn set(codec: &ICodecAPI, api: &GUID, value: VARIANT, what: &str) {
+        // SAFETY: value is a valid VARIANT and api a GUID, both alive for the call, on this encoder's own codec interface.
         if let Err(e) = unsafe { codec.SetValue(api, &value) } {
             log::debug!("[H264] the encoder did not take {what}: {e}");
         }
@@ -387,7 +397,7 @@ mod hardware {
 
     impl MfEncoder {
         /// Starts the best hardware encoder that accepts this picture size.
-        fn new(size: (usize, usize), bitrate: u32, frame_rate: f32) -> Result<Self, String> {
+        fn new(size: (usize, usize), bitrate: u32, frame_rate: f32) -> Result<Self, crate::error::LinkError> {
             let runtime = Runtime::start()?;
             let mut errors = Vec::new();
             // One that cannot start (NVIDIA's, on a laptop whose NVIDIA GPU is asleep, fails with
@@ -417,6 +427,7 @@ mod hardware {
                         });
                     }
                     Err(e) => {
+                        // SAFETY: the activation object is ours and is not used after it is shut down.
                         unsafe {
                             let _ = activate.ShutdownObject();
                         }
@@ -424,13 +435,14 @@ mod hardware {
                     }
                 }
             }
-            Err(if errors.is_empty() { "no hardware encoder".into() } else { errors.join("; ") })
+            Err(if errors.is_empty() { "no hardware encoder".into() } else { (errors.join("; ")).into() })
         }
 
         #[allow(clippy::type_complexity)]
-        fn open(activate: &IMFActivate, (width, height): (usize, usize), bitrate: u32, frame_rate: f32) -> Result<(IMFTransform, ICodecAPI, IMFMediaEventGenerator, bool, u32), String> {
+        fn open(activate: &IMFActivate, (width, height): (usize, usize), bitrate: u32, frame_rate: f32) -> Result<(IMFTransform, ICodecAPI, IMFMediaEventGenerator, bool, u32), crate::error::LinkError> {
             let (width, height) = (width as u32, height as u32);
             let fps = (frame_rate.round() as u32).max(1);
+            // SAFETY: COM calls on the transform this function just activated, on the thread that started the Media Foundation runtime; every out value is a local.
             unsafe {
                 let transform: IMFTransform = activate.ActivateObject().map_err(|e| error("could not start", e))?;
                 let attributes = transform.GetAttributes().map_err(|e| error("no attributes", e))?;
@@ -489,7 +501,7 @@ mod hardware {
         }
 
         /// Hands one picture over and returns what the encoder made for it.
-        fn encode(&mut self, picture: &I420, keyframe: bool) -> Result<Vec<u8>, String> {
+        fn encode(&mut self, picture: &I420, keyframe: bool) -> Result<Vec<u8>, crate::error::LinkError> {
             let deadline = Instant::now() + EVENT_TIMEOUT;
             // Output still owed from an earlier picture leads, so the stream stays in order.
             let mut out = Vec::new();
@@ -500,6 +512,7 @@ mod hardware {
             if keyframe {
                 set(&self.codec, &CODECAPI_AVEncVideoForceKeyFrame, VARIANT::from(1u32), "a keyframe request");
             }
+            // SAFETY: the sample is a live object this function made; the transform is this encoder's own.
             unsafe { self.transform.ProcessInput(0, &sample, 0) }.map_err(|e| error("the picture was refused", e))?;
             self.wanted -= 1;
             while !self.next_event(deadline, &mut out)? {}
@@ -507,8 +520,9 @@ mod hardware {
         }
 
         /// Waits for the encoder's next event and acts on it; true when it was a finished picture.
-        fn next_event(&mut self, deadline: Instant, out: &mut Vec<u8>) -> Result<bool, String> {
+        fn next_event(&mut self, deadline: Instant, out: &mut Vec<u8>) -> Result<bool, crate::error::LinkError> {
             if !self.waiting {
+                // SAFETY: the callback object lives in this encoder for as long as the event can arrive.
                 unsafe { self.generator.BeginGetEvent(&self.callback, None) }.map_err(|e| error("no events", e))?;
                 self.waiting = true;
             }
@@ -534,10 +548,11 @@ mod hardware {
         }
 
         /// Collects a finished picture; false when the encoder changed its output format instead.
-        fn take_output(&mut self, out: &mut Vec<u8>) -> Result<bool, String> {
+        fn take_output(&mut self, out: &mut Vec<u8>) -> Result<bool, crate::error::LinkError> {
             let sample = if self.provides_samples {
                 None
             } else {
+                // SAFETY: creating a sample and a buffer and joining them touches only the new objects.
                 unsafe {
                     let sample = MFCreateSample().map_err(|e| error("no output sample", e))?;
                     let buffer = MFCreateMemoryBuffer(self.output_size.max(1 << 20)).map_err(|e| error("no output buffer", e))?;
@@ -547,6 +562,7 @@ mod hardware {
             };
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: ManuallyDrop::new(sample), dwStatus: 0, pEvents: ManuallyDrop::new(None) }];
             let mut status = 0u32;
+            // SAFETY: buffers is a valid one-element array; ProcessOutput writes only into it and status.
             let result = unsafe { self.transform.ProcessOutput(0, &mut buffers, &mut status) };
             let [buffer] = buffers;
             drop(ManuallyDrop::into_inner(buffer.pEvents));
@@ -555,14 +571,16 @@ mod hardware {
                 Ok(()) => {}
                 // The encoder settled its output format (some do this before the first picture):
                 // take the one it offers; the picture itself follows with another event.
+                // SAFETY: the media type is read from, and handed back to, this encoder's own transform.
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => unsafe {
                     let offered = self.transform.GetOutputAvailableType(0, 0).map_err(|e| error("no new output type", e))?;
                     self.transform.SetOutputType(0, &offered, 0).map_err(|e| error("the new output type was refused", e))?;
                     return Ok(false);
                 },
-                Err(e) => return Err(error("no output", e)),
+                Err(e) => return Err((error("no output", e)).into()),
             }
             let Some(sample) = sample else { return Err("the encoder returned no sample".into()) };
+            // SAFETY: the sample came back from ProcessOutput and is ours; its buffer is read only while locked.
             unsafe {
                 let buffer = sample.ConvertToContiguousBuffer().map_err(|e| error("output", e))?;
                 let mut data = std::ptr::null_mut();
@@ -581,6 +599,7 @@ mod hardware {
             let (width, height) = picture.dimensions();
             let luma = width * height;
             let len = luma + luma / 2;
+            // SAFETY: the buffer is created with len bytes and is written only while locked (see below).
             unsafe {
                 let buffer = MFCreateMemoryBuffer(len as u32)?;
                 let mut data = std::ptr::null_mut();
@@ -589,7 +608,7 @@ mod hardware {
                 let target = std::slice::from_raw_parts_mut(data, len);
                 let (y, uv) = target.split_at_mut(luma);
                 y.copy_from_slice(&picture.y()[..luma]);
-                for ((pair, u), v) in uv.chunks_exact_mut(2).zip(picture.u()).zip(picture.v()) {
+                for ((pair, u), v) in uv.as_chunks_mut::<2>().0.iter_mut().zip(picture.u()).zip(picture.v()) {
                     pair[0] = *u;
                     pair[1] = *v;
                 }
@@ -610,6 +629,7 @@ mod hardware {
 
     impl Drop for MfEncoder {
         fn drop(&mut self) {
+            // SAFETY: the transform and its activation object are this encoder's own and still alive; nothing uses them after drop.
             unsafe {
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 // Ends the encoder's session on the GPU and cancels the event still asked for.

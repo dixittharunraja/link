@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 import android.util.Log;
 
 import org.java_websocket.client.WebSocketClient;
@@ -12,7 +16,6 @@ import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 
-import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 
 public class LinkJoystickClient {
@@ -86,10 +89,8 @@ public class LinkJoystickClient {
         pendingClients.clear();
 
         try {
-            final SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-
             for (final String singleHost : validHosts) {
-                new Thread(() -> {
+                LinkExecutors.startLoop("link-joystickclient", () -> {
                     try {
                         // A scanned QR names the host's key and carries a one-time token (see LinkGuestAccess).
                         final LinkGuestAccess.Scan scan = LinkGuestAccess.takeScan(singleHost);
@@ -97,14 +98,9 @@ public class LinkJoystickClient {
                         final WebSocketClient ws = new WebSocketClient(uri) {
                             @Override
                             public void onOpen(ServerHandshake handshakedata) {
-                                if (!LinkGuestAccess.verifyHost(scan, this)) {
-                                    listener.onError(LinkGuestAccess.MISMATCH);
-                                    try { close(); } catch (Exception ignored) {}
-                                    return;
-                                }
                                 synchronized (LinkJoystickClient.this) {
                                     if (resolved) {
-                                        try { close(); } catch (Exception ignored) {}
+                                        LinkQuiet.bestEffort(() -> close());
                                         return;
                                     }
                                     resolved = true;
@@ -112,7 +108,7 @@ public class LinkJoystickClient {
 
                                     for (WebSocketClient c : pendingClients) {
                                         if (c != this) {
-                                            try { c.close(); } catch (Exception ignored) {}
+                                            LinkQuiet.close(c);
                                         }
                                     }
                                     pendingClients.clear();
@@ -153,19 +149,20 @@ public class LinkJoystickClient {
                             public void onError(Exception ex) {
                                 if (client == this) {
                                     Log.e(TAG, "onError (" + singleHost + ")", ex);
-                                    listener.onError(ex.getMessage());
+                                    listener.onError(LinkGuestAccess.errorText(ex));
                                 }
                             }
                         };
 
-                        ws.setSocketFactory(sslContext.getSocketFactory());
+                        ws.setTcpNoDelay(true); // small, frequent messages: no batching (Nagle)
+                        ws.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
                         ws.setConnectionLostTimeout(10);
                         pendingClients.add(ws);
                         ws.connect();
                     } catch (Exception e) {
                         Log.w(TAG, "Failed connection attempt to " + singleHost, e);
                     }
-                }).start();
+                });
             }
         } catch (Exception e) {
             listener.onError("Failed to connect: " + e.getMessage());
@@ -177,16 +174,9 @@ public class LinkJoystickClient {
             // A scanned QR names the host's key and carries a one-time token (see LinkGuestAccess).
             final LinkGuestAccess.Scan scan = LinkGuestAccess.takeScan(host);
             URI uri = new URI(LinkGuestAccess.address(host, port, scan));
-            SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-
             client = new WebSocketClient(uri) {
                 @Override
                 public void onOpen(ServerHandshake handshakedata) {
-                    if (!LinkGuestAccess.verifyHost(scan, this)) {
-                        listener.onError(LinkGuestAccess.MISMATCH);
-                        try { close(); } catch (Exception ignored) {}
-                        return;
-                    }
                     resolvedHost = host;
                     reportPin(scan, myCert);
                     try {
@@ -218,10 +208,11 @@ public class LinkJoystickClient {
                 public void onError(Exception ex) {
                     if (client != this) return;
                     Log.e(TAG, "onError", ex);
-                    listener.onError(ex.getMessage());
+                    listener.onError(LinkGuestAccess.errorText(ex));
                 }
             };
-            client.setSocketFactory(sslContext.getSocketFactory());
+            client.setTcpNoDelay(true); // small, frequent messages: no batching (Nagle)
+            client.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
             client.setConnectionLostTimeout(10);
             client.connect();
         } catch (Exception e) {
@@ -243,14 +234,19 @@ public class LinkJoystickClient {
         try {
             Socket socket = client.getSocket();
             if (socket instanceof SSLSocket) {
-                Certificate[] chain = ((SSLSocket) socket).getSession().getPeerCertificates();
-                if (chain.length > 0) {
-                    String pin = LinkVerification.computeCode(myCert.getPublicKey().getEncoded(), chain[0].getPublicKey().getEncoded(), "");
+                java.security.cert.X509Certificate leaf = LinkPinning.peerLeafOrNull(socket);
+                if (leaf != null) {
+                    // From this TLS session (see LinkGuestCode). The handshake is done, so the export cannot fail; were it
+                    // to, show a code that matches nothing rather than fall back to the one the host sends.
+                    String pin = LinkGuestCode.of((javax.net.ssl.SSLSocket) socket);
+                    if (pin == null) pin = "--------";
                     pinComputedLocally = true;
                     listener.onPinComputed(pin);
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // No peer certificate: the PIN arrives from the host instead (see the "pin" message).
+        }
     }
 
     private void handleControlMessage(String message) {
@@ -262,7 +258,9 @@ public class LinkJoystickClient {
                 String inputToken = obj.has("inputToken") ? obj.optString("inputToken") : null;
                 listener.onAdmitted(padIndex, inputToken);
             } else if ("pin".equals(type) && !pinComputedLocally) {
-                listener.onPinComputed(obj.optString("code"));
+                // A code the host sends cannot prove there is nobody in between (a relay would send a matching one),
+                // so it is never shown; only one derived from this TLS session is (LinkGuestCode).
+                listener.onPinComputed("--------");
             } else if ("rumble".equals(type)) {
                 int large = obj.optInt("large", 0);
                 int small = obj.optInt("small", 0);
@@ -270,16 +268,18 @@ public class LinkJoystickClient {
             } else if ("ping".equals(type)) {
                 listener.onPing();
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // A malformed message from the host is dropped; the session carries on.
+        }
     }
 
     public void disconnect() {
         if (client != null) {
-            try { client.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(client);
             client = null;
         }
         for (WebSocketClient c : pendingClients) {
-            try { c.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(c);
         }
         pendingClients.clear();
     }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Shown by Android on the accessibility settings page before the user turns the service on.
+         Play requires it to say plainly what the service does and what it reads. -->
+    <string name="accessibility_service_description">Lets you control this phone from your other devices: Link performs the taps, swipes and navigation (Back, Home, Recents, D-pad) sent by a device you paired, or admitted with a PIN shown on this phone, and types the text it sends into the field that has focus. Link reads only that focused text field, to insert the text. It does not collect, store or send what is on your screen, and it acts only while such a device is sending input with your permission.</string>
+</resources>

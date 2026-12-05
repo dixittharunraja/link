@@ -36,8 +36,8 @@ DEFINE_GUID(CLSID_LinkVirtualCamera, 0xb4f5e2a1, 0x6c3d, 0x4e89, 0xa1, 0x7b, 0x5
 constexpr wchar_t kCameraName[] = L"Link Virtual Camera";
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\LinkVirtualCamera";
 
-constexpr UINT32 kWidth = 1280;
-constexpr UINT32 kHeight = 720;
+constexpr UINT32 kWidth = 1920;
+constexpr UINT32 kHeight = 1080;
 constexpr UINT32 kFps = 30;
 // NV12: a full-size luma plane, then a half-height plane of interleaved U and V.
 constexpr UINT32 kFrameBytes = kWidth * kHeight * 3 / 2;

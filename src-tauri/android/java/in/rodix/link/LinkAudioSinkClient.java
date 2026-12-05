@@ -1,54 +1,35 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+import in.rodix.link.audio.LinkAudioMath;
+
 // Audio Relay listener. Implements the protocol described in the header of desktop's
 // core/audio_sink.rs: JSON control messages (join/admit/format/mute/end) over a TLS WebSocket,
 // audio over a separate UDP channel to avoid TCP head-of-line blocking. Independent of
 // LinkDeviceManager/LinkTrustStore, so an admitted listener never becomes a paired device.
 //
-// The "admitted" message carries a connId and a per-session AES-256-GCM key. setupUdp() opens the
-// UDP socket and sends one "hello" datagram (the connId) so the host learns this device's address
-// and port; a dedicated receive thread then authenticates and decrypts each frame before playback.
+// The "admitted" message carries a connId and a per-session AES-256-GCM key.
+// LinkAudioSinkReceiver opens the UDP socket and sends one "hello" datagram (the connId) so the
+// host learns this device's address and port; its receive thread then authenticates and decrypts
+// each frame before LinkAudioSinkPlayback plays it. This class keeps the control socket.
 
 import android.content.Context;
-import android.media.AudioAttributes;
-import android.media.AudioFormat;
-import android.media.AudioTrack;
-import android.util.Base64;
 import android.util.Log;
 
 import org.java_websocket.client.WebSocketClient;
 import org.java_websocket.handshake.ServerHandshake;
 import org.json.JSONObject;
 
-import java.net.DatagramPacket;
-import java.net.DatagramSocket;
-import java.net.InetAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.security.PrivateKey;
 import java.security.cert.X509Certificate;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
-import javax.net.ssl.SSLContext;
 
 public class LinkAudioSinkClient {
     private static final String TAG = "LinkAudioSinkClient";
-    private static final byte CODEC_TAG_OPUS = 0x01;
-    // Matches OPUS_FRAME_MS in desktop's core/audio_sink.rs and LinkAudioSinkServer. Only drives
-    // LinkOpusDecoder's presentation-timestamp bookkeeping; nothing on the wire is parsed with it.
-    private static final int OPUS_FRAME_MS = 10;
-    private static final int UDP_SEQ_BYTES = 4;
-    private static final int UDP_TS_BYTES = 6; // capture-time wall-clock ms, [hi:2][lo:4]
-    private static final int UDP_NONCE_BYTES = 12;
-    private static final int UDP_MAX_PACKET_BYTES = 65507;
-    // The host sends each capture chunk as a back-to-back burst of MTU-sized sub-packets, which
-    // Wi-Fi can reorder even on a healthy LAN. Dropping anything out of order would sound like
-    // loss, so up to this many early packets are held until the gap fills; a sequence number is
-    // skipped only when the window overflows.
-    private static final int REORDER_WINDOW_MAX = 8;
 
     public interface Listener {
         // Guest joins only: the verification PIN, computed locally from both TLS certificates or,
@@ -73,139 +54,53 @@ public class LinkAudioSinkClient {
     private final Context context;
     private final Listener listener;
     private WebSocketClient client;
-    private AudioTrack audioTrack;
-    private int sampleRate;
-    private int channels;
-    private int bitsPerSample;
     private boolean isFloatFormat;
 
     private String hostAddress;
-    // The UDP port is controlPort + 1 (see setupUdp). Audio Relay and Walkie Talkie's listening
-    // leg share this class on different port pairs, so the UDP port is never hardcoded.
+    // The UDP port is controlPort + 1 (see LinkAudioSinkReceiver.start). Audio Relay and Walkie
+    // Talkie's listening leg share this class on different port pairs, so it is never hardcoded.
     private int controlPort;
     private volatile boolean resolved = false;
+    // Set for good by disconnect(). A dial still in flight then must not join when it opens: it would start
+    // playing on a connection the app has already replaced, with nothing left to stop it.
+    private volatile boolean disconnected = false;
     private final java.util.List<WebSocketClient> pendingClients = new java.util.concurrent.CopyOnWriteArrayList<>();
-    private DatagramSocket udpSocket;
-    private Thread udpReceiveThread;
-    private volatile boolean udpRunning = false;
-    private byte[] sessionKey;
-    private SecretKeySpec sessionKeySpec; // cached per key, rebuilt when sessionKey changes
-    private int nextExpectedSeq = -1; // -1 = not bootstrapped yet; accept whatever arrives first
-    private final java.util.TreeMap<Integer, byte[]> reorderBuffer = new java.util.TreeMap<>(); // seq -> decrypted PCM payload
-
-    // --- Clock-drift correction ---
-    // The host's and this device's audio clocks run at slightly different rates, so playback
-    // slowly drifts away from the live capture. playOffset = arrivalMs (local clock) - captureMs
-    // (host clock, from the UDP frame). A constant playOffset is just transport and buffer latency;
-    // only its change over time is corrected. A growing offset means local playback is falling
-    // behind, so AudioTrack.setPlaybackRate() is nudged up; a shrinking one nudges it down.
-    //
-    // An EMA of playOffset (EMA_ALPHA) is compared with a baseline averaged over the first
-    // BASELINE_SAMPLES packets, and the correction is clamped to MAX_RATE_CORRECTION.
-    private long baselineOffsetMs = Long.MIN_VALUE;  // set once, from the first ~1s of measurements
-    private double smoothedOffsetMs = 0;             // EMA of playOffset
-    private int baselineSampleCount = 0;
-    private long baselineAccumMs = 0;
-    private static final int BASELINE_SAMPLES = 50; // ~1s of audio at 10ms Opus cadence
-    private static final long STATS_INTERVAL_MS = 1000;
-    private long lastStatsEmitMs = 0;
-
-    // --- Adaptive playback buffer ---
-    // The right buffer depth depends on the device's scheduling and the link, so it is measured
-    // rather than fixed. Playback starts at ADAPT_START_MS and shrinks a step after each clean
-    // ADAPT_INTERVAL_MS. An underrun grows the buffer and raises a floor so the controller does
-    // not return to a depth that has already failed on this device.
-    //
-    // AudioTrack cannot be resized after construction, so this caps the usable part of the
-    // allocated buffer with setBufferSizeInFrames.
-    // Wi-Fi delivers in bursts with gaps of tens of milliseconds, so the ceiling (and the
-    // allocation) leaves room to ride out a long gap; a clean link still settles far lower.
-    private static final int ADAPT_CEILING_MS = 60;
-    private static final int ADAPT_START_MS = 28;
-    // Above one OPUS_FRAME_MS frame, below which underruns are guaranteed.
-    private static final int ADAPT_ABSOLUTE_MIN_MS = 16;
-    private static final int ADAPT_SHRINK_STEP_MS = 2;
-    private static final int ADAPT_GROW_STEP_MS = 4;  // recover faster than it probes downward
-    // Long enough for a marginal depth to show a glitch before the next shrink step.
-    private static final long ADAPT_INTERVAL_MS = 5000;
-    private int adaptFloorMs = ADAPT_ABSOLUTE_MIN_MS;
-    private int adaptCurrentMs = ADAPT_START_MS;
-    private int lastAdaptUnderruns = -1;
-    private long lastAdaptMs = 0;
-
-    // Decoded PCM waiting for the writer thread. Bounded so a slow writer cannot build up hidden
-    // latency: at a 10 ms Opus cadence this holds about 160 ms, enough for a scheduling hiccup.
-    private static final int PLAYBACK_QUEUE_CAPACITY = 16;
-    private final java.util.concurrent.BlockingQueue<byte[]> playbackQueue =
-        new java.util.concurrent.ArrayBlockingQueue<>(PLAYBACK_QUEUE_CAPACITY);
-    private volatile boolean playbackWriterRunning = false;
-    private Thread playbackWriterThread;
-    private volatile int droppedChunks = 0;
-
-    // --- Backlog control ---
-    // Audio arrives exactly as fast as it plays, so anything that queues up behind the track (a
-    // Wi-Fi burst after a gap, a slow moment on this phone) would otherwise stay as extra delay for
-    // the rest of the session. When the queue has not been empty once in a whole window, one chunk
-    // is skipped, blended over CROSSFADE_MS so the cut cannot be heard. Delay therefore returns to
-    // the track's own (adaptive) buffer within a few seconds of any hiccup.
-    private static final long BACKLOG_WINDOW_MS = 250;
-    private static final int CROSSFADE_MS = 3;
-    private volatile int skippedForLatency = 0;
-    // The last rate given to setPlaybackRate, so it is only called when the correction changes.
-    private int appliedPlaybackRate = -1;
 
     // --- Clock offset (NTP-style) ---
     // Frames carry the host's wall-clock capture time, so arrival - capture includes the
     // difference between the two clocks, which can exceed the latency itself. Probes over the
     // control socket estimate it: this device sends t1, the host replies with t2, the reply
-    // arrives at t3, and offset = ((t2 - t1) + (t2 - t3)) / 2 assuming a symmetric path. The probe
-    // with the smallest round trip is kept, since queuing delay makes a probe asymmetric.
-    // Only the reported latency uses this; drift correction measures change over time, where a
-    // constant bias cancels out.
+    // arrives at t3 (see LinkAudioMath.ClockOffset).
     private static final int CLOCK_PROBES = 5;
     private static final long CLOCK_PROBE_SPACING_MS = 200;
-    private volatile long clockOffsetMs = 0;
-    private volatile boolean clockOffsetKnown = false;
-    private long bestProbeRttMs = Long.MAX_VALUE;
-    private static final long CLOCK_RESYNC_INTERVAL_MS = 15000;
-    private long lastClockSyncMs = 0;
-    private static final double EMA_ALPHA = 0.02;   // slow smoothing — reacts in ~50 frames
-    // setPlaybackRate() resamples, so a large correction is an audible pitch change, heard as
-    // wow/flutter because the loop adjusts continuously. Crystal drift between devices is around
-    // 50-100 ppm, so 0.2% leaves ample headroom while staying inaudible.
-    private static final double MAX_RATE_CORRECTION = 0.002;
-    // Accumulated drift is nulled over this many seconds. A faster gain overshoots and hunts
-    // instead of settling.
-    private static final double DRIFT_CORRECTION_SECONDS = 30.0;
+    private final LinkAudioMath.ClockOffset clock = new LinkAudioMath.ClockOffset();
 
-    // Reused for every packet: Cipher.getInstance() provider lookup is costly enough on Android to
-    // make the receive thread fall behind at this packet rate. init() with a fresh IV per packet
-    // is cheap.
-    private Cipher decryptCipher;
-    // Created in handleControlMessage() (the WebSocket thread) on each "format" message; fed from
-    // the UDP receive thread, so volatile.
-    private volatile LinkOpusDecoder opusDecoder;
+    private final LinkAudioSinkPlayback playback;
+    private final LinkAudioSinkReceiver receiver;
 
     // High-performance Wi-Fi lock and partial wake lock, held for the whole listen session (same
     // pattern as LinkFsServer). Without them, aggressive OEM power management can suspend the
     // Wi-Fi radio or reclaim the process while background audio is the only activity.
-    private android.net.wifi.WifiManager.WifiLock wifiLock;
+    // Registered with LinkSessions while playing, which holds the app's one low-latency Wi-Fi lock.
+    private static final String SESSION_KEY = "audio-relay-listen";
+    private boolean sessionOpen;
     private android.os.PowerManager.WakeLock wakeLock;
 
     public LinkAudioSinkClient(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+        this.playback = new LinkAudioSinkPlayback(this.context, listener);
+        this.receiver = new LinkAudioSinkReceiver(listener, playback, clock, this::startClockSync);
     }
 
+    // No wake-lock timeout: playback lasts as long as the user listens (often hours with the screen
+    // off) and releaseLocks() runs on every stop path; a timeout would cut the audio mid-session.
+    @android.annotation.SuppressLint("WakelockTimeout")
     private void acquireLocks() {
         try {
-            android.net.wifi.WifiManager wifiManager =
-                (android.net.wifi.WifiManager) context.getSystemService(Context.WIFI_SERVICE);
-            if (wifiManager != null) {
-                wifiLock = wifiManager.createWifiLock(
-                    android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Link:audiosink-wifi");
-                wifiLock.setReferenceCounted(false);
-                wifiLock.acquire();
+            if (!sessionOpen) {
+                sessionOpen = true;
+                LinkSessions.begin(SESSION_KEY, LinkSessions.Kind.AUDIO);
             }
             android.os.PowerManager pm = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
@@ -219,9 +114,11 @@ public class LinkAudioSinkClient {
     }
 
     private void releaseLocks() {
-        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
-        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
-        wifiLock = null;
+        if (sessionOpen) {
+            sessionOpen = false;
+            LinkSessions.end(SESSION_KEY, LinkSessions.Kind.AUDIO);
+        }
+        LinkQuiet.release(wakeLock);
         wakeLock = null;
     }
 
@@ -242,22 +139,25 @@ public class LinkAudioSinkClient {
         try {
             java.net.Socket socket = client.getSocket();
             if (socket instanceof javax.net.ssl.SSLSocket) {
-                java.security.cert.Certificate[] chain = ((javax.net.ssl.SSLSocket) socket).getSession().getPeerCertificates();
-                if (chain.length > 0) {
-                    String pin = LinkVerification.computeCode(myCert.getPublicKey().getEncoded(), chain[0].getPublicKey().getEncoded(), "");
+                java.security.cert.X509Certificate leaf = LinkPinning.peerLeafOrNull(socket);
+                if (leaf != null) {
+                    // From this TLS session (see LinkGuestCode). The handshake is done, so the export cannot fail; were it
+                    // to, show a code that matches nothing rather than fall back to the one the host sends.
+                    String pin = LinkGuestCode.of((javax.net.ssl.SSLSocket) socket);
+                    if (pin == null) pin = "--------";
                     pinComputedLocally = true;
                     listener.onPinComputed(pin);
                 }
             }
         } catch (Exception e) {
-            Log.w(TAG, "Could not independently verify PIN from peer certificate — will trust the host-reported PIN instead", e);
+            Log.w(TAG, "Could not work out the code from this connection; the screen shows a code that matches nothing", e);
         }
     }
 
     public void connect(final String host, final int port, final X509Certificate myCert, final PrivateKey myKey, final String token, String localDeviceName) {
         this.localDeviceName = localDeviceName != null ? localDeviceName : "Guest";
         Log.i(TAG, "connect() to " + host + ":" + port + " mode=" + (token != null ? "paired-token" : "guest-pin"));
-        
+
         String[] hosts = host.split(",");
         for (int i = 0; i < hosts.length; i++) {
             hosts[i] = hosts[i].trim();
@@ -273,10 +173,8 @@ public class LinkAudioSinkClient {
         acquireLocks();
 
         try {
-            final SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-            
             for (final String singleHost : hosts) {
-                new Thread(new Runnable() {
+                LinkExecutors.startLoop("link-audiosinkclient", new Runnable() {
                     @Override
                     public void run() {
                         try {
@@ -285,29 +183,7 @@ public class LinkAudioSinkClient {
                             final WebSocketClient ws = new WebSocketClient(uri) {
                                 @Override
                                 public void onOpen(ServerHandshake handshakedata) {
-                                    if (!LinkGuestAccess.verifyHost(scan, this)) {
-                                        listener.onError(LinkGuestAccess.MISMATCH);
-                                        try { close(); } catch (Exception ignored) {}
-                                        return;
-                                    }
-                                    synchronized (LinkAudioSinkClient.this) {
-                                        if (resolved) {
-                                            try { close(); } catch (Exception ignored) {}
-                                            return;
-                                        }
-                                        resolved = true;
-                                        client = this;
-                                        hostAddress = singleHost;
-                                        controlPort = port;
-
-                                        // First host to connect wins; close the other attempts.
-                                        for (WebSocketClient c : pendingClients) {
-                                            if (c != this) {
-                                                try { c.close(); } catch (Exception ignored) {}
-                                            }
-                                        }
-                                        pendingClients.clear();
-                                    }
+                                    if (!claimOnOpen(this, singleHost, port)) return;
 
                                     Log.i(TAG, "onOpen (" + singleHost + ") — TLS handshake complete, sending join message");
                                     if (token != null) {
@@ -335,8 +211,8 @@ public class LinkAudioSinkClient {
                                 public void onClose(int code, String reason, boolean remote) {
                                     if (client == this) {
                                         Log.i(TAG, "onClose code=" + code + " reason=" + reason + " remote=" + remote);
-                                        stopPlayback();
-                                        stopUdp();
+                                        playback.stop();
+                                        receiver.stop();
                                         releaseLocks();
                                         listener.onClosed(reason != null && !reason.isEmpty() ? reason : ("code " + code));
                                     }
@@ -346,9 +222,9 @@ public class LinkAudioSinkClient {
                                 public void onError(Exception ex) {
                                     if (client == this) {
                                         Log.e(TAG, "onError", ex);
-                                        stopUdp();
+                                        receiver.stop();
                                         releaseLocks();
-                                        listener.onError(ex.getMessage());
+                                        listener.onError(LinkGuestAccess.errorText(ex));
                                     } else if (!resolved) {
                                         Log.w(TAG, "Failed connection attempt to " + singleHost + ": " + ex.getMessage());
                                         pendingClients.remove(this);
@@ -359,19 +235,48 @@ public class LinkAudioSinkClient {
                                     }
                                 }
                             };
-                            ws.setSocketFactory(sslContext.getSocketFactory());
+                            ws.setTcpNoDelay(true); // small, frequent messages: no batching (Nagle)
+                            ws.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
                             pendingClients.add(ws);
                             ws.connect();
                         } catch (Exception e) {
                             Log.w(TAG, "Failed to connect to " + singleHost, e);
                         }
                     }
-                }).start();
+                });
             }
         } catch (Exception e) {
             releaseLocks();
             listener.onError("Failed to initialize parallel connect: " + e.getMessage());
         }
+    }
+
+    /**
+     * A dial to one of the host's addresses opened. The first one wins and the other dials are closed; one that
+     * opens after another won, or after disconnect(), closes itself and must not join (it would play on a
+     * connection nothing tracks any more). Returns whether this one may go on and join.
+     */
+    synchronized boolean claimOnOpen(WebSocketClient ws, String host, int port) {
+        if (resolved || disconnected) {
+            LinkQuiet.bestEffort(ws::close);
+            return false;
+        }
+        resolved = true;
+        client = ws;
+        hostAddress = host;
+        controlPort = port;
+        for (WebSocketClient c : pendingClients) {
+            if (c != ws) {
+                LinkQuiet.bestEffort(c::close);
+            }
+        }
+        pendingClients.clear();
+        return true;
+    }
+
+    /** Test seam: registers a dial as in flight, as connect() does for each address. */
+    void addPendingForTest(WebSocketClient ws) {
+        pendingClients.add(ws);
     }
 
     private void connectSingle(String host, int port, X509Certificate myCert, PrivateKey myKey, final String token) {
@@ -380,15 +285,13 @@ public class LinkAudioSinkClient {
         try {
             final LinkGuestAccess.Scan scan = LinkGuestAccess.takeScan(host);
             URI uri = new URI(LinkGuestAccess.address(host, port, scan));
-            SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
             acquireLocks();
 
             client = new WebSocketClient(uri) {
                 @Override
                 public void onOpen(ServerHandshake handshakedata) {
-                    if (!LinkGuestAccess.verifyHost(scan, this)) {
-                        listener.onError(LinkGuestAccess.MISMATCH);
-                        try { close(); } catch (Exception ignored) {}
+                    if (disconnected) {
+                        LinkQuiet.bestEffort(() -> close());
                         return;
                     }
                     Log.i(TAG, "onOpen — TLS handshake complete, sending join message");
@@ -416,8 +319,8 @@ public class LinkAudioSinkClient {
                 @Override
                 public void onClose(int code, String reason, boolean remote) {
                     Log.i(TAG, "onClose code=" + code + " reason=" + reason + " remote=" + remote);
-                    stopPlayback();
-                    stopUdp();
+                    playback.stop();
+                    receiver.stop();
                     releaseLocks();
                     listener.onClosed(reason != null && !reason.isEmpty() ? reason : ("code " + code));
                 }
@@ -427,14 +330,15 @@ public class LinkAudioSinkClient {
                     Log.e(TAG, "onError", ex);
                     // Some failure paths fire onError without onClose; both cleanup calls are
                     // no-ops if already torn down.
-                    stopUdp();
+                    receiver.stop();
                     releaseLocks();
-                    listener.onError(ex.getMessage());
+                    listener.onError(LinkGuestAccess.errorText(ex));
                 }
             };
             // With this library, setSocketFactory is what makes the connection wss://. Same
-            // self-signed trust model as the rest of the app (LinkTransport.buildSslContext).
-            client.setSocketFactory(sslContext.getSocketFactory());
+            // self-signed trust model as the rest of the app (LinkPinning).
+            client.setTcpNoDelay(true); // small, frequent messages: no batching (Nagle)
+            client.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
             client.connect();
         } catch (Exception e) {
             releaseLocks();
@@ -452,32 +356,40 @@ public class LinkAudioSinkClient {
     public void setVolume(float volume) {
         lastVolume = volume;
         locallyMuted = false;
-        applyVolume(volume);
+        playback.applyVolume(volume);
     }
 
     public void toggleLocalMute() {
         locallyMuted = !locallyMuted;
-        applyVolume(locallyMuted ? 0f : lastVolume);
+        playback.applyVolume(locallyMuted ? 0f : lastVolume);
     }
 
     public boolean isLocallyMuted() {
         return locallyMuted;
     }
 
-    private void applyVolume(float volume) {
-        if (audioTrack != null) {
-            try { audioTrack.setVolume(volume); } catch (Exception ignored) {}
-        }
-    }
-
     public void disconnect() {
-        stopPlayback();
-        stopUdp();
+        synchronized (this) {
+            disconnected = true;
+        }
+        playback.stop();
+        receiver.stop();
         releaseLocks();
         if (client != null) {
-            try { client.close(); } catch (Exception ignored) {}
+            WebSocketClient c = client;
+            LinkQuiet.bestEffort(c::close);
             client = null;
         }
+        // Dials to the other addresses that have not opened yet: closed too, so none can join later.
+        for (WebSocketClient c : pendingClients) {
+            LinkQuiet.bestEffort(c::close);
+        }
+        pendingClients.clear();
+    }
+
+    /** Whether disconnect() was called; a disconnected client never plays or reports again. */
+    public boolean isDisconnected() {
+        return disconnected;
     }
 
     private void sendJoin(String type, String extraKey, String extraValue) {
@@ -495,169 +407,44 @@ public class LinkAudioSinkClient {
         }
     }
 
-    private void handleControlMessage(String message) {
+    void handleControlMessage(String message) {
         try {
             JSONObject obj = new JSONObject(message);
             String type = obj.optString("type");
+            if (disconnected) return;
             Log.i(TAG, "control message: " + type);
             if ("clock-pong".equals(type)) {
                 handleClockPong(obj.optLong("t1", 0), obj.optLong("t2", 0));
             } else if ("admitted".equals(type)) {
                 String hostName = obj.optString("hostName", "");
-                setupUdp(obj.optString("connId", null), obj.optString("udpKey", null));
+                receiver.start(hostAddress, controlPort, obj.optString("connId", null), obj.optString("udpKey", null));
                 listener.onAdmitted(hostName);
                 startClockSync();
             } else if ("format".equals(type)) {
-                sampleRate = obj.getInt("sampleRate");
-                channels = obj.getInt("channels");
-                bitsPerSample = obj.getInt("bitsPerSample");
+                int sampleRate = obj.getInt("sampleRate");
+                int channels = obj.getInt("channels");
+                int bitsPerSample = obj.getInt("bitsPerSample");
+                playback.setFormat(sampleRate, channels, bitsPerSample);
                 isFloatFormat = obj.getBoolean("isFloat");
                 Log.i(TAG, "format: " + sampleRate + "Hz " + channels + "ch");
-                // A new format replaces the old decoder; it is released rather than leaked with its
-                // codec and callback thread. Every host sends Opus.
-                LinkOpusDecoder previous = opusDecoder;
-                opusDecoder = null;
-                if (previous != null) previous.release();
-                try {
-                    opusDecoder = new LinkOpusDecoder(sampleRate, channels, OPUS_FRAME_MS * 1000, this::onDecodedPcm);
-                } catch (Exception e) {
-                    Log.e(TAG, "Failed to initialize Opus decoder", e);
-                    listener.onError("This device could not start an Opus decoder, so the audio cannot play.");
-                }
-                startPlayback();
+                receiver.resetDecoder(sampleRate, channels);
+                playback.start();
                 listener.onFormat(sampleRate, channels, bitsPerSample, isFloatFormat);
             } else if ("hostMuted".equals(type)) {
                 listener.onHostMuted(obj.optBoolean("muted", false));
             } else if ("ended".equals(type)) {
+                // The host stopped: stop playing and let go of the connection before telling the UI, so
+                // the screen and the sound can never disagree.
                 listener.onEnded();
+                disconnect();
             } else if ("pin".equals(type) && !pinComputedLocally) {
-                listener.onPinComputed(obj.optString("code"));
+                // A code the host sends cannot prove there is nobody in between (a relay would send a matching one),
+                // so it is never shown; only one derived from this TLS session is (LinkGuestCode).
+                listener.onPinComputed("--------");
             }
         } catch (Exception e) {
             Log.e(TAG, "Failed to parse control message", e);
         }
-    }
-
-    private int chunksReceived = 0;
-
-    /** Opens the session's UDP socket and sends the "hello" datagram that tells the host where to
-     *  send audio. */
-    private void setupUdp(String connId, String udpKeyBase64) {
-        if (connId == null || udpKeyBase64 == null) {
-            Log.w(TAG, "admitted message missing connId/udpKey — cannot set up UDP audio");
-            return;
-        }
-        try {
-            sessionKey = Base64.decode(udpKeyBase64, Base64.NO_WRAP);
-            sessionKeySpec = null;
-            nextExpectedSeq = -1;
-            reorderBuffer.clear();
-            baselineOffsetMs = Long.MIN_VALUE;
-            smoothedOffsetMs = 0;
-            baselineSampleCount = 0;
-            baselineAccumMs = 0;
-            decryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
-            udpSocket = new DatagramSocket();
-            // The host sends bursts of sub-packets (MAX_UDP_PCM_BYTES each), and the OS default
-            // receive buffer can drop the tail of a burst if this thread is briefly descheduled.
-            // 128 KB is about 10x a worst-case burst; much larger would only hide a backlog as
-            // added latency.
-            udpSocket.setReceiveBufferSize(1 << 17); // 128KB
-            udpSocket.send(new DatagramPacket(
-                connId.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                connId.getBytes(java.nio.charset.StandardCharsets.UTF_8).length,
-                InetAddress.getByName(hostAddress), controlPort + 1));
-
-            udpRunning = true;
-            udpReceiveThread = new Thread(() -> {
-                byte[] buf = new byte[UDP_MAX_PACKET_BYTES];
-                while (udpRunning) {
-                    DatagramPacket packet = new DatagramPacket(buf, buf.length);
-                    try {
-                        udpSocket.receive(packet);
-                    } catch (Exception e) {
-                        if (udpRunning) Log.w(TAG, "UDP receive error", e);
-                        continue;
-                    }
-                    handleUdpFrame(packet.getData(), packet.getLength());
-                }
-            }, "LinkAudioSinkClient-udp");
-            udpReceiveThread.start();
-        } catch (Exception e) {
-            listener.onError("Failed to set up UDP audio socket: " + e.getMessage());
-        }
-    }
-
-    private void handleUdpFrame(byte[] data, int length) {
-        // Frame layout: [seq:4][ts:6][nonce:12][encrypted payload + 16-byte GCM tag]
-        int minLen = UDP_SEQ_BYTES + UDP_TS_BYTES + UDP_NONCE_BYTES + 16;
-        if (sessionKey == null || length < minLen) return;
-
-        ByteBuffer bb = ByteBuffer.wrap(data, 0, length);
-        int seq = bb.getInt();
-
-        // 6-byte capture timestamp: [hi:2 unsigned][lo:4 unsigned]
-        long tsHi = (bb.getShort() & 0xFFFFL);
-        long tsLo = (bb.getInt() & 0xFFFFFFFFL);
-        long captureMs = (tsHi << 32) | tsLo;
-        long arrivalMs = System.currentTimeMillis();
-        updateDriftCorrection(captureMs, arrivalMs);
-
-        byte[] nonce = new byte[UDP_NONCE_BYTES];
-        bb.get(nonce);
-        byte[] ciphertext = new byte[length - UDP_SEQ_BYTES - UDP_TS_BYTES - UDP_NONCE_BYTES];
-        bb.get(ciphertext);
-
-        byte[] payload;
-        try {
-            SecretKeySpec keySpec = sessionKeySpec;
-            if (keySpec == null) sessionKeySpec = keySpec = new SecretKeySpec(sessionKey, "AES");
-            decryptCipher.init(Cipher.DECRYPT_MODE, keySpec, new GCMParameterSpec(128, nonce));
-            payload = decryptCipher.doFinal(ciphertext); // throws on auth-tag mismatch (wrong key, corrupted or spoofed)
-        } catch (Exception e) {
-            return; // drop silently, as desktop's core/audio_sink.rs does
-        }
-
-        acceptDecrypted(seq, payload);
-    }
-
-    /** Updates the smoothed play-offset and adjusts the playback rate to cancel drift. Runs on the
-     *  UDP receive thread; if the track is not playing yet the rate update is simply skipped. */
-    private void updateDriftCorrection(long captureMs, long arrivalMs) {
-        long offsetMs = arrivalMs - captureMs;
-
-        // Phase 1: average a baseline over the first BASELINE_SAMPLES packets.
-        if (baselineOffsetMs == Long.MIN_VALUE) {
-            baselineAccumMs += offsetMs;
-            baselineSampleCount++;
-            if (baselineSampleCount >= BASELINE_SAMPLES) {
-                baselineOffsetMs = baselineAccumMs / baselineSampleCount;
-                smoothedOffsetMs = baselineOffsetMs;
-                Log.i(TAG, "Drift correction baseline established: " + baselineOffsetMs + " ms");
-            }
-            return;
-        }
-
-        // Phase 2: compare the EMA of the offset against the baseline.
-        smoothedOffsetMs = EMA_ALPHA * offsetMs + (1.0 - EMA_ALPHA) * smoothedOffsetMs;
-        double driftMs = smoothedOffsetMs - baselineOffsetMs;
-
-        // Positive drift means playback is falling behind, so play faster; negative, slower.
-        double correction = driftMs / (DRIFT_CORRECTION_SECONDS * 1000.0);
-        correction = Math.max(-MAX_RATE_CORRECTION, Math.min(MAX_RATE_CORRECTION, correction));
-        int correctedRate = (int) Math.round(sampleRate * (1.0 + correction));
-
-        AudioTrack track = audioTrack;
-        if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING && correctedRate != appliedPlaybackRate) {
-            try {
-                track.setPlaybackRate(correctedRate);
-                appliedPlaybackRate = correctedRate;
-            } catch (Exception e) {
-                Log.w(TAG, "setPlaybackRate failed: " + e.getMessage());
-            }
-        }
-
-        emitStatsThrottled(track);
     }
 
     /** Sends a short burst of clock probes. They are spaced out so they do not queue behind each
@@ -686,435 +473,16 @@ public class LinkAudioSinkClient {
 
         // Every probe lost (the host always answers clock-ping): latency stays uncorrected.
         handler.postDelayed(() -> {
-            if (!clockOffsetKnown) {
+            if (!clock.known()) {
                 Log.w(TAG, "No clock-pong after " + CLOCK_PROBES + " probes. Reporting UNCORRECTED latency.");
             }
         }, CLOCK_PROBES * CLOCK_PROBE_SPACING_MS + 2000);
     }
 
     private void handleClockPong(long t1, long t2) {
-        if (t1 <= 0 || t2 <= 0) return;
-        long t3 = System.currentTimeMillis();
-        long rtt = t3 - t1;
-        if (rtt < 0 || rtt > 5000) return; // nonsense sample, ignore
-        if (rtt >= bestProbeRttMs) return; // keep only the least-delayed probe
-
-        bestProbeRttMs = rtt;
-        clockOffsetMs = ((t2 - t1) + (t2 - t3)) / 2;
-        clockOffsetKnown = true;
-        Log.i(TAG, "Clock offset " + clockOffsetMs + " ms (rtt " + rtt + " ms)");
-    }
-
-    /** Converges the usable buffer depth on the shallowest value this device sustains. Runs on the
-     *  UDP receive thread from the stats tick; setBufferSizeInFrames is cheap and does not block. */
-    private void adaptBuffer(AudioTrack track, int underruns) {
-        if (track == null || sampleRate <= 0) return;
-
-        long now = System.currentTimeMillis();
-        if (lastAdaptUnderruns < 0) { // first tick — record the starting point, change nothing yet
-            lastAdaptUnderruns = underruns;
-            lastAdaptMs = now;
-            applyBufferMs(track, adaptCurrentMs);
-            return;
-        }
-        // Grow on the next stats tick after an underrun to limit audible glitches; shrink only
-        // after a clean ADAPT_INTERVAL_MS.
-        boolean glitched = underruns > lastAdaptUnderruns;
-        if (!glitched && now - lastAdaptMs < ADAPT_INTERVAL_MS) return;
-        lastAdaptUnderruns = underruns;
-        lastAdaptMs = now;
-
-        if (glitched) {
-            // Raise the floor above the failed depth so the controller does not oscillate back
-            // into it.
-            adaptFloorMs = Math.min(ADAPT_CEILING_MS, adaptCurrentMs + ADAPT_SHRINK_STEP_MS);
-            adaptCurrentMs = Math.min(ADAPT_CEILING_MS, adaptCurrentMs + ADAPT_GROW_STEP_MS);
-            Log.i(TAG, "Buffer: underrun at depth, growing to " + adaptCurrentMs + "ms (floor now " + adaptFloorMs + "ms)");
-            applyBufferMs(track, adaptCurrentMs);
-        } else if (adaptCurrentMs - ADAPT_SHRINK_STEP_MS >= adaptFloorMs) {
-            adaptCurrentMs -= ADAPT_SHRINK_STEP_MS;
-            Log.i(TAG, "Buffer: clean, shrinking to " + adaptCurrentMs + "ms");
-            applyBufferMs(track, adaptCurrentMs);
-        }
-    }
-
-    private void applyBufferMs(AudioTrack track, int ms) {
-        try {
-            int frames = (int) ((long) ms * sampleRate / 1000);
-            int applied = track.setBufferSizeInFrames(frames);
-            if (applied > 0) {
-                // The HAL may round to its own period; track the applied size so the next step
-                // starts from the real depth.
-                adaptCurrentMs = (int) (applied * 1000L / sampleRate);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "setBufferSizeInFrames failed: " + e.getMessage());
-        }
-    }
-
-    private void emitStatsThrottled(AudioTrack track) {
-        long now = System.currentTimeMillis();
-        if (now - lastStatsEmitMs < STATS_INTERVAL_MS) return;
-        lastStatsEmitMs = now;
-
-        int underruns = 0;
-        if (track != null) {
-            try {
-                underruns = track.getUnderrunCount();
-            } catch (Exception ignored) {}
-        }
-
-        adaptBuffer(track, underruns);
-
-        // Re-probe periodically: the clocks keep drifting after admission, and with latency of a
-        // few milliseconds a stale offset can push the reading below zero. Resetting the best RTT
-        // lets the new round replace the old estimate.
-        if (now - lastClockSyncMs > CLOCK_RESYNC_INTERVAL_MS) {
-            lastClockSyncMs = now;
-            bestProbeRttMs = Long.MAX_VALUE;
-            startClockSync();
-        }
-
-        int bufferMs = 0;
-        if (track != null && sampleRate > 0) {
-            int bytesPerFrame = channels * (bitsPerSample / 8);
-            if (bytesPerFrame > 0) {
-                bufferMs = (int) (track.getBufferSizeInFrames() * 1000L / sampleRate);
-            }
-        }
-
-        // Without a clock offset the raw figure is reported, flagged as unsynced. With one, the
-        // offset is added: clockOffsetMs is (host clock - local clock) and smoothedOffsetMs is
-        // (local arrival - host capture), so in the host's timebase
-        //     latency = (arrival_local + offset) - capture_host = smoothedOffsetMs + clockOffsetMs
-        long reportedLatencyMs = clockOffsetKnown
-            ? Math.round(smoothedOffsetMs + clockOffsetMs)
-            : Math.round(smoothedOffsetMs);
-
-        // A negative synced reading is physically impossible and indicates a bad clock estimate.
-        if (clockOffsetKnown && reportedLatencyMs < 0) {
-            Log.w(TAG, "Negative synced latency (" + reportedLatencyMs + " ms) — clock correction is wrong: "
-                + "raw=" + Math.round(smoothedOffsetMs) + " offset=" + clockOffsetMs);
-        }
-
-        try {
-            listener.onStats(reportedLatencyMs, bufferMs, underruns, droppedChunks, clockOffsetKnown);
-        } catch (Exception ignored) {}
-    }
-
-    /** Delivers packets in sequence order, holding early arrivals (see REORDER_WINDOW_MAX). Called
-     *  only from the UDP receive thread, so nextExpectedSeq and reorderBuffer need no locking. */
-    private void acceptDecrypted(int seq, byte[] payload) {
-        if (nextExpectedSeq == -1) {
-            nextExpectedSeq = seq;
-        } else if (seq < nextExpectedSeq) {
-            return; // stale — already played, a duplicate, or a replayed/spoofed packet
-        }
-
-        if (seq == nextExpectedSeq) {
-            deliver(payload);
-            nextExpectedSeq++;
-            drainReorderBuffer();
-            return;
-        }
-
-        // Early packet: hold it in case the gap is reordering. If the window overflows, treat the
-        // gap as lost and skip ahead.
-        reorderBuffer.put(seq, payload);
-        if (reorderBuffer.size() > REORDER_WINDOW_MAX) {
-            nextExpectedSeq = reorderBuffer.firstKey();
-            drainReorderBuffer();
-        }
-    }
-
-    private void drainReorderBuffer() {
-        byte[] next = reorderBuffer.remove(nextExpectedSeq);
-        while (next != null) {
-            deliver(next);
-            nextExpectedSeq++;
-            next = reorderBuffer.remove(nextExpectedSeq);
-        }
-    }
-
-    private void deliver(byte[] payload) {
-        if (payload.length < 1) return;
-        byte codecTag = payload[0];
-        byte[] body = new byte[payload.length - 1];
-        System.arraycopy(payload, 1, body, 0, body.length);
-
-        if (codecTag == CODEC_TAG_OPUS) {
-            LinkOpusDecoder decoder = opusDecoder;
-            if (decoder == null) return; // unavailable — already surfaced via onError() in handleControlMessage
-            try {
-                // Its PCM comes back through onDecodedPcm, on the decoder's own thread.
-                decoder.decode(body);
-            } catch (Exception e) {
-                Log.w(TAG, "Opus decode failed for a frame, dropping it", e);
-            }
-        } else {
-            Log.w(TAG, "Unknown codec tag " + codecTag + " — dropping frame");
-        }
-    }
-
-    /** Takes decoded PCM from the Opus decoder's callback thread. */
-    private void onDecodedPcm(byte[] pcm) {
-        chunksReceived++;
-        if (chunksReceived == 1) {
-            Log.i(TAG, "First audio chunk received: " + pcm.length + " bytes. audioTrack=" + (audioTrack != null ? "ready" : "NULL (format never arrived?)"));
-        } else if (chunksReceived % 200 == 0) {
-            Log.i(TAG, "Chunks received so far: " + chunksReceived);
-        }
-        playChunk(pcm);
-    }
-
-    private void stopUdp() {
-        udpRunning = false;
-        if (udpSocket != null) {
-            udpSocket.close(); // unblocks the receive thread's blocking receive() call
-            udpSocket = null;
-        }
-        if (udpReceiveThread != null) {
-            try { udpReceiveThread.join(2000); } catch (InterruptedException ignored) {}
-            udpReceiveThread = null;
-        }
-        sessionKey = null;
-        sessionKeySpec = null;
-        decryptCipher = null;
-        reorderBuffer.clear();
-        if (opusDecoder != null) {
-            opusDecoder.release();
-            opusDecoder = null;
-        }
-    }
-
-    private void startPlayback() {
-        stopPlayback();
-        int channelConfig = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
-        // Opus always decodes to 16-bit integers.
-        int encoding = AudioFormat.ENCODING_PCM_16BIT;
-
-        int minBufferSize = AudioTrack.getMinBufferSize(sampleRate, channelConfig, encoding);
-        if (minBufferSize <= 0) {
-            listener.onError("Unsupported audio format for this device: " + sampleRate + "Hz/" + channels + "ch/" + bitsPerSample + "bit");
-            return;
-        }
-
-        // In low-latency mode Builder.build() can throw ("Invalid audio buffer size") on a size the
-        // HAL dislikes, so each attempt is isolated and falls through to the next:
-        //   1. Low-latency, sized in multiples of the native fast-mixer period (only when the
-        //      native output rate matches the stream rate).
-        //   2. Low-latency with getMinBufferSize(), which some devices accept.
-        //   3. Normal mode with some jitter headroom: the universal fallback.
-        Integer nativeBufferSize = nativeLowLatencyBufferSizeBytes(encoding, channelConfig);
-        if (nativeBufferSize != null) {
-            audioTrack = tryBuildAudioTrack(channelConfig, encoding, nativeBufferSize, true);
-        }
-        if (audioTrack == null) {
-            audioTrack = tryBuildAudioTrack(channelConfig, encoding, minBufferSize, true);
-        }
-        if (audioTrack == null) {
-            int normalBufferSize = (int) (minBufferSize * 1.2);
-            audioTrack = tryBuildAudioTrack(channelConfig, encoding, normalBufferSize, false);
-        }
-
-        if (audioTrack == null) {
-            listener.onError("AudioTrack failed to initialize for " + sampleRate + "Hz/" + channels + "ch/" + bitsPerSample + "bit");
-            return;
-        }
-
-        // Re-learn the floor each session; conditions that forced a deeper buffer may have changed.
-        adaptFloorMs = ADAPT_ABSOLUTE_MIN_MS;
-        adaptCurrentMs = ADAPT_START_MS;
-        lastAdaptUnderruns = -1;
-        lastAdaptMs = 0;
-        droppedChunks = 0;
-
-        try {
-            audioTrack.play();
-            startPlaybackWriter();
-            Log.i(TAG, "Playback started: " + sampleRate + "Hz " + channels + "ch, playState=" + audioTrack.getPlayState());
-        } catch (Exception e) {
-            Log.e(TAG, "audioTrack.play() failed", e);
-            listener.onError("Failed to start audio playback: " + e.getMessage());
-        }
-    }
-
-    /** Buffer size in bytes for the low-latency path, as a whole number of native output periods
-     *  (AudioManager.PROPERTY_OUTPUT_*). Returns null if the native rate differs from the stream
-     *  rate, since low-latency mode needs them to match, or if the properties are unavailable. */
-    private Integer nativeLowLatencyBufferSizeBytes(int encoding, int channelConfig) {
-        try {
-            android.media.AudioManager am = (android.media.AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null) return null;
-            String nativeRateStr = am.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE);
-            String nativeFramesStr = am.getProperty(android.media.AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER);
-            if (nativeRateStr == null || nativeFramesStr == null) return null;
-
-            int nativeRate = Integer.parseInt(nativeRateStr);
-            int nativeFrames = Integer.parseInt(nativeFramesStr);
-            if (nativeRate != sampleRate) {
-                Log.i(TAG, "Native output rate (" + nativeRate + "Hz) doesn't match stream rate (" + sampleRate + "Hz) — skipping native-buffer low-latency attempt");
-                return null;
-            }
-
-            int bytesPerFrame = channels * (bitsPerSample / 8);
-            int singlePeriodBytes = nativeFrames * bytesPerFrame;
-            // A single native period (often ~3 ms) underruns between Wi-Fi bursts, so the track
-            // is allocated at ADAPT_CEILING_MS, rounded up to whole periods because some
-            // low-latency HALs reject other sizes. This is the ceiling adaptBuffer() works within,
-            // not the running depth. It stays modest because an oversized allocation can lose the
-            // low-latency fast path.
-            int targetBufferMs = ADAPT_CEILING_MS;
-            int targetBytes = (int) (sampleRate * bytesPerFrame * (targetBufferMs / 1000.0));
-            int periods = Math.max(1, (int) Math.ceil((double) targetBytes / singlePeriodBytes));
-            int size = singlePeriodBytes * periods;
-            Log.i(TAG, "Native low-latency buffer: " + periods + "x " + nativeFrames + "-frame periods = " + size + " bytes (~" + (size * 1000L / (sampleRate * bytesPerFrame)) + "ms)");
-            return size;
-        } catch (Exception e) {
-            Log.w(TAG, "Could not read native audio properties: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /** Returns an initialized AudioTrack, or null if the build threw or produced an uninitialized
-     *  track, so the caller can try the next fallback. */
-    private AudioTrack tryBuildAudioTrack(int channelConfig, int encoding, int bufferSize, boolean lowLatency) {
-        String label = lowLatency ? "low-latency" : "normal";
-        try {
-            AudioTrack.Builder builder = new AudioTrack.Builder()
-                .setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build())
-                .setAudioFormat(new AudioFormat.Builder()
-                    .setEncoding(encoding)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(channelConfig)
-                    .build())
-                .setBufferSizeInBytes(bufferSize)
-                .setTransferMode(AudioTrack.MODE_STREAM);
-
-            if (lowLatency) {
-                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
-            }
-
-            AudioTrack track = builder.build();
-            if (track.getState() != AudioTrack.STATE_INITIALIZED) {
-                Log.w(TAG, label + " AudioTrack built but state=" + track.getState() + " — treating as failure");
-                try { track.release(); } catch (Exception ignored) {}
-                return null;
-            }
-            Log.i(TAG, label + " AudioTrack initialized OK, bufferSize=" + bufferSize);
-            return track;
-        } catch (Exception e) {
-            Log.w(TAG, label + " AudioTrack build threw: " + e.getMessage());
-            return null;
-        }
-    }
-
-    /** Hands a decoded chunk to the playback writer thread without blocking. This runs on the UDP
-     *  receive thread, and a blocking AudioTrack.write here would stop the socket being drained,
-     *  causing both queueing latency in the kernel buffer and underruns. */
-    private void playChunk(byte[] pcm) {
-        if (audioTrack == null) return;
-        // Queue full: drop the oldest chunk so the backlog, and therefore latency, stays bounded.
-        while (!playbackQueue.offer(pcm)) {
-            if (playbackQueue.poll() == null) break;
-            droppedChunks++;
-        }
-    }
-
-    /** Owns every AudioTrack.write. Blocking here is harmless — nothing else waits on this thread. */
-    private void startPlaybackWriter() {
-        stopPlaybackWriter();
-        playbackWriterRunning = true;
-        playbackWriterThread = new Thread(() -> {
-            long windowStart = System.currentTimeMillis();
-            int fewestQueued = Integer.MAX_VALUE;
-            while (playbackWriterRunning) {
-                byte[] pcm;
-                try {
-                    pcm = playbackQueue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-                if (pcm == null) {
-                    // Starved: there is no backlog to speak of.
-                    fewestQueued = 0;
-                    continue;
-                }
-
-                fewestQueued = Math.min(fewestQueued, playbackQueue.size());
-                long now = System.currentTimeMillis();
-                if (now - windowStart >= BACKLOG_WINDOW_MS) {
-                    if (fewestQueued >= 1) {
-                        byte[] skipped = playbackQueue.poll();
-                        if (skipped != null) {
-                            pcm = skipWithCrossfade(pcm, skipped);
-                            skippedForLatency++;
-                        }
-                    }
-                    windowStart = now;
-                    fewestQueued = Integer.MAX_VALUE;
-                }
-
-                AudioTrack track = audioTrack;
-                if (track == null) continue;
-                try {
-                    track.write(pcm, 0, pcm.length);
-                } catch (Exception e) {
-                    Log.e(TAG, "Error writing audio chunk", e);
-                }
-            }
-        }, "link-audio-playback");
-        playbackWriterThread.setPriority(Thread.MAX_PRIORITY);
-        playbackWriterThread.start();
-    }
-
-    /** Plays `current` in place of `current` followed by `skipped`: its ending is blended into the
-     *  end of `skipped`, so what comes next carries on from there without a click. */
-    byte[] skipWithCrossfade(byte[] current, byte[] skipped) {
-        int frameBytes = Math.max(1, channels) * 2;
-        int fadeFrames = Math.max(1, sampleRate * CROSSFADE_MS / 1000);
-        int fadeBytes = fadeFrames * frameBytes;
-        if (current.length < fadeBytes || skipped.length < fadeBytes) return current;
-
-        byte[] out = current.clone();
-        ByteBuffer a = ByteBuffer.wrap(current).order(ByteOrder.LITTLE_ENDIAN);
-        ByteBuffer b = ByteBuffer.wrap(skipped).order(ByteOrder.LITTLE_ENDIAN);
-        ByteBuffer o = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
-        int aStart = current.length - fadeBytes;
-        int bStart = skipped.length - fadeBytes;
-        int samples = fadeBytes / 2;
-        int perFrame = fadeBytes / fadeFrames / 2;
-        for (int i = 0; i < samples; i++) {
-            double w = (double) (i / perFrame + 1) / (fadeFrames + 1);
-            double mixed = a.getShort(aStart + i * 2) * (1.0 - w) + b.getShort(bStart + i * 2) * w;
-            o.putShort(aStart + i * 2, (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(mixed))));
-        }
-        return out;
-    }
-
-    private void stopPlaybackWriter() {
-        playbackWriterRunning = false;
-        Thread t = playbackWriterThread;
-        if (t != null) {
-            t.interrupt();
-            playbackWriterThread = null;
-        }
-        playbackQueue.clear();
-    }
-
-    private void stopPlayback() {
-        // Stop the writer first so it is not mid-write when the track is released.
-        stopPlaybackWriter();
-        if (audioTrack != null) {
-            try {
-                audioTrack.stop();
-                audioTrack.release();
-            } catch (Exception ignored) {}
-            audioTrack = null;
+        long rtt = clock.onPong(t1, t2, System.currentTimeMillis());
+        if (rtt >= 0) {
+            Log.i(TAG, "Clock offset " + clock.offsetMs() + " ms (rtt " + rtt + " ms)");
         }
     }
 }

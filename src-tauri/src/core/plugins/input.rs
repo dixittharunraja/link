@@ -19,12 +19,14 @@ mod imp {
     static CARRY: Mutex<Carry> = Mutex::new(Carry { x: 0.0, y: 0.0, scroll: 0.0 });
 
     fn send(inputs: &[INPUT]) {
+        // SAFETY: the pointer and count describe the slice exactly, and cbSize is the size of the INPUT the slice holds; SendInput only reads them.
         unsafe {
             SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
         }
     }
 
     fn mouse(flags: u32, dx: i32, dy: i32, data: i32) -> INPUT {
+        // SAFETY: INPUT is a plain C struct (a tag and a union of plain structs), for which all-zero bytes are valid.
         let mut input: INPUT = unsafe { std::mem::zeroed() };
         input.r#type = INPUT_MOUSE;
         input.Anonymous.mi = MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, time: 0, dwExtraInfo: 0 };
@@ -32,6 +34,7 @@ mod imp {
     }
 
     fn key(vk: u16, scan: u16, flags: u32) -> INPUT {
+        // SAFETY: INPUT is a plain C struct (a tag and a union of plain structs), for which all-zero bytes are valid.
         let mut input: INPUT = unsafe { std::mem::zeroed() };
         input.r#type = INPUT_KEYBOARD;
         input.Anonymous.ki = KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 };
@@ -79,6 +82,7 @@ mod imp {
     }
 
     pub fn screen_size() -> (f64, f64) {
+        // SAFETY: GetSystemMetrics takes an index and touches no memory of ours.
         unsafe { (GetSystemMetrics(SM_CXSCREEN) as f64, GetSystemMetrics(SM_CYSCREEN) as f64) }
     }
 
@@ -126,6 +130,7 @@ mod imp {
             }
             ["setpos", ..] => {
                 let (Some(x), Some(y)) = (num(1), num(2)) else { return };
+                // SAFETY: SetCursorPos takes two integers and touches no memory of ours.
                 unsafe { SetCursorPos(x as i32, y as i32) };
             }
             ["touch", state] => {

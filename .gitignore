@@ -45,3 +45,6 @@ Desktop.ini
 
 # The release script is private to the maintainer (kept on disk only; see docs/RELEASING.md)
 /scripts/upload-release.mjs
+
+# Test coverage reports (npm run test:coverage)
+/coverage/

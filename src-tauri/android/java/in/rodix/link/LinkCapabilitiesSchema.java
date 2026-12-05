@@ -7,9 +7,11 @@ public class LinkCapabilitiesSchema {
 
     // Every per-device permission key on either platform. Used to seed a new pairing's
     // permissions (see LinkDevicePermissions.initializeDeniedPermissionsForNewDevice).
+    // "notificationMirroring" is kept only so the stored file matches core/permissions.rs; nothing on
+    // this phone reads it. Notifications leave this phone only under the "notification" switch.
     public static final String[] ALL_PERMISSION_KEYS = {
         "fileaccess", "lock", "runcommand", "presenter", "flashlight", "touchpad",
-        "systemvolume", "mpris", "telephony", "notification", "notificationMirroring", "dnd", "clipboard", "remoteinput", "remotecontrol", "camera", "location"
+        "systemvolume", "mpris", "telephony", "notification", "notificationMirroring", "dnd", "clipboard", "remoteinput", "remotecontrol", "joystick", "camera", "location"
     };
 
     // Packet types this device supports.

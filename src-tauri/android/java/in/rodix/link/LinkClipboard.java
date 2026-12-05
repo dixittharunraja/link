@@ -108,6 +108,7 @@ public class LinkClipboard {
             try {
                 clipboardManager.removePrimaryClipChangedListener(clipListener);
             } catch (Exception ignored) {
+                // The listener was already removed; there is nothing left to stop.
             }
         }
 

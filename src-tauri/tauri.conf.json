@@ -6,8 +6,8 @@
   "build": {
     "frontendDist": "../dist/renderer",
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npm run dev:vite",
-    "beforeBuildCommand": "npm run build:vite"
+    "beforeDevCommand": "npx vite --host 0.0.0.0 --strictPort --port 5173",
+    "beforeBuildCommand": "npx vite build --base=./"
   },
   "app": {
     "windows": [
@@ -25,11 +25,26 @@
         "visible": false,
         "focus": true,
         "decorations": false,
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling"
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "font-src": "'self' data:",
+        "img-src": "'self' data: blob: http://127.0.0.1:*",
+        "media-src": "'self' data: blob: mediastream: http://127.0.0.1:*",
+        "connect-src": "'self' ipc: http://ipc.localhost data: blob: http://127.0.0.1:* https://api.github.com",
+        "frame-src": "https://www.openstreetmap.org",
+        "worker-src": "'self' blob:",
+        "object-src": "'none'",
+        "base-uri": "'self'",
+        "form-action": "'none'"
+      },
+      "devCsp": null,
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
@@ -51,7 +66,8 @@
     "windows": {
       "nsis": {
         "installerIcon": "icons/icon.ico",
-        "installMode": "perMachine",
+        "installMode": "both",
+        "template": "windows/installer.nsi",
         "installerHooks": "windows/installer-hooks.nsh"
       }
     },

@@ -9,7 +9,7 @@ the DirectShow camera for Windows 10 (`src-tauri/src/core/plugins/vcam.rs` choos
 DirectShow camera is removed, because both would show up under the same name.
 
 Tested with: a Media Foundation source reader (found by name, frames read through Frame Server), and Edge's
-camera capture (listed, opened at 1280x720 and 30 fps, changing frames).
+camera capture (listed, opened at 1920x1080 and 30 fps, changing frames).
 
 ## How it works
 
@@ -17,7 +17,7 @@ camera capture (listed, opened at 1280x720 and 30 fps, changing frames).
 
 - **Media source (COM server).** Windows' Frame Server (a service running as LOCAL SERVICE) loads the DLL,
   asks the class factory for the activator, and reads video from its media source: one live NV12 stream,
-  1280x720 at 30 fps. The DLL must be registered machine-wide (`regsvr32 link-vcam-mf.dll`, administrator),
+  1920x1080 at 30 fps. The DLL must be registered machine-wide (`regsvr32 link-vcam-mf.dll`, administrator),
   because the service reads the registry of the machine, not of the user.
 - **Control library for Link.** Link loads the same DLL and calls `lvcStart` (creates the camera with
   `MFCreateVirtualCamera`), `lvcSendFrameBgr` (one picture), `lvcIsConnected` (an app is using the camera)

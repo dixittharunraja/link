@@ -16,12 +16,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npx tsc --noEmit -p .
       - run: npm run lint
-      - run: npm test
+      - run: npm run lint:css
+      # Runs the whole Vitest suite once and fails if coverage drops under the floor in vite.config.mts.
+      - run: npm run test:coverage
+      # Unused files, exports and dependencies.
+      - run: npm run knip
+      # Copy-pasted code; the threshold is in .jscpd.json.
+      - run: npm run dupes
+      # Builds the UI and fails if the entry bundle is over its gzip size budget.
+      - run: npm run size
 
   rust:
     name: Rust core tests (Windows)
@@ -33,17 +41,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       # The Tauri build script needs the built UI to exist.
-      - run: npm run build:vite
+      - run: npx vite build --base=./
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-      # Unit tests for trust, permissions, pairing codes, wire parsing and the virtual camera.
-      # Tests that need the network are marked #[ignore] and do not run here.
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      # Unit tests for trust, permissions, pairing, the input channel, file-server paths, wire parsing and the
+      # virtual camera. Tests that need the network are marked #[ignore] and do not run here.
       - run: cargo test --lib --manifest-path src-tauri/Cargo.toml
 
   driver:
@@ -66,6 +77,45 @@ jobs:
       - uses: actions/checkout@v4
       - run: node scripts/build.mjs vcam
 
+  android-unit:
+    name: Android unit tests (JVM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: dtolnay/rust-toolchain@stable
+      # The Gradle project includes the Tauri Android library from the tauri crate; `tauri android build` normally
+      # writes the two files that point at it. Fetching the crate and writing them is enough for the JVM tests,
+      # which need neither the Rust library nor the UI. Linux also runs the symlink tests that Windows skips.
+      - name: Point Gradle at the Tauri Android library
+        run: |
+          cargo fetch --manifest-path src-tauri/Cargo.toml
+          TAURI_DIR=$(cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path' | xargs dirname)
+          cat > src-tauri/gen/android/tauri.settings.gradle <<EOF
+          include ':tauri-android'
+          project(':tauri-android').projectDir = new File('$TAURI_DIR/mobile/android')
+          EOF
+          cat > src-tauri/gen/android/app/tauri.build.gradle.kts <<'EOF'
+          val implementation = configurations.getByName("implementation")
+          dependencies {
+            implementation(project(":tauri-android"))
+          }
+          EOF
+      # The local tests (plain JVM and Robolectric), with coverage; the build fails if coverage drops under the floor.
+      - name: Run the unit tests
+        working-directory: src-tauri/gen/android
+        run: chmod +x gradlew && ./gradlew --no-daemon :app:createArmDebugUnitTestCoverageReport
+      - name: Check the Android coverage floor
+        run: node scripts/check-android-coverage.mjs
+      # The instrumented tests (app/src/androidTest) must at least compile; they run on a phone, see TESTING.md.
+      - name: Compile the instrumented tests
+        working-directory: src-tauri/gen/android
+        run: ./gradlew --no-daemon :app:compileArmDebugAndroidTestJavaWithJavac
+
   android:
     name: Android release build (R8)
     runs-on: ubuntu-latest
@@ -76,7 +126,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: actions/setup-java@v4
         with:

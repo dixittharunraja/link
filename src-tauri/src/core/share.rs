@@ -1,6 +1,7 @@
+use crate::error::LinkError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -72,8 +73,12 @@ struct OutFile {
     size: u64,
 }
 
-static INCOMING: LazyLock<Mutex<HashMap<String, Incoming>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-static OUTGOING: LazyLock<Mutex<HashMap<String, Outgoing>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Offers in flight, both ways, by transfer id. Owned by DeviceManager (files.shares).
+#[derive(Default)]
+pub struct Shares {
+    incoming: Mutex<HashMap<String, Incoming>>,
+    outgoing: Mutex<HashMap<String, Outgoing>>,
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -189,28 +194,28 @@ fn collect(paths: Vec<PathBuf>) -> Vec<OutFile> {
 // those hops rare at LAN speeds.
 const IO_BUFFER: usize = 512 * 1024;
 
-async fn stream_files<W: AsyncWrite + Unpin>(files: &[OutFile], out: &mut W) -> Result<(), String> {
+async fn stream_files<W: AsyncWrite + Unpin>(files: &[OutFile], out: &mut W) -> Result<(), LinkError> {
     let mut buf = vec![0u8; IO_BUFFER];
     for f in files {
         let mut file = tokio::fs::File::open(&f.path).await.map_err(|e| format!("Could not read {}: {}", f.name, e))?;
         let mut left = f.size;
         while left > 0 {
             let want = buf.len().min(left as usize);
-            let n = file.read(&mut buf[..want]).await.map_err(|e| e.to_string())?;
+            let n = file.read(&mut buf[..want]).await.map_err(LinkError::other)?;
             if n == 0 {
-                return Err(format!("{} changed while it was being sent", f.name));
+                return Err(format!("{} changed while it was being sent", f.name).into());
             }
-            out.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+            out.write_all(&buf[..n]).await.map_err(LinkError::other)?;
             left -= n as u64;
         }
     }
-    out.flush().await.map_err(|e| e.to_string())?;
-    out.shutdown().await.map_err(|e| e.to_string())
+    out.flush().await.map_err(LinkError::other)?;
+    out.shutdown().await.map_err(LinkError::other)
 }
 
 // Writes the incoming byte stream to disk as <name>.part files, renaming each when complete. Returns
 // the number of files written. A half-written file is removed on failure.
-async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<String>, u64)], dir: &Path) -> Result<usize, String> {
+async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<String>, u64)], dir: &Path) -> Result<usize, LinkError> {
     // Resolve each top-level name once so a folder's files stay together.
     let mut tops: HashMap<String, String> = HashMap::new();
     for (parts, _) in files {
@@ -229,31 +234,31 @@ async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<Str
             target.push(part);
         }
         if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+            tokio::fs::create_dir_all(parent).await.map_err(LinkError::other)?;
         }
         let mut part_path = target.as_os_str().to_owned();
         part_path.push(".part");
         let part_path = PathBuf::from(part_path);
 
-        let result: Result<(), String> = async {
-            let mut file = tokio::fs::File::create(&part_path).await.map_err(|e| e.to_string())?;
+        let result: Result<(), LinkError> = async {
+            let mut file = tokio::fs::File::create(&part_path).await.map_err(LinkError::other)?;
             let mut left = *size;
             while left > 0 {
                 let want = buf.len().min(left as usize);
-                let n = reader.read(&mut buf[..want]).await.map_err(|e| e.to_string())?;
+                let n = reader.read(&mut buf[..want]).await.map_err(LinkError::other)?;
                 if n == 0 {
-                    return Err("The connection closed before the file was complete".to_string());
+                    return Err("The connection closed before the file was complete".into());
                 }
-                file.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+                file.write_all(&buf[..n]).await.map_err(LinkError::other)?;
                 left -= n as u64;
             }
-            file.flush().await.map_err(|e| e.to_string())?;
+            file.flush().await.map_err(LinkError::other)?;
             Ok(())
         }
         .await;
         match result {
             Ok(()) => {
-                tokio::fs::rename(&part_path, &target).await.map_err(|e| e.to_string())?;
+                tokio::fs::rename(&part_path, &target).await.map_err(LinkError::other)?;
                 saved += 1;
             }
             Err(e) => {
@@ -283,43 +288,38 @@ impl DeviceManager {
     }
 
     async fn share_peer_name(&self, device_id: &str) -> String {
-        self.trust_store.read().await.get(device_id).map(|d| d.device_name.clone()).unwrap_or_else(|| "your device".to_string())
+        self.stores.trust_store.read().await.get(device_id).map(|d| d.device_name.clone()).unwrap_or_else(|| "your device".to_string())
     }
 
     fn share_allowed(&self, device_id: &str) -> bool {
-        self.permission_store.lock().is_ok_and(|p| p.check(device_id, "fileaccess"))
+        self.stores.permission_store.lock().is_ok_and(|p| p.check(device_id, "fileaccess"))
     }
 
     // One-shot TLS server that streams `files` to the peer, which must present its pinned certificate.
-    async fn serve_files(self: &Arc<Self>, device_id: &str, files: Vec<OutFile>) -> Result<(u16, oneshot::Receiver<Result<(), String>>), String> {
-        let (_, pinned) = self.peer_endpoint(device_id).await.ok_or_else(|| "Missing pinned certificate for peer".to_string())?;
-        let listener = TcpListener::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    async fn serve_files(self: &Arc<Self>, device_id: &str, files: Vec<OutFile>) -> Result<(u16, oneshot::Receiver<Result<(), LinkError>>), LinkError> {
+        let (_, pinned) = self.peer_endpoint(device_id).await.ok_or_else(|| LinkError::from("Missing pinned certificate for peer"))?;
+        let listener = TcpListener::bind("0.0.0.0:0").await.map_err(LinkError::other)?;
+        let port = listener.local_addr().map_err(LinkError::other)?.port();
         let acceptor = self.tls_acceptor();
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
+            // Concurrent handshakes with a deadline each (core/pinned_accept.rs).
             let deadline = tokio::time::Instant::now() + SERVE_TIMEOUT;
-            let mut tls = loop {
-                let Ok(Ok((stream, _))) = tokio::time::timeout_at(deadline, listener.accept()).await else {
-                    let _ = tx.send(Err("The other device never connected".to_string()));
-                    return;
-                };
-                let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await else { continue };
-                let presented = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| hex::encode(Sha256::digest(c.as_ref())));
-                if presented.as_deref() == Some(pinned.as_str()) {
-                    break tls;
-                }
+            let Some(mut tls) = crate::core::pinned_accept::accept_pinned(&listener, &acceptor, &pinned, deadline).await else {
+                let _ = tx.send(Err("The other device never connected".into()));
+                return;
             };
+            drop(listener);
             let _ = tx.send(stream_files(&files, &mut tls).await);
         });
         Ok((port, rx))
     }
 
-    async fn connect_payload(self: &Arc<Self>, device_id: &str, port: u16) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    async fn connect_payload(self: &Arc<Self>, device_id: &str, port: u16) -> Result<tokio_rustls::client::TlsStream<TcpStream>, LinkError> {
         let (host, pinned) = self.peer_endpoint(device_id).await.ok_or_else(|| "Missing host or pinned certificate for peer".to_string())?;
-        let stream = TcpStream::connect((host.as_str(), port)).await.map_err(|e| e.to_string())?;
-        let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(|e| e.to_string())?;
-        let tls = self.tls_connector().connect(server_name, stream).await.map_err(|e| e.to_string())?;
+        let stream = TcpStream::connect((host.as_str(), port)).await.map_err(LinkError::other)?;
+        let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(LinkError::other)?;
+        let tls = self.tls_connector().connect(server_name, stream).await.map_err(LinkError::other)?;
         let presented = tls
             .get_ref()
             .1
@@ -335,10 +335,10 @@ impl DeviceManager {
 
     /// Offers files or folders to a paired device and, once it accepts, streams them. Returns the
     /// transfer id right away; progress and the outcome arrive as notifications.
-    pub async fn send_files(self: &Arc<Self>, device_id: &str, paths: Vec<PathBuf>) -> Result<String, String> {
-        let files = tokio::task::spawn_blocking(move || collect(paths)).await.map_err(|e| e.to_string())?;
+    pub async fn send_files(self: &Arc<Self>, device_id: &str, paths: Vec<PathBuf>) -> Result<String, LinkError> {
+        let files = tokio::task::spawn_blocking(move || collect(paths)).await.map_err(LinkError::other)?;
         if files.is_empty() {
-            return Err("There is nothing to send".to_string());
+            return Err("There is nothing to send".into());
         }
         let total: u64 = files.iter().map(|f| f.size).sum();
         let id = uuid::Uuid::new_v4().to_string();
@@ -346,12 +346,12 @@ impl DeviceManager {
 
         let (answer_tx, answer_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
-        lock(&OUTGOING).insert(id.clone(), Outgoing { device_id: device_id.to_string(), answer: Some(answer_tx), done: Some(done_tx) });
+        lock(&self.files.shares.outgoing).insert(id.clone(), Outgoing { device_id: device_id.to_string(), answer: Some(answer_tx), done: Some(done_tx) });
 
         let listing: Vec<Value> = files.iter().map(|f| json!({ "name": f.name, "size": f.size })).collect();
         let offer = LinkPacket::new(OFFER, json!({ "transferId": id, "files": listing, "totalSize": total }));
         if let Err(e) = self.send_link_packet(device_id, offer).await {
-            lock(&OUTGOING).remove(&id);
+            lock(&self.files.shares.outgoing).remove(&id);
             return Err(e);
         }
         self.share_status(&id, device_id, "offered", &format!("Offered {} to {}", plural(files.len()), name)).await;
@@ -361,15 +361,15 @@ impl DeviceManager {
         let tid = id.clone();
         tokio::spawn(async move {
             let outcome = mgr.run_outgoing(&tid, &device_id, &name, files, total, answer_rx, done_rx).await;
-            lock(&OUTGOING).remove(&tid);
+            lock(&mgr.files.shares.outgoing).remove(&tid);
             match outcome {
                 Ok(count) => {
                     mgr.share_status(&tid, &device_id, "sent", &format!("Sent {} to {}", plural(count), name)).await;
                     mgr.share_toast("Files sent", &format!("{} copied to {}", plural(count), name)).await;
                 }
-                Err(message) => {
-                    mgr.share_status(&tid, &device_id, "failed", &message).await;
-                    mgr.share_toast("Couldn't send files", &message).await;
+                Err(err) => {
+                    mgr.share_status(&tid, &device_id, "failed", &err.message).await;
+                    mgr.share_toast("Couldn't send files", &err.message).await;
                 }
             }
         });
@@ -386,11 +386,11 @@ impl DeviceManager {
         total: u64,
         answer_rx: oneshot::Receiver<Answer>,
         done_rx: oneshot::Receiver<Done>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, LinkError> {
         let count = files.len();
         let answer = match tokio::time::timeout(ANSWER_TIMEOUT, answer_rx).await {
             Ok(Ok(answer)) => answer,
-            _ => return Err(format!("{} did not respond", name)),
+            _ => return Err(format!("{} did not respond", name).into()),
         };
         if !answer.accepted {
             return Err(match answer.reason.as_str() {
@@ -398,7 +398,8 @@ impl DeviceManager {
                 "expired" => format!("{} did not respond in time", name),
                 "invalid" => format!("{} could not read the file list", name),
                 _ => format!("{} declined the files", name),
-            });
+            }
+            .into());
         }
 
         self.share_status(id, device_id, "sending", &format!("Sending {} to {}", plural(count), name)).await;
@@ -413,8 +414,8 @@ impl DeviceManager {
         }
         match tokio::time::timeout(DONE_TIMEOUT, done_rx).await {
             Ok(Ok(done)) if done.ok => Ok(done.saved as usize),
-            Ok(Ok(done)) => Err(if done.error.is_empty() { format!("{} could not save the files", name) } else { done.error }),
-            _ => Err(format!("{} did not confirm the transfer", name)),
+            Ok(Ok(done)) => Err(if done.error.is_empty() { format!("{} could not save the files", name) } else { done.error }.into()),
+            _ => Err(format!("{} did not confirm the transfer", name).into()),
         }
     }
 
@@ -465,20 +466,19 @@ impl DeviceManager {
         let device_name = self.share_peer_name(from).await;
         let names: Vec<String> = files.iter().take(5).map(|(p, _)| p.join("/")).collect();
         let count = files.len();
-        lock(&INCOMING).insert(id.clone(), Incoming { device_id: from.to_string(), device_name: device_name.clone(), files, total, save_dir: None });
+        lock(&self.files.shares.incoming).insert(id.clone(), Incoming { device_id: from.to_string(), device_name: device_name.clone(), files, total, save_dir: None });
 
         self.share_emit(
             "share-offer",
             json!({ "transferId": id, "deviceId": from, "deviceName": device_name, "count": count, "totalSize": total, "names": names }),
         )
         .await;
-        if let Some(app) = self.app_handle().await {
-            if let Some(window) = app.get_webview_window("main") {
+        if let Some(app) = self.app_handle().await
+            && let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-        }
         self.share_toast(&format!("{} wants to send you files", device_name), &format!("{} · open Link to accept", plural(count))).await;
 
         // Refuse the offer if nobody answers, so the sender is not left waiting.
@@ -487,7 +487,7 @@ impl DeviceManager {
         tokio::spawn(async move {
             tokio::time::sleep(OFFER_TTL).await;
             let expired = {
-                let mut map = lock(&INCOMING);
+                let mut map = lock(&mgr.files.shares.incoming);
                 if map.get(&id).is_some_and(|i| i.save_dir.is_none()) {
                     map.remove(&id);
                     true
@@ -503,23 +503,23 @@ impl DeviceManager {
     }
 
     /// The user accepted an offer and picked the folder to save into.
-    pub async fn accept_share(self: &Arc<Self>, id: &str, save_dir: &str) -> Result<(), String> {
+    pub async fn accept_share(self: &Arc<Self>, id: &str, save_dir: &str) -> Result<(), LinkError> {
         let dir = PathBuf::from(save_dir);
         if !dir.is_dir() {
-            return Err("That folder does not exist".to_string());
+            return Err("That folder does not exist".into());
         }
         let device_id = {
-            let mut map = lock(&INCOMING);
+            let mut map = lock(&self.files.shares.incoming);
             let incoming = map.get_mut(id).ok_or_else(|| "This offer has expired".to_string())?;
             if incoming.save_dir.is_some() {
-                return Err("This offer was already accepted".to_string());
+                return Err("This offer was already accepted".into());
             }
             incoming.save_dir = Some(dir);
             incoming.device_id.clone()
         };
         let answer = LinkPacket::new(ANSWER, json!({ "transferId": id, "accepted": true }));
         if let Err(e) = self.send_link_packet(&device_id, answer).await {
-            lock(&INCOMING).remove(id);
+            lock(&self.files.shares.incoming).remove(id);
             return Err(e);
         }
 
@@ -528,7 +528,7 @@ impl DeviceManager {
         let id = id.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(START_TIMEOUT).await;
-            if lock(&INCOMING).remove(&id).is_some() {
+            if lock(&mgr.files.shares.incoming).remove(&id).is_some() {
                 mgr.share_status(&id, &device_id, "failed", "The sender did not start the transfer").await;
             }
         });
@@ -536,7 +536,7 @@ impl DeviceManager {
     }
 
     pub async fn reject_share(self: &Arc<Self>, id: &str) {
-        let removed = lock(&INCOMING).remove(id);
+        let removed = lock(&self.files.shares.incoming).remove(id);
         if let Some(incoming) = removed {
             let _ = self.send_link_packet(&incoming.device_id, LinkPacket::new(ANSWER, json!({ "transferId": id, "accepted": false, "reason": "declined" }))).await;
         }
@@ -546,12 +546,11 @@ impl DeviceManager {
         let Some(id) = transfer_id(&pkt) else { return };
         let accepted = pkt.body.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
         let reason = pkt.body.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let mut map = lock(&OUTGOING);
-        if let Some(out) = map.get_mut(&id).filter(|o| o.device_id == from) {
-            if let Some(tx) = out.answer.take() {
+        let mut map = lock(&self.files.shares.outgoing);
+        if let Some(out) = map.get_mut(&id).filter(|o| o.device_id == from)
+            && let Some(tx) = out.answer.take() {
                 let _ = tx.send(Answer { accepted, reason });
             }
-        }
     }
 
     pub async fn on_share_done(&self, from: &str, pkt: LinkPacket) {
@@ -561,12 +560,11 @@ impl DeviceManager {
             saved: pkt.body.get("saved").and_then(|v| v.as_u64()).unwrap_or(0),
             error: pkt.body.get("error").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         };
-        let mut map = lock(&OUTGOING);
-        if let Some(out) = map.get_mut(&id).filter(|o| o.device_id == from) {
-            if let Some(tx) = out.done.take() {
+        let mut map = lock(&self.files.shares.outgoing);
+        if let Some(out) = map.get_mut(&id).filter(|o| o.device_id == from)
+            && let Some(tx) = out.done.take() {
                 let _ = tx.send(done);
             }
-        }
     }
 
     /// The sender is ready: pull the bytes into the folder the user chose.
@@ -574,19 +572,20 @@ impl DeviceManager {
         let Some(id) = transfer_id(&pkt) else { return };
         let Some(port) = payload_port(&pkt) else { return };
         let incoming = {
-            let mut map = lock(&INCOMING);
+            let mut map = lock(&self.files.shares.incoming);
             match map.get(&id) {
                 Some(i) if i.device_id == from && i.save_dir.is_some() => map.remove(&id),
                 _ => None,
             }
         };
         let Some(Incoming { device_name, files, total, save_dir: Some(dir), .. }) = incoming else { return };
+        self.mark_session(from, std::time::Duration::from_secs(60)).await;
 
         self.share_status(&id, from, "receiving", &format!("Receiving {} from {}", plural(files.len()), device_name)).await;
         let result = async {
             let mut tls = self.connect_payload(from, port).await?;
             let saved = receive_to_disk(&mut tls, &files, &dir).await?;
-            Ok::<usize, String>(saved)
+            Ok::<usize, LinkError>(saved)
         }
         .await;
 
@@ -598,9 +597,9 @@ impl DeviceManager {
                 self.share_toast("Files received", &format!("{} saved to {}", plural(saved), dir.display())).await;
             }
             Err(error) => {
-                let _ = self.send_link_packet(from, LinkPacket::new(DONE, json!({ "transferId": id, "ok": false, "saved": 0, "error": error }))).await;
-                self.share_status(&id, from, "failed", &error).await;
-                self.share_toast("Couldn't receive files", &error).await;
+                let _ = self.send_link_packet(from, LinkPacket::new(DONE, json!({ "transferId": id, "ok": false, "saved": 0, "error": error.message }))).await;
+                self.share_status(&id, from, "failed", &error.message).await;
+                self.share_toast("Couldn't receive files", &error.message).await;
             }
         }
     }

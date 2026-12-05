@@ -50,7 +50,6 @@ public class LinkFsClient {
 
     private final String host;
     private final int port;
-    private final String pinnedFingerprint;
     private final SSLContext context;
     private Conn meta;
     private Conn bulk;
@@ -60,8 +59,8 @@ public class LinkFsClient {
         if (host == null || pinnedFingerprint == null || port <= 0) throw new IOException("Device is not reachable");
         this.host = host;
         this.port = port;
-        this.pinnedFingerprint = pinnedFingerprint;
-        this.context = LinkTransport.buildSslContext(cert, key);
+        // The handshake itself refuses any file server but the paired device's.
+        this.context = LinkPinning.context(cert, key, LinkPinning.exact(pinnedFingerprint));
     }
 
     public boolean isClosed() {
@@ -143,7 +142,9 @@ public class LinkFsClient {
                     try {
                         JSONObject json = new JSONObject(message);
                         complete(json, null);
-                    } catch (Exception ignored) { }
+                    } catch (Exception ignored) {
+                        // A reply that does not parse cannot be matched to a request; that request times out.
+                    }
                 }
 
                 @Override
@@ -157,7 +158,9 @@ public class LinkFsClient {
                         byte[] data = new byte[frame.remaining()];
                         frame.get(data);
                         complete(new JSONObject(new String(head, StandardCharsets.UTF_8)), data);
-                    } catch (Exception ignored) { }
+                    } catch (Exception ignored) {
+                        // A reply that does not parse cannot be matched to a request; that request times out.
+                    }
                 }
 
                 @Override
@@ -173,15 +176,6 @@ public class LinkFsClient {
             if (!ws.connectBlocking(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                 ws.close();
                 throw new IOException("Could not connect to the device's file server");
-            }
-            try {
-                java.security.cert.Certificate[] chain = ((SSLSocket) ws.getSocket()).getSession().getPeerCertificates();
-                if (chain.length == 0 || !pinnedFingerprint.equals(LinkTls.fingerprint((X509Certificate) chain[0]))) {
-                    throw new IOException("File server certificate does not match the paired device");
-                }
-            } catch (Exception e) {
-                ws.close();
-                throw e instanceof IOException ? (IOException) e : new IOException(e.getMessage());
             }
         }
 

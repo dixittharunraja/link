@@ -53,3 +53,40 @@ fn only_addresses_in_tailscales_range_count_as_remote() {
     assert!(!is_tailscale_addr("fd7a:115c:a1e0::1"), "only IPv4 is used");
     assert!(!is_tailscale_addr("not an address"));
 }
+
+#[cfg(windows)]
+#[test]
+fn an_old_plaintext_key_is_sealed_on_first_start_and_the_identity_stays_the_same() {
+    use crate::core::identity::load_or_create_identity;
+    let dir = super::helpers::TempDir::new("identity-seal");
+    // A fresh identity is written sealed: no plaintext key on disk.
+    let first = load_or_create_identity(dir.path()).unwrap();
+    assert!(dir.path().join("key.dpapi").exists());
+    assert!(!dir.path().join("key.pem").exists(), "no plaintext key");
+    let sealed = std::fs::read(dir.path().join("key.dpapi")).unwrap();
+    assert!(!String::from_utf8_lossy(&sealed).contains("PRIVATE KEY"));
+
+    // An older version left key.pem: it is sealed, removed, and the same key and fingerprint come back.
+    std::fs::remove_file(dir.path().join("key.dpapi")).unwrap();
+    std::fs::write(dir.path().join("key.pem"), &first.key_pem).unwrap();
+    let migrated = load_or_create_identity(dir.path()).unwrap();
+    assert_eq!(migrated.key_pem, first.key_pem);
+    assert_eq!(migrated.fingerprint, first.fingerprint);
+    assert!(dir.path().join("key.dpapi").exists());
+    assert!(!dir.path().join("key.pem").exists());
+    // And it keeps loading from the sealed copy.
+    assert_eq!(load_or_create_identity(dir.path()).unwrap().fingerprint, first.fingerprint);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_sealed_key_opens_only_with_its_own_entropy_and_bytes() {
+    use crate::core::identity::key_seal::{open, seal};
+    let sealed = seal(b"secret key").unwrap();
+    assert_eq!(open(&sealed).as_deref(), Some(&b"secret key"[..]));
+    let mut tampered = sealed.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert_eq!(open(&tampered), None);
+    assert_eq!(open(b"not a dpapi blob"), None);
+}

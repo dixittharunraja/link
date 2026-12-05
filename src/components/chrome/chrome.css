@@ -1,0 +1,112 @@
+/* App chrome: the desktop title bar, the phone/TV top bar, the logo, setting toggles and pull-to-refresh.
+   Classes are prefixed chr-. Where an element also carries an index.css class that sets the same property,
+   the rule pairs both classes so it still wins (these values used to be inline styles). */
+
+/* Desktop title bar: the bar drags the window; its button groups opt out in index.css. */
+.chr-titlebar {
+  -webkit-app-region: drag;
+}
+
+.chr-titlebar-spacer {
+  flex: 1;
+  height: 100%;
+}
+
+/* Phone and TV top bar */
+.chr-brand-group {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.chr-brand {
+  margin: 0;
+  padding: 0 0 0 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chr-topbar-spacer {
+  flex: 1;
+  min-width: 8px;
+}
+
+/* The device card may shrink (its name truncates) before the logo does. */
+.topbar-device-card.chr-topbar-device {
+  flex-shrink: 1;
+  min-width: 0;
+  margin-left: auto;
+}
+
+/* Logo */
+.chr-logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.chr-logo-mark {
+  flex-shrink: 0;
+}
+
+/* A setting row with a switch (ToggleRow) */
+.chr-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chr-toggle-text {
+  min-width: 0;
+}
+
+.chr-toggle-title {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.chr-toggle-desc {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.switch-container.chr-toggle-switch {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+/* Pull-to-refresh: the offset and fade follow the finger, so those stay inline. */
+.pull-refresh-indicator.chr-pull {
+  top: max(14px, var(--inset-top));
+}
+
+/* Slides back (or into its refreshing spot) smoothly once the finger lets go; follows the finger exactly
+   while pulling. */
+.pull-refresh-indicator.chr-pull-animated {
+  transition: transform 0.2s ease, opacity 0.2s ease;
+}
+
+.chr-pull-ring {
+  transition: transform 0.05s linear;
+}
+
+.chr-pull-track {
+  stroke: var(--surface-muted);
+}
+
+.chr-pull-arc {
+  stroke: var(--accent-color);
+}
+
+/* Letting go now refreshes: the tile takes the soft blue. */
+.pull-refresh-indicator.chr-pull-ready {
+  background: var(--accent-soft);
+}
+
+/* Spins while the refresh runs: bounded (the refresh gives up after 8 s), never an endless animation. */
+.chr-pull-ring-spinning {
+  animation: spin 0.8s linear 12;
+}

@@ -1,0 +1,9 @@
+{
+  "name": "link-rendezvous",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/verify.test.mjs",
+    "deploy": "npx wrangler deploy"
+  }
+}

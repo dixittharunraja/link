@@ -1,6 +1,8 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useId } from 'react';
 import { DeviceIcon } from './DeviceIcon';
-import { pushBackHandler } from '../utils/backNav';
+import { useEscapeAndBack } from '../hooks/useEscapeAndBack';
+import { t } from '../i18n';
+import './select/customSelect.css';
 
 interface SelectOption {
   value: string;
@@ -19,117 +21,125 @@ interface CustomSelectProps {
   className?: string;
   style?: React.CSSProperties;
   dropdownStyle?: React.CSSProperties;
+  /** What the select chooses, for screen readers ("Device", "Microphone"). */
+  ariaLabel?: string;
 }
 
+/** An option's own icon, else its device's icon, else nothing. Its colour follows the selection (CSS). */
+const OptionIcon: React.FC<{ option?: SelectOption }> = ({ option }) => {
+  if (option?.icon) return <>{option.icon}</>;
+  if (option?.deviceType) return <DeviceIcon deviceType={option.deviceType} size={15} className="sel-icon" />;
+  return null;
+};
+
+/**
+ * A dropdown that can show device icons. It follows the listbox pattern: the button says it opens a list
+ * and whether it is open; the options are role="option" with aria-selected; arrow keys, Home/End, Enter
+ * and Space work, Escape (or Back) closes and returns focus to the button. On a TV, tvNav moves focus
+ * inside the list (it is a data-tv-layer) and clicks the focused option; those keys arrive already
+ * handled, so the handlers here step aside.
+ */
 export const CustomSelect: React.FC<CustomSelectProps> = ({
   value,
   onChange,
   options,
-  placeholder = 'Select option...',
+  placeholder = t('common.selectPlaceholder'),
   disabled = false,
   className = '',
   style,
   dropdownStyle,
+  ariaLabel,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const listId = useId();
 
   const selectedOption = options.find((o) => o.value === value);
 
-  useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsOpen(false);
-      }
-    };
+  const close = (refocus: boolean) => {
+    setIsOpen(false);
+    if (refocus) triggerRef.current?.focus();
+  };
 
-    let popBack: (() => void) | undefined;
-    if (isOpen) {
-      // The remote's Back closes the list instead of leaving the screen.
-      popBack = pushBackHandler(() => {
-        setIsOpen(false);
-        return true;
-      });
-      document.addEventListener('mousedown', handleClickOutside);
-      document.addEventListener('keydown', handleKeyDown);
-    }
-    return () => {
-      popBack?.();
-      document.removeEventListener('mousedown', handleClickOutside);
-      document.removeEventListener('keydown', handleKeyDown);
+  // Escape and the remote's Back close the list instead of leaving the screen.
+  useEscapeAndBack(() => close(true), isOpen);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) setIsOpen(false);
     };
+    document.addEventListener('mousedown', handleClickOutside);
+    // Focus starts on the chosen option, so the arrow keys move from there.
+    const list = listRef.current;
+    const start = list?.querySelector<HTMLElement>('[aria-selected="true"]') ?? list?.querySelector<HTMLElement>('[role="option"]');
+    start?.focus({ preventScroll: false });
+    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, [isOpen]);
 
-  return (
-    <div
-      ref={containerRef}
-      className={`custom-select-container ${className}`}
-      style={{
-        position: 'relative',
-        display: 'inline-block',
-        minWidth: '180px',
-        userSelect: 'none',
-        ...style,
-      }}
-    >
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => !disabled && setIsOpen(!isOpen)}
-        style={{
-          width: '100%',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '10px',
-          padding: '8px 14px',
-          borderRadius: '9px',
-          background: 'var(--card-bg, rgba(16, 16, 22, 0.85))',
-          backdropFilter: 'blur(12px)',
-          border: isOpen
-            ? '1px solid var(--accent-color, #009bd5)'
-            : '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          boxShadow: isOpen
-            ? '0 0 0 3px rgba(0, 155, 213, 0.15), 0 4px 12px rgba(0,0,0,0.3)'
-            : '0 2px 6px rgba(0, 0, 0, 0.2)',
-          color: 'var(--text-color, #f8fafc)',
-          fontSize: '13px',
-          fontWeight: 500,
-          cursor: disabled ? 'not-allowed' : 'pointer',
-          transition: 'all 0.18s cubic-bezier(0.16, 1, 0.3, 1)',
-          opacity: disabled ? 0.6 : 1,
-          outline: 'none',
-        }}
-        onMouseEnter={(e) => {
-          if (!isOpen && !disabled) {
-            e.currentTarget.style.borderColor = 'var(--border-hover, rgba(0, 155, 213, 0.35))';
-            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.04)';
-          }
-        }}
-        onMouseLeave={(e) => {
-          if (!isOpen && !disabled) {
-            e.currentTarget.style.borderColor = 'var(--border-color, rgba(255, 255, 255, 0.08))';
-            e.currentTarget.style.background = 'var(--card-bg, rgba(16, 16, 22, 0.85))';
-          }
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '9px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-          {selectedOption?.icon ? (
-            selectedOption.icon
-          ) : selectedOption?.deviceType ? (
-            <DeviceIcon deviceType={selectedOption.deviceType} size={15} style={{ color: 'var(--accent-color, #009bd5)', flexShrink: 0 }} />
-          ) : null}
-          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {selectedOption ? selectedOption.label : placeholder}
-          </span>
-        </div>
+  const choose = (next: string) => {
+    onChange(next);
+    close(true);
+  };
 
+  const onTriggerKeyDown = (e: React.KeyboardEvent) => {
+    if (e.defaultPrevented || disabled) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      setIsOpen(true);
+    }
+  };
+
+  const onListKeyDown = (e: React.KeyboardEvent) => {
+    if (e.defaultPrevented) return;
+    const items = Array.from(listRef.current?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    let next = -1;
+    if (e.key === 'ArrowDown') next = Math.min(items.length - 1, index + 1);
+    else if (e.key === 'ArrowUp') next = Math.max(0, index - 1);
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = items.length - 1;
+    else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const opt = options[index];
+      if (opt) choose(opt.value);
+      return;
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      close(true);
+      return;
+    }
+    if (next >= 0) {
+      e.preventDefault();
+      items[next]?.focus();
+    }
+  };
+
+  return (
+    <div ref={containerRef} className={`sel-root custom-select-container ${className}`} style={style}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={isOpen ? 'sel-trigger sel-open' : 'sel-trigger'}
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? listId : undefined}
+        aria-label={ariaLabel ? `${ariaLabel}: ${selectedOption ? selectedOption.label : placeholder}` : undefined}
+        title={selectedOption?.label}
+        onClick={() => !disabled && setIsOpen(!isOpen)}
+        onKeyDown={onTriggerKeyDown}
+      >
+        <span className="sel-value">
+          <OptionIcon option={selectedOption} />
+          <span className="truncate">{selectedOption ? selectedOption.label : placeholder}</span>
+        </span>
         <svg
+          aria-hidden="true"
+          focusable="false"
+          className="sel-chevron"
           width="12"
           height="12"
           viewBox="0 0 24 24"
@@ -138,12 +148,6 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
           strokeWidth="2.5"
           strokeLinecap="round"
           strokeLinejoin="round"
-          style={{
-            transform: isOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-            transition: 'transform 0.2s ease',
-            color: 'var(--text-muted, #64748b)',
-            flexShrink: 0,
-          }}
         >
           <polyline points="6 9 12 15 18 9" />
         </svg>
@@ -151,25 +155,13 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
 
       {isOpen && (
         <div
-          style={{
-            position: 'absolute',
-            top: 'calc(100% + 6px)',
-            right: 0,
-            minWidth: '100%',
-            background: 'var(--dropdown-bg, #101015)',
-            backgroundColor: '#101015',
-            backdropFilter: 'blur(20px)',
-            border: '1px solid rgba(255, 255, 255, 0.1)',
-            borderRadius: '10px',
-            boxShadow: '0 16px 36px rgba(0, 0, 0, 0.75), 0 4px 12px rgba(0, 0, 0, 0.4)',
-            zIndex: 9999,
-            maxHeight: '260px',
-            overflowY: 'auto',
-            padding: '5px',
-            animation: 'fadeInScale 0.15s ease-out forwards',
-            ...dropdownStyle,
-          }}
-          className="custom-scrollbar"
+          ref={listRef}
+          id={listId}
+          role="listbox"
+          aria-label={ariaLabel}
+          onKeyDown={onListKeyDown}
+          style={dropdownStyle}
+          className="sel-list custom-scrollbar"
           data-tv-layer
         >
           {options.map((opt) => {
@@ -177,67 +169,27 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
             return (
               <div
                 key={opt.value}
+                role="option"
+                className="sel-option"
+                // Every option stays focusable: tvNav treats tabindex="-1" as disabled, so a roving tabindex would
+                // hide the other options from the D-pad. Tab closes the list instead.
                 tabIndex={0}
                 aria-selected={isSelected}
-                onClick={() => {
-                  onChange(opt.value);
-                  setIsOpen(false);
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '10px',
-                  padding: '9px 12px',
-                  borderRadius: '7px',
-                  fontSize: '13px',
-                  fontWeight: isSelected ? 600 : 400,
-                  cursor: 'pointer',
-                  color: isSelected ? 'var(--accent-color, #009bd5)' : 'var(--text-color, #f8fafc)',
-                  background: isSelected ? 'rgba(0, 155, 213, 0.12)' : 'transparent',
-                  transition: 'all 0.12s ease',
-                  margin: '1px 0',
-                }}
-                onMouseEnter={(e) => {
-                  if (!isSelected) {
-                    e.currentTarget.style.background = 'rgba(255, 255, 255, 0.07)';
-                    e.currentTarget.style.color = '#ffffff';
-                  }
-                }}
-                onMouseLeave={(e) => {
-                  if (!isSelected) {
-                    e.currentTarget.style.background = 'transparent';
-                    e.currentTarget.style.color = 'var(--text-color, #f8fafc)';
-                  }
-                }}
+                title={opt.label}
+                onClick={() => choose(opt.value)}
               >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '9px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {opt.icon ? (
-                    opt.icon
-                  ) : opt.deviceType ? (
-                    <DeviceIcon
-                      deviceType={opt.deviceType}
-                      size={15}
-                      style={{
-                        color: isSelected ? 'var(--accent-color, #009bd5)' : 'var(--text-muted, #64748b)',
-                        flexShrink: 0,
-                      }}
-                    />
-                  ) : null}
-                  <div style={{ display: 'flex', flexDirection: 'column' }}>
-                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {opt.label}
-                    </span>
-                    {opt.sublabel && (
-                      <span style={{ fontSize: '11px', color: 'var(--text-muted, #64748b)' }}>
-                        {opt.sublabel}
-                      </span>
-                    )}
+                <div className="sel-value">
+                  <OptionIcon option={opt} />
+                  <div className="sel-option-text">
+                    <span className="truncate">{opt.label}</span>
+                    {opt.sublabel && <span className="truncate sel-sublabel">{opt.sublabel}</span>}
                   </div>
                 </div>
-
                 {isSelected && (
                   <svg
+                    aria-hidden="true"
+                    focusable="false"
+                    className="sel-check"
                     width="14"
                     height="14"
                     viewBox="0 0 24 24"
@@ -246,7 +198,6 @@ export const CustomSelect: React.FC<CustomSelectProps> = ({
                     strokeWidth="3"
                     strokeLinecap="round"
                     strokeLinejoin="round"
-                    style={{ flexShrink: 0 }}
                   >
                     <polyline points="20 6 9 17 4 12" />
                   </svg>

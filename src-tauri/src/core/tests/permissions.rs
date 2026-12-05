@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::helpers::TempDir;
-use crate::core::permissions::{PermissionStore, ALL_PERMISSION_KEYS, IMPLEMENTED_KEYS, UNGATED_KEYS};
+use crate::core::permissions::{PairRoute, PermissionStore, ALL_PERMISSION_KEYS, IMPLEMENTED_KEYS, RECOMMENDED_KEYS, UNGATED_KEYS};
 
 const PHONE: &str = "phone-0123456789abcdef0123456789ab";
 
@@ -32,38 +32,58 @@ fn simple_controls_are_always_allowed() {
 }
 
 #[test]
-fn a_new_pairing_starts_with_every_switch_on_and_that_survives_a_restart() {
+fn a_device_paired_here_starts_with_the_recommended_set_and_its_setup_step_due() {
     let dir = TempDir::new("perm-defaults");
     let mut store = PermissionStore::load(dir.path());
-    store.init_defaults(PHONE);
+    store.init_defaults(PHONE, PairRoute::Here);
     for key in ALL_PERMISSION_KEYS {
-        assert!(store.check(PHONE, key), "{key} should start on");
+        let expected = UNGATED_KEYS.contains(key) || RECOMMENDED_KEYS.contains(key);
+        assert_eq!(store.check(PHONE, key), expected, "{key}");
     }
+    for powerful in ["fileaccess", "runcommand", "remoteinput", "remotecontrol"] {
+        assert!(!store.check(PHONE, powerful), "{powerful} stays off until the user turns it on");
+    }
+    assert_eq!(store.setup_pending(), vec![PHONE.to_string()]);
     drop(store);
 
     let reloaded = PermissionStore::load(dir.path());
-    for key in ALL_PERMISSION_KEYS {
-        assert!(reloaded.check(PHONE, key), "{key} should still be on after reloading");
-    }
+    assert!(reloaded.check(PHONE, "clipboard") && !reloaded.check(PHONE, "fileaccess"), "saved");
+    assert!(reloaded.is_setup_pending(PHONE), "the setup step is still due after a restart");
 }
 
 #[test]
-fn a_permission_added_later_starts_on_for_devices_paired_before_it_and_keeps_a_choice() {
+fn a_device_introduced_by_the_pool_gets_nothing_behind_a_switch_until_set_up() {
+    let dir = TempDir::new("perm-pool");
+    let mut store = PermissionStore::load(dir.path());
+    store.init_defaults(PHONE, PairRoute::Pool);
+    for key in ALL_PERMISSION_KEYS {
+        assert_eq!(store.check(PHONE, key), UNGATED_KEYS.contains(key), "{key}");
+    }
+    assert!(store.is_setup_pending(PHONE));
+    store.complete_setup(PHONE);
+    assert!(!store.is_setup_pending(PHONE));
+    assert!(!PermissionStore::load(dir.path()).is_setup_pending(PHONE), "answering the step is saved");
+}
+
+#[test]
+fn a_permission_added_later_starts_off_and_keeps_a_choice() {
     let dir = TempDir::new("perm-fill");
     let mut store = PermissionStore::load(dir.path());
     // Paired by an older version: no "location" key, and clipboard switched off by the user.
-    store.replace(json!({ PHONE: { "clipboard": false } }));
+    store.replace(json!({ PHONE: { "clipboard": false, "flashlight": true } }));
     store.fill_missing(PHONE);
-    assert!(store.check(PHONE, "location"), "a new key starts on");
+    assert!(!store.check(PHONE, "location"), "a new switch starts off until the user turns it on");
+    assert!(!store.check(PHONE, "runcommand"));
     assert!(!store.check(PHONE, "clipboard"), "the user's choice is kept");
-    assert!(PermissionStore::load(dir.path()).check(PHONE, "location"), "the filled value is saved");
+    assert_eq!(store.all()[PHONE]["dnd"], json!(true), "a simple control starts on");
+    assert_eq!(PermissionStore::load(dir.path()).all()[PHONE]["location"], json!(false), "the filled value is saved");
 }
 
 #[test]
 fn turning_a_switch_off_blocks_that_feature_only() {
     let dir = TempDir::new("perm-revoke");
     let mut store = PermissionStore::load(dir.path());
-    store.init_defaults(PHONE);
+    store.init_defaults(PHONE, PairRoute::Here);
 
     let mut all = store.all();
     all[PHONE]["fileaccess"] = json!(false);
@@ -90,7 +110,7 @@ fn a_simple_control_cannot_be_switched_off_by_a_stored_value() {
 fn forgetting_a_device_removes_all_of_its_grants() {
     let dir = TempDir::new("perm-delete");
     let mut store = PermissionStore::load(dir.path());
-    store.init_defaults(PHONE);
+    store.init_defaults(PHONE, PairRoute::Here);
     store.delete(PHONE);
     for key in gated_keys() {
         assert!(!store.check(PHONE, key), "{key} must be gone after forgetting the device");
@@ -102,13 +122,14 @@ fn forgetting_a_device_removes_all_of_its_grants() {
 fn effective_lists_only_features_this_pc_implements() {
     let dir = TempDir::new("perm-effective");
     let mut store = PermissionStore::load(dir.path());
-    store.init_defaults(PHONE);
+    store.init_defaults(PHONE, PairRoute::Here);
     let effective = store.effective(PHONE);
     for key in &effective {
         assert!(IMPLEMENTED_KEYS.contains(&key.as_str()), "{key} is advertised but not implemented");
     }
-    // With every switch on, every implemented feature is offered.
-    assert_eq!(effective.len(), IMPLEMENTED_KEYS.len());
+    // A device paired here gets the implemented features that are simple controls or in the Recommended set.
+    let expected = IMPLEMENTED_KEYS.iter().filter(|k| UNGATED_KEYS.contains(k) || RECOMMENDED_KEYS.contains(k)).count();
+    assert_eq!(effective.len(), expected);
 }
 
 #[test]
@@ -118,4 +139,21 @@ fn a_corrupt_permissions_file_denies_rather_than_crashes() {
     let store = PermissionStore::load(dir.path());
     assert!(!store.check(PHONE, "fileaccess"));
     assert!(store.check(PHONE, "lock"), "always-allowed controls still work");
+}
+
+#[test]
+fn devices_stored_before_the_setup_step_keep_their_access_once() {
+    let dir = TempDir::new("perm-carry-over");
+    // The old rule: a key with no value was on. This device had only clipboard switched off.
+    std::fs::write(dir.path().join("device-permissions.json"), json!({ PHONE: { "clipboard": false } }).to_string()).unwrap();
+    let store = PermissionStore::load(dir.path());
+    assert!(!store.check(PHONE, "clipboard"), "an explicit off is kept");
+    assert!(store.check(PHONE, "fileaccess"), "what was on by omission is written out as on");
+    assert!(!store.is_setup_pending(PHONE));
+
+    // Only once: after that, a key with no value stays off across restarts.
+    drop(store);
+    std::fs::write(dir.path().join("device-permissions.json"), json!({ "tv-1": {} }).to_string()).unwrap();
+    let store = PermissionStore::load(dir.path());
+    assert!(!store.check("tv-1", "fileaccess"));
 }

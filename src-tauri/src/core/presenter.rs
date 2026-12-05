@@ -127,7 +127,7 @@ mod native {
         // two of them either side of its edge.
         let sigma = GLOW_BLUR * scale / 2.0;
         let mut pixels = vec![0u8; size * size * 4];
-        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = ((i % size) as f32 + 0.5 - centre, (i / size) as f32 + 0.5 - centre);
             let distance = (x * x + y * y).sqrt();
             let core = 0.85 * (radius + 0.5 - distance).clamp(0.0, 1.0);
@@ -142,6 +142,7 @@ mod native {
 
     /// Makes the hidden dot window and gives it its picture; its handle, or None.
     fn create() -> Option<(HWND, i32)> {
+        // SAFETY: the class name and window title buffers outlive the calls that use them; the window is created and used only on this thread.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             let class_name: Vec<u16> = "LinkPresenterDot\0".encode_utf16().collect();
@@ -223,10 +224,12 @@ mod native {
         while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
             match message.message {
                 WM_WAKE => take(&commands, window, size, &mut position),
+                // SAFETY: the timer and window are the dot's own, on the thread that created them.
                 WM_TIMER if message.wParam == HIDE_TIMER => unsafe {
                     KillTimer(window, HIDE_TIMER);
                     ShowWindow(window, SW_HIDE);
                 },
+                // SAFETY: message is the one GetMessageW just filled in on this thread.
                 _ => unsafe {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -248,6 +251,7 @@ mod native {
         if !any {
             return;
         }
+        // SAFETY: the window is the dot's own, used only on this thread, which created it.
         unsafe {
             if stop {
                 // Presentation ended: hide the dot and forget its position.
@@ -283,22 +287,26 @@ mod native {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let window = dot.window.load(Ordering::SeqCst) as HWND;
         assert!(!window.is_null(), "no window");
+        // SAFETY: GetWindowRect writes only into the RECT given, which lives across the call.
         let rect = |w| unsafe {
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(w, &mut r);
             r
         };
+        // SAFETY: IsWindowVisible only reads the state of a window handle.
         assert!(unsafe { IsWindowVisible(window) } != 0, "the dot did not show");
         let centre = rect(window);
         dot.send(Command::Move(0.1, 0.0));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(rect(window).left > centre.left, "the dot did not move right");
         std::thread::sleep(std::time::Duration::from_millis(700));
+        // SAFETY: IsWindowVisible only reads the state of a window handle.
         assert!(unsafe { IsWindowVisible(window) } == 0, "the dot did not hide after the last move");
         dot.send(Command::Move(0.0, 0.0));
         std::thread::sleep(std::time::Duration::from_millis(100));
         dot.send(Command::Stop);
         std::thread::sleep(std::time::Duration::from_millis(100));
+        // SAFETY: IsWindowVisible only reads the state of a window handle.
         assert!(unsafe { IsWindowVisible(window) } == 0, "stop did not hide the dot");
         // After a stop the dot starts again from the middle.
         dot.send(Command::Move(0.0, 0.0));

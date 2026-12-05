@@ -35,6 +35,10 @@ public class LinkPairingWindow {
     private long openUntil = 0;
     private String token;
     private long tokenExpires = 0;
+    // The token the last refresh replaced, until it expires: a guest that scanned the code just before it
+    // redrew is still on its way. Only admitReusable honours it.
+    private String previous;
+    private long previousExpires = 0;
     private String lastUsed;
 
     /** Opens the window and returns a fresh token for the QR. */
@@ -51,6 +55,7 @@ public class LinkPairingWindow {
     public synchronized void close() {
         openUntil = 0;
         token = null;
+        previous = null;
     }
 
     public synchronized boolean isOpen(long now) {
@@ -58,12 +63,22 @@ public class LinkPairingWindow {
     }
 
     private String mint(long now) {
+        previous = token;
+        previousExpires = tokenExpires;
         token = UUID.randomUUID().toString().replace("-", "");
         tokenExpires = now + TOKEN_LIFETIME_MS;
         return token;
     }
 
-    /** Judges a pair request; visible is the Device Visibility setting. A valid token is used up by this call. */
+    /** The token the QR should show now; null while closed. */
+    public synchronized String currentToken(long now) {
+        return isOpen(now) && token != null && now < tokenExpires ? token : null;
+    }
+
+    /**
+     * Judges a pair request; visible is the Device Visibility setting. A valid token is used up by this call
+     * and a new one takes its place at once, so the next device can scan the redrawn QR straight away.
+     */
     public synchronized Admission admit(String presented, boolean visible, long now) {
         if (presented == null || presented.isEmpty()) return visible ? Admission.MANUAL : Admission.CLOSED;
         // A token only exists while the QR is on screen.
@@ -71,8 +86,22 @@ public class LinkPairingWindow {
         if (token != null && token.equals(presented) && now < tokenExpires) {
             lastUsed = token;
             token = null;
+            mint(now);
             return Admission.QR;
         }
         return presented.equals(lastUsed) ? Admission.CONFLICT : Admission.BAD_TOKEN;
+    }
+
+    /**
+     * Judges a guest of a tool's QR. Unlike pairing, one code on screen serves every device that scans it
+     * (several phones joining one session), so a valid token is not used up; the token the code showed
+     * before its last redraw still works until it expires. The host's Accept button stays the gate.
+     */
+    public synchronized Admission admitReusable(String presented, long now) {
+        if (presented == null || presented.isEmpty()) return Admission.MANUAL;
+        if (!isOpen(now)) return Admission.CLOSED;
+        boolean current = token != null && token.equals(presented) && now < tokenExpires;
+        boolean earlier = previous != null && previous.equals(presented) && now < previousExpires;
+        return current || earlier ? Admission.QR : Admission.BAD_TOKEN;
     }
 }

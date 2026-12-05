@@ -34,7 +34,9 @@ public class LinkPermissionGuards {
             if (devPerms != null && devPerms.has(permKey)) {
                 return devPerms.optBoolean(permKey, true);
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // Unreadable permissions: fall through to the default below.
+        }
         return true;
     }
 

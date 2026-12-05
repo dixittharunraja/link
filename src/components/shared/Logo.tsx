@@ -1,4 +1,6 @@
 import React from 'react';
+import { t } from '../../i18n';
+import '../chrome/chrome.css';
 
 interface LogoProps {
   size?: number;
@@ -20,14 +22,16 @@ const Logo: React.FC<LogoProps> = ({
   const viewBox = withBackground ? "0 0 512 512" : "70 90 372 332";
 
   return (
-    <div className={`flex items-center gap-2 ${className}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+    <div className={`chr-logo ${className}`}>
       <svg
         width={svgWidth}
         height={svgHeight}
         viewBox={viewBox}
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
-        style={{ flexShrink: 0 }}
+        className="chr-logo-mark"
+        // With the word beside it the mark is decoration; alone it is the app's name.
+        {...(showText ? { 'aria-hidden': true } : { role: 'img', 'aria-label': t('common.appName') })}
       >
         <defs>
           <linearGradient id="linkLogoBgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
@@ -100,11 +104,7 @@ const Logo: React.FC<LogoProps> = ({
       </svg>
 
       {showText && (
-        <span
-          className={`brand-title ${textClassName}`}
-        >
-          Link
-        </span>
+        <span className={`brand-title ${textClassName}`}>{t('common.appName')}</span>
       )}
     </div>
   );

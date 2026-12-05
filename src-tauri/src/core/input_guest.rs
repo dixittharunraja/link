@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
@@ -8,9 +9,9 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::core::guest::{close_with, connect_guest_client, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_UNKNOWN_JOIN};
-use crate::core::host::{place_on_monitor, remote_control_lines};
-use crate::core::plugins::input;
+use crate::core::guest::{close_with, connect_guest_client, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_REJECTED, CLOSE_UNKNOWN_JOIN};
+use crate::core::handlers::{place_on_monitor, remote_control_lines};
+
 use crate::core::rtc_share;
 use crate::core::transport::DeviceManager;
 
@@ -39,11 +40,24 @@ const SHARE_SETTLE: Duration = Duration::from_secs(8);
 const GUEST_IDLE: Duration = Duration::from_secs(45);
 const GUEST_PING: Duration = Duration::from_secs(15);
 
+/// A paired device's switch that a guest mode needs (it joins without the PIN, so its own permissions
+/// decide instead).
+fn mode_permission(mode: &str) -> &'static str {
+    match mode {
+        "presenter" => "presenter",
+        "remotecontrol" | "extendscreen" => "remotecontrol",
+        _ => "remoteinput",
+    }
+}
+
+
 struct InputGuest {
     id: String,
     name: String,
     mode: &'static str,
     token: String,
+    // Set when a paired device joined as a guest: its own switches then apply on top of the mode.
+    device_id: Option<String>,
     kick: mpsc::Sender<&'static str>,
 }
 
@@ -127,9 +141,18 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
     };
     // Extending is remote control of an extra screen made for this guest, so it shares that path.
     let streams = matches!(mode, "remotecontrol" | "extendscreen");
-    let paired = manager.paired_name_for_cert(&guest.peer_cert).await;
+    // A paired device is let in without the PIN, but only while its own switch for the mode is on; the
+    // same switch is checked again on every input it sends, so switching it off takes effect at once.
+    let paired = manager.paired_device_for_cert(&guest.peer_cert).await;
+    let paired_id = paired.as_ref().map(|(id, _)| id.clone());
+    let permission = mode_permission(mode);
+    if let Some(id) = &paired_id
+        && !manager.allowed(id, permission) {
+            return close_with(&mut guest.ws, CLOSE_REJECTED, "not allowed: this permission is off on the PC").await;
+        }
+    let still_allowed = || paired_id.as_deref().is_none_or(|id| manager.allowed(id, permission));
     let name = paired
-        .clone()
+        .map(|(_, name)| name)
         .or_else(|| first["deviceName"].as_str().map(str::to_string))
         .unwrap_or_else(|| match mode {
             "presenter" => "Presenter".into(),
@@ -140,12 +163,9 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
 
     // One controller at a time: a paired phone is keyed by its device id so it cannot hold the slot
     // twice (over UDP and as a guest); an unpaired one by its address.
-    let key = match manager.paired_device_at(&guest.remote_ip).await {
-        Some(device_id) if paired.is_some() => device_id,
-        _ => format!("guest:{}", guest.remote_ip),
-    };
+    let key = paired_id.clone().unwrap_or_else(|| format!("guest:{}", guest.remote_ip));
 
-    if paired.is_none() {
+    if paired_id.is_none() {
         let conn_id = uuid::Uuid::new_v4().to_string();
         if manager.confirm_guest(&mut guest, &conn_id, Some(name.clone()), "input-guest-pin-pending", vec![json!(mode)]).await != Decision::Accept {
             return;
@@ -160,13 +180,14 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
     let (kick_tx, mut kick_rx) = mpsc::channel::<&'static str>(1);
     let id = uuid::Uuid::new_v4().to_string();
     let token = crate::core::input_relay::new_input_token();
-    manager.input_guests.with(|guests| {
+    manager.features.input_guests.with(|guests| {
         // Only this address's own earlier connection can still be here; it is superseded.
         if let Some(old) = guests.remove(&guest.remote_ip) {
             let _ = old.kick.try_send("replaced by new connection");
         }
-        guests.insert(guest.remote_ip.clone(), InputGuest { id: id.clone(), name: name.clone(), mode, token: token.clone(), kick: kick_tx });
+        guests.insert(guest.remote_ip.clone(), InputGuest { id: id.clone(), name: name.clone(), mode, token: token.clone(), device_id: paired_id.clone(), kick: kick_tx });
     });
+    manager.net.input_relay.input_tokens_changed();
     send_json(&mut guest.ws, json!({ "type": "admitted", "mode": mode, "hostDeviceType": "desktop", "inputToken": token })).await;
     manager.emit_event("input-guest-roster-changed", Value::Null).await;
 
@@ -197,11 +218,17 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
                                 Some(screen) => tokio::task::spawn_blocking(move || rtc_share::second_screen(screen)).await.ok().flatten(),
                                 None => None,
                             };
+                            if !still_allowed() {
+                                continue;
+                            }
                             for line in remote_control_lines(body) {
-                                input::run_line(&place_on_monitor(line, monitor));
+                                manager.effects().input(&place_on_monitor(line, monitor));
                             }
                         }
                         Some("link.remotecontrol.signal") => match body["type"].as_str() {
+                            Some("request") if !still_allowed() => {
+                                let _ = signal_tx.send(json!({ "type": "denied" }));
+                            }
                             Some("request") if mode == "extendscreen" => {
                                 if extended.is_none() {
                                     extended = manager.claim_guest_screen(&key).await;
@@ -234,8 +261,8 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
                     log::info!("Input guest {} idle for {:?}; dropping it", guest.remote_ip, GUEST_IDLE);
                     // A guest that vanished mid-drag must not leave the button held down.
                     if mode != "presenter" {
-                        input::run_line("release left");
-                        input::run_line("touch false");
+                        manager.effects().input("release left");
+                        manager.effects().input("touch false");
                     }
                     break;
                 }
@@ -265,12 +292,12 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
         }
     }
     drop(share);
-    let still_mine = manager.input_guests.with(|guests| guests.get(&guest.remote_ip).is_some_and(|g| g.id == id)).unwrap_or(false);
+    let still_mine = manager.features.input_guests.with(|guests| guests.get(&guest.remote_ip).is_some_and(|g| g.id == id)).unwrap_or(false);
     if still_mine {
-        manager.input_guests.with(|guests| guests.remove(&guest.remote_ip));
+        manager.features.input_guests.with(|guests| guests.remove(&guest.remote_ip));
     }
     // Freed unless this address reconnected meanwhile, or the host kicked it (which already freed it).
-    let reconnected = manager.input_guests.with(|guests| guests.contains_key(&guest.remote_ip)).unwrap_or(false);
+    let reconnected = manager.features.input_guests.with(|guests| guests.contains_key(&guest.remote_ip)).unwrap_or(false);
     if mode == "presenter" && !reconnected {
         manager.release_presenter(&key).await;
     }
@@ -281,23 +308,56 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
 }
 
 impl DeviceManager {
-    pub async fn start_input_guest_server(self: &Arc<Self>) -> Result<(), String> {
+    pub async fn start_input_guest_server(self: &Arc<Self>) -> Result<(), LinkError> {
         self.serve_guests(INPUT_GUEST_PORT, "Input guest server", connection).await.map(|_| ())
     }
 
-    /// The mode of the guest admitted at this address with this token, if any.
-    pub(crate) fn input_guest_mode(&self, ip: &str, token: &str) -> Option<&'static str> {
-        self.input_guests
+    /// The tokens of the admitted guests, for the input relay's key table.
+    pub(crate) fn input_guest_tokens(&self) -> Vec<String> {
+        self.features.input_guests.with(|guests| guests.values().map(|g| g.token.clone()).collect()).unwrap_or_default()
+    }
+
+    /// The mode of the guest admitted at this address with this token, if any, and its device id when
+    /// it is a paired device.
+    pub(crate) fn input_guest_mode(&self, ip: &str, token: &str) -> Option<(&'static str, Option<String>)> {
+        self.features.input_guests
             .with(|guests| {
                 let ip = ip.trim_start_matches("::ffff:");
-                guests.get(ip).filter(|g| g.token == token).map(|g| g.mode)
+                guests.get(ip).filter(|g| g.token == token).map(|g| (g.mode, g.device_id.clone()))
             })
             .flatten()
     }
 
+    /// Closes a paired device's guest sessions in the given modes (one of its switches went off).
+    pub(crate) async fn kick_paired_input_guest(&self, device_id: &str, modes: &[&str]) {
+        let kicked = self
+            .features.input_guests
+            .with(|guests| {
+                let mut kicked = false;
+                for guest in guests.values().filter(|g| g.device_id.as_deref() == Some(device_id) && modes.contains(&g.mode)) {
+                    let _ = guest.kick.try_send("permission switched off");
+                    kicked = true;
+                }
+                kicked
+            })
+            .unwrap_or(false);
+        if kicked {
+            self.net.input_relay.forget_input_senders();
+        }
+    }
+
+    /// For tests: a guest admitted at `ip` in `mode`, as a paired device when `device_id` is given.
+    #[cfg(test)]
+    pub(crate) fn admit_test_input_guest(&self, ip: &str, mode: &'static str, token: &str, device_id: Option<&str>) {
+        let (kick, _) = mpsc::channel(1);
+        let guest = InputGuest { id: "test".into(), name: "Test guest".into(), mode, token: token.to_string(), device_id: device_id.map(str::to_string), kick };
+        self.features.input_guests.with(|guests| guests.insert(ip.to_string(), guest));
+        self.net.input_relay.input_tokens_changed();
+    }
+
     pub async fn input_guest_roster(&self) -> Value {
         let guests = self
-            .input_guests
+            .features.input_guests
             .with(|g| g.iter().map(|(ip, guest)| json!({ "ip": ip, "name": guest.name, "mode": guest.mode })).collect::<Vec<_>>())
             .unwrap_or_default();
         json!({ "admittedGuests": guests, "pairedSessions": self.paired_input_sessions().await })
@@ -307,12 +367,12 @@ impl DeviceManager {
     /// socket closed; a paired device (by address or device id) loses its live session and is told
     /// to close its screen, since it has no socket of its own to close.
     pub async fn kick_input(&self, target: &str) {
-        crate::core::input_relay::forget_input_senders();
+        self.net.input_relay.forget_input_senders();
         let paired_ip = self.connected_peers().await.into_iter().find(|p| p["deviceId"].as_str() == Some(target)).and_then(|p| p["ipAddress"].as_str().map(str::to_string));
         let ip = paired_ip.clone().unwrap_or_else(|| target.to_string());
         // Dropped from the roster at once: the socket may take a while to wind down.
         let removed = self
-            .input_guests
+            .features.input_guests
             .with(|guests| guests.remove(&ip).map(|guest| { let _ = guest.kick.try_send("removed by host"); }).is_some())
             .unwrap_or(false);
         if removed {
@@ -341,7 +401,7 @@ enum ClientCmd {
 impl DeviceManager {
     /// Joins a phone's guest server by address (several, comma separated, are raced). The phone
     /// shows the PIN and asks its user; a paired device is let straight in.
-    pub async fn join_input_guest(self: &Arc<Self>, host: &str, name: Option<String>, mode: &str) -> Result<(), String> {
+    pub async fn join_input_guest(self: &Arc<Self>, host: &str, name: Option<String>, mode: &str) -> Result<(), LinkError> {
         self.leave_input_guest().await;
         let hosts: Vec<&str> = host.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
         if hosts.is_empty() {
@@ -351,21 +411,21 @@ impl DeviceManager {
         let (mut ws, server_cert) = match futures_util::future::select_ok(attempts).await {
             Ok((connected, _)) => connected,
             Err(message) => {
-                self.emit_event("input-guest-error", json!({ "error": message })).await;
+                self.emit_event("input-guest-error", json!({ "error": message.message })).await;
                 return Ok(());
             }
         };
         let Ok(peer) = ws.get_ref().get_ref().0.peer_addr() else { return Err("The connection closed immediately".into()) };
 
-        self.emit_event("input-guest-pin-required", json!({ "pin": self.client_pin(&server_cert) })).await;
+        self.emit_event("input-guest-pin-required", json!({ "pin": self.client_pin(&ws, &server_cert) })).await;
         let name = match name {
             Some(name) => name,
-            None => self.device_name.read().await.clone(),
+            None => self.stores.device_name.read().await.clone(),
         };
         send_json(&mut ws, json!({ "type": "join-guest", "deviceName": name, "mode": mode })).await;
 
         let (tx, mut commands) = mpsc::channel(32);
-        self.input_guests.client.lock().map(|mut c| *c = Some(tx)).ok();
+        self.features.input_guests.client.lock().map(|mut c| *c = Some(tx)).ok();
         let manager = self.clone();
         tokio::spawn(async move {
             let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + GUEST_PING, GUEST_PING);
@@ -406,21 +466,21 @@ impl DeviceManager {
                     }
                 }
             };
-            manager.input_guests.client.lock().map(|mut c| *c = None).ok();
+            manager.features.input_guests.client.lock().map(|mut c| *c = None).ok();
             manager.emit_event("input-guest-closed", json!({ "reason": reason })).await;
         });
         Ok(())
     }
 
     pub async fn leave_input_guest(&self) {
-        let session = self.input_guests.client.lock().ok().and_then(|mut c| c.take());
+        let session = self.features.input_guests.client.lock().ok().and_then(|mut c| c.take());
         if let Some(tx) = session {
             let _ = tx.send(ClientCmd::Leave).await;
         }
     }
 
     pub async fn send_input_guest_packet(&self, packet_type: String, body: Value) {
-        let session = self.input_guests.client.lock().ok().and_then(|c| c.clone());
+        let session = self.features.input_guests.client.lock().ok().and_then(|c| c.clone());
         if let Some(tx) = session {
             let _ = tx.send(ClientCmd::Packet(packet_type, body)).await;
         }

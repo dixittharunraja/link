@@ -3,6 +3,9 @@ using System.Text.Json;
 using System.Threading;
 using Fsp;
 
+// The driver only runs on Windows (WinFsp); this also covers the security descriptor APIs it uses.
+[assembly: System.Runtime.Versioning.SupportedOSPlatform("windows")]
+
 namespace Link.FsDriver;
 
 class Program
@@ -22,14 +25,19 @@ class Program
                 case "--drive-letter":  driveLetter = args[++i]; break;
                 case "--volume-label":  volumeLabel  = args[++i]; break;
                 case "--api-port":      apiPort      = int.Parse(args[++i]); break;
-                case "--api-token":     apiToken     = args[++i]; break;
                 case "--cache-size-mb": cacheSizeMb  = long.Parse(args[++i]); break;
             }
         }
 
+        // The token arrives on stdin (first line), never on the command line, which any process can read.
+        if (Array.IndexOf(args, "--api-token-stdin") >= 0)
+        {
+            apiToken = Console.In.ReadLine()?.Trim() ?? "";
+        }
+
         if (apiPort == 0 || string.IsNullOrEmpty(apiToken))
         {
-            Console.Error.WriteLine("Usage: link-fs-driver --drive-letter Z: --volume-label Label --api-port N --api-token TOKEN [--cache-size-mb N]");
+            Console.Error.WriteLine("Usage: link-fs-driver --drive-letter Z: --volume-label Label --api-port N --api-token-stdin [--cache-size-mb N] (token on stdin)");
             return 1;
         }
 
@@ -51,7 +59,10 @@ class Program
 
         Console.Error.WriteLine($"[LinkFsDriver] Roots: {JsonSerializer.Serialize(roots)}");
 
-        var fs   = new LinkFileSystem(api, roots, cacheSizeMb * 1024 * 1024);
+        // Only this user (plus SYSTEM and administrators) may use the drive. Without a descriptor WinFsp's
+        // default lets other users on this PC reach the phone's files through the volume.
+        var security = LinkFileSystem.OwnerOnlySecurity();
+        var fs   = new LinkFileSystem(api, roots, cacheSizeMb * 1024 * 1024, security);
         using var host = new FileSystemHost(fs);
 
         host.Prefix         = null;
@@ -70,7 +81,7 @@ class Program
         host.PassQueryDirectoryPattern    = true;
 
         // MountEx(mountPoint, threadCount, securityDescriptor, synchronous, debugFlags)
-        int status = host.MountEx(driveLetter, 8, null, false, 0);
+        int status = host.MountEx(driveLetter, 8, fs.SecurityDescriptor, false, 0);
         if (status != 0)
         {
             Console.Error.WriteLine($"[LinkFsDriver] Mount failed — NT status 0x{status:X8}");

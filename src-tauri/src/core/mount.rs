@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,8 +107,11 @@ fn find_driver(app: &tauri::AppHandle) -> Option<PathBuf> {
         candidates.push(resources.join("vendor").join("link-fs-driver").join(DRIVER_EXE));
         candidates.push(resources.join(DRIVER_EXE));
     }
-    // Development: run from the source tree.
+    // Development: run from the source tree (never in a release build, which would otherwise trust a path
+    // that existed on the build machine).
+    #[cfg(debug_assertions)]
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join("link-fs-driver").join(DRIVER_EXE));
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("vendor").join("link-fs-driver").join(DRIVER_EXE));
         candidates.push(cwd.join("..").join("vendor").join("link-fs-driver").join(DRIVER_EXE));
@@ -121,15 +125,23 @@ fn find_driver(app: &tauri::AppHandle) -> Option<PathBuf> {
 // native/link-fs-driver/LinkFileSystem.cs), and one oversized write call can push a chunk past
 // that, so this leaves room above it.
 const MAX_BODY: usize = 16 * 1024 * 1024;
+// The loopback port is reachable by every process of every user on this PC, so everything before the token
+// check is bounded: one request line or header, the number of headers, how long a request may take to
+// arrive, how many connections may be open, and how much one read may ask for.
+const MAX_HEAD_LINE: u64 = 16 * 1024;
+const MAX_HEADERS: usize = 64;
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_CONNECTIONS: usize = 32;
+const MAX_READ: u64 = 16 * 1024 * 1024;
 
-struct Request {
+pub(crate) struct Request {
     method: String,
     path: String,
     query: HashMap<String, String>,
     body: Vec<u8>,
 }
 
-enum Incoming {
+pub(crate) enum Incoming {
     Request(Request),
     Forbidden,
     TooLarge,
@@ -145,10 +157,21 @@ pub(crate) fn same_secret(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && std::hint::black_box(a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y))) == 0
 }
 
+/// The drive driver's command line. Other processes can list it, so the loopback token is not on it:
+/// the driver reads it from its standard input (token_handoff).
+pub(crate) fn driver_args(letter: &str, label: &str, port: u16) -> Vec<String> {
+    ["--drive-letter", letter, "--volume-label", label, "--api-port", &port.to_string(), "--api-token-stdin"].map(str::to_string).to_vec()
+}
+
+/// What the driver reads from its standard input: the token and a newline.
+pub(crate) fn token_handoff(token: &str) -> Vec<u8> {
+    format!("{token}\n").into_bytes()
+}
+
 /// Reads one request. The token is checked, and the body size bounded, before any body is read.
-async fn read_request(reader: &mut BufReader<TcpStream>, expected_token: &str) -> Option<Incoming> {
+pub(crate) async fn read_request(reader: &mut BufReader<TcpStream>, expected_token: &str) -> Option<Incoming> {
     let mut line = String::new();
-    if reader.read_line(&mut line).await.ok()? == 0 {
+    if read_head_line(reader, &mut line).await? == 0 {
         return None;
     }
     let mut parts = line.split_whitespace();
@@ -156,9 +179,12 @@ async fn read_request(reader: &mut BufReader<TcpStream>, expected_token: &str) -
     let target = parts.next()?.to_string();
 
     let (mut length, mut token) = (0usize, None);
-    loop {
+    for headers in 0.. {
+        if headers > MAX_HEADERS {
+            return None;
+        }
         let mut header = String::new();
-        if reader.read_line(&mut header).await.ok()? == 0 {
+        if read_head_line(reader, &mut header).await? == 0 {
             return None;
         }
         let header = header.trim_end();
@@ -191,6 +217,15 @@ async fn read_request(reader: &mut BufReader<TcpStream>, expected_token: &str) -
     Some(Incoming::Request(Request { method, path: path.to_string(), query, body }))
 }
 
+/// One line of the request head, at most MAX_HEAD_LINE bytes; None when it is longer (or the read fails).
+async fn read_head_line(reader: &mut BufReader<TcpStream>, line: &mut String) -> Option<usize> {
+    let n = (&mut *reader).take(MAX_HEAD_LINE).read_line(line).await.ok()?;
+    if n as u64 == MAX_HEAD_LINE && !line.ends_with('\n') {
+        return None;
+    }
+    Some(n)
+}
+
 async fn respond(stream: &mut BufReader<TcpStream>, status: &str, content_type: &str, body: &[u8]) -> bool {
     let head = format!("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n", status, content_type, body.len());
     let out = stream.get_mut();
@@ -207,10 +242,10 @@ fn listing_entries(mut reply: Value) -> Value {
     reply.get_mut("files").map(Value::take).filter(Value::is_array).unwrap_or_else(|| json!([]))
 }
 
-async fn route(manager: &DeviceManager, device_id: &str, roots: &Value, req: &Request) -> Result<(String, String, Vec<u8>), String> {
+async fn route(manager: &DeviceManager, device_id: &str, roots: &Value, req: &Request) -> Result<(String, String, Vec<u8>), LinkError> {
     let path = req.query.get("path").cloned().unwrap_or_default();
     let number = |key: &str| req.query.get(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let json_body = || serde_json::from_slice::<Value>(&req.body).map_err(|e| e.to_string());
+    let json_body = || serde_json::from_slice::<Value>(&req.body).map_err(LinkError::other);
     let ok = |value: Value| Ok(("200 OK".to_string(), "application/json".to_string(), value.to_string().into_bytes()));
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -218,7 +253,7 @@ async fn route(manager: &DeviceManager, device_id: &str, roots: &Value, req: &Re
         ("GET", "/stat") => ok(manager.fs_request(device_id, "stat", json!({ "path": path })).await?),
         ("GET", "/readdir") => ok(listing_entries(manager.fs_request(device_id, "readdir", json!({ "path": path })).await?)),
         ("GET", "/read") => {
-            let bytes = manager.fs_read(device_id, &path, number("offset"), number("length")).await?;
+            let bytes = manager.fs_read(device_id, &path, number("offset"), number("length").min(MAX_READ)).await?;
             Ok(("200 OK".into(), "application/octet-stream".into(), bytes))
         }
         ("POST", "/write") => {
@@ -246,7 +281,7 @@ async fn route(manager: &DeviceManager, device_id: &str, roots: &Value, req: &Re
 
 async fn serve_connection(manager: Arc<DeviceManager>, device_id: String, token: String, roots: Value, stream: TcpStream) {
     let mut reader = BufReader::new(stream);
-    while let Some(incoming) = read_request(&mut reader, &token).await {
+    while let Ok(Some(incoming)) = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut reader, &token)).await {
         // An unread body leaves the stream out of step, so both refusals end the connection.
         let request = match incoming {
             Incoming::Request(request) => request,
@@ -261,10 +296,10 @@ async fn serve_connection(manager: Arc<DeviceManager>, device_id: String, token:
         };
         let sent = match route(&manager, &device_id, &roots, &request).await {
             Ok((status, content_type, body)) => respond(&mut reader, &status, &content_type, &body).await,
-            Err(error) if not_found(&error) => respond(&mut reader, "404 Not Found", "application/json", br#"{"error":"Not found"}"#).await,
+            Err(error) if not_found(&error.message) => respond(&mut reader, "404 Not Found", "application/json", br#"{"error":"Not found"}"#).await,
             Err(error) => {
                 log::warn!("Mount API {} {} failed: {}", request.method, request.path, error);
-                respond(&mut reader, "500 Internal Server Error", "application/json", json!({ "error": error }).to_string().as_bytes()).await
+                respond(&mut reader, "500 Internal Server Error", "application/json", json!({ "error": error.message }).to_string().as_bytes()).await
             }
         };
         if !sent {
@@ -281,11 +316,11 @@ impl DeviceManager {
     }
 
     fn setting_map(&self, key: &str) -> serde_json::Map<String, Value> {
-        self.settings.lock().ok().and_then(|s| s.get_value(key)).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+        self.stores.settings.lock().ok().and_then(|s| s.get_value(key)).and_then(|v| v.as_object().cloned()).unwrap_or_default()
     }
 
     fn save_setting_map(&self, key: &str, map: serde_json::Map<String, Value>) {
-        if let Ok(mut settings) = self.settings.lock() {
+        if let Ok(mut settings) = self.stores.settings.lock() {
             settings.set_value(key, Value::Object(map));
         }
     }
@@ -303,7 +338,7 @@ impl DeviceManager {
     }
 
     pub async fn mounted_letter(&self, device_id: &str) -> Option<String> {
-        self.mounts.lock().await.get(device_id).map(|m| m.drive_letter.clone())
+        self.files.mounts.lock().await.get(device_id).map(|m| m.drive_letter.clone())
     }
 
     async fn announce_mount(&self, device_id: &str, letter: Option<&str>) {
@@ -314,7 +349,7 @@ impl DeviceManager {
 
     /// Mounts a paired phone's storage on a drive letter (its preferred one if free, else the
     /// first unused from Z down). Records the intent so the mount returns after a reconnect.
-    pub async fn mount_device(self: &Arc<Self>, device_id: &str) -> Result<String, String> {
+    pub async fn mount_device(self: &Arc<Self>, device_id: &str) -> Result<String, crate::core::error::LinkError> {
         // Connect-time auto-mount, reconnects and the UI can all ask at once; without this each
         // sees "not mounted yet" and the same phone ends up on two drive letters.
         static MOUNTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -323,7 +358,7 @@ impl DeviceManager {
             return Ok(existing);
         }
         if !cfg!(windows) {
-            return Err("Mounting a drive is only available on Windows.".into());
+            return Err(crate::core::error::LinkError::unsupported("Mounting a drive is only available on Windows."));
         }
         if !winfsp_installed() {
             return Err("WinFsp is not installed. Install it from the vendor/winfsp folder (or winfsp.dev) and try again.".into());
@@ -347,7 +382,7 @@ impl DeviceManager {
         let roots = Value::Array(roots);
 
         let letter = {
-            let mounts = self.mounts.lock().await;
+            let mounts = self.files.mounts.lock().await;
             let preferred = self.setting_map("device_drive_letters").get(device_id).and_then(|v| v.as_str().map(str::to_string));
             preferred
                 .filter(|l| !self.drive_in_use(l, &mounts))
@@ -356,13 +391,20 @@ impl DeviceManager {
         };
 
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let listener = TcpListener::bind("127.0.0.1:0").await.map_err(LinkError::other)?;
+        let port = listener.local_addr().map_err(LinkError::other)?.port();
         let api = {
             let (manager, device_id, token, roots) = (self.clone(), device_id.to_string(), token.clone(), roots.clone());
+            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
-                    tokio::spawn(serve_connection(manager.clone(), device_id.clone(), token.clone(), roots.clone(), stream));
+                    // The driver keeps a few connections open; past this many it is not the driver.
+                    let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                    let (manager, device_id, token, roots) = (manager.clone(), device_id.clone(), token.clone(), roots.clone());
+                    tokio::spawn(async move {
+                        serve_connection(manager, device_id, token, roots, stream).await;
+                        drop(slot);
+                    });
                 }
             })
             .abort_handle()
@@ -379,15 +421,17 @@ impl DeviceManager {
         };
         set_drive_label(&letter, &label);
         crate::core::fs_server::hide_drive(&letter);
-        self.mounts.lock().await.insert(device_id.to_string(), MountService { drive_letter: letter.clone(), child: Some(child), api });
+        self.files.mounts.lock().await.insert(device_id.to_string(), MountService { drive_letter: letter.clone(), child: Some(child), api });
         self.announce_mount(device_id, Some(&letter)).await;
         Ok(letter)
     }
 
-    async fn spawn_driver(driver: &PathBuf, letter: &str, label: &str, port: u16, token: &str) -> Result<Child, String> {
+    async fn spawn_driver(driver: &PathBuf, letter: &str, label: &str, port: u16, token: &str) -> Result<Child, LinkError> {
         let mut command = Command::new(driver);
+        // The token goes through the driver's stdin, not its command line, which other processes can list.
         command
-            .args(["--drive-letter", letter, "--volume-label", label, "--api-port", &port.to_string(), "--api-token", token])
+            .args(driver_args(letter, label, port))
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
@@ -396,6 +440,12 @@ impl DeviceManager {
         let mut child = command.spawn().map_err(|e| format!("Could not start the drive driver: {}", e))?;
         #[cfg(windows)]
         tie_to_app_lifetime(&child);
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().ok_or("The drive driver has no input")?;
+            stdin.write_all(&token_handoff(token)).await.map_err(|e| format!("Could not start the drive driver: {e}"))?;
+            stdin.shutdown().await.ok();
+        }
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -416,14 +466,14 @@ impl DeviceManager {
 
         tokio::select! {
             _ = ready_rx.recv() => Ok(child),
-            exited = child.wait() => Err(format!("The drive driver exited early ({})", exited.map(|s| s.to_string()).unwrap_or_default())),
+            exited = child.wait() => Err(format!("The drive driver exited early ({})", exited.map(|s| s.to_string()).unwrap_or_default()).into()),
             // Without the ready marker, assume the driver is up once the timeout passes.
             _ = tokio::time::sleep(READY_TIMEOUT) => Ok(child),
         }
     }
 
     pub async fn unmount_device(&self, device_id: &str) {
-        let removed = self.mounts.lock().await.remove(device_id);
+        let removed = self.files.mounts.lock().await.remove(device_id);
         if removed.is_some() {
             // Dropping the service kills the driver and removes the drive label.
             drop(removed);
@@ -434,6 +484,12 @@ impl DeviceManager {
 
     /// The user's own choice of letter for a device; remounts at once if it is mounted now.
     pub async fn set_drive_letter(self: &Arc<Self>, device_id: &str, letter: &str) {
+        // From the UI, and later passed to reg and net as an argument: only "X:" for a letter Link may use.
+        let valid = letter.len() == 2 && letter.ends_with(':') && letter.chars().next().is_some_and(|c| DRIVE_LETTERS.contains(c));
+        if !letter.is_empty() && !valid {
+            log::warn!("Ignoring an invalid drive letter {:?}", letter);
+            return;
+        }
         let mut map = self.setting_map("device_drive_letters");
         if letter.is_empty() {
             map.remove(device_id);
@@ -452,7 +508,7 @@ impl DeviceManager {
     pub async fn mount_config(&self, device_id: &str) -> Value {
         let letters: Vec<String> = DRIVE_LETTERS.chars().map(|c| format!("{}:", c)).collect();
         let preferred = self.setting_map("device_drive_letters");
-        let mounts = self.mounts.lock().await;
+        let mounts = self.files.mounts.lock().await;
         let occupied: Vec<&String> = letters
             .iter()
             .filter(|l| {
@@ -473,10 +529,9 @@ impl DeviceManager {
     pub async fn on_file_access_changed(self: &Arc<Self>, device_id: &str, allowed: bool) {
         if !allowed {
             self.unmount_device(device_id).await;
-        } else if self.mount_enabled(device_id) {
-            if let Err(error) = self.mount_device(device_id).await {
+        } else if self.mount_enabled(device_id)
+            && let Err(error) = self.mount_device(device_id).await {
                 log::warn!("Automatic mount of {} failed: {}", device_id, error);
             }
-        }
     }
 }

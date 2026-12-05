@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Creates the key that signs the Android release APK, and the keystore.properties file the build reads.
 //
-//   npm run signing:create -- [--name Link] [--org Rodix] [--country IN] [--dir <folder>] [--years 30]
+//   node scripts/signing-key.mjs [--name Link] [--org Rodix] [--country IN] [--dir <folder>] [--years 30]
 //
 // The key file goes OUTSIDE the repository (default: ~/.link-signing/link-release.jks) so it cannot be committed or
 // removed by a clean. keystore.properties (git-ignored) goes next to the Gradle project and points at it. The

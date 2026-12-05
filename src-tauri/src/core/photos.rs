@@ -61,7 +61,7 @@ fn store_thumbnail(file: &Path, jpeg: &[u8]) {
         let _ = std::fs::remove_file(&partial);
         return;
     }
-    if CACHE_WRITES.fetch_add(1, Ordering::Relaxed) % 200 == 0 {
+    if CACHE_WRITES.fetch_add(1, Ordering::Relaxed).is_multiple_of(200) {
         trim_cache(dir);
     }
 }
@@ -80,7 +80,7 @@ fn trim_cache(dir: &Path) {
 }
 
 /// Decodes image bytes to the RGBA pixels the clipboard wants.
-fn to_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+fn to_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), crate::error::LinkError> {
     let image = image::load_from_memory(bytes).map_err(|e| format!("Could not read the image: {}", e))?.to_rgba8();
     Ok((image.width() as usize, image.height() as usize, image.into_raw()))
 }
@@ -91,12 +91,12 @@ const THUMB_DECODE_LIMIT: u64 = 256 * 1024 * 1024;
 /// A JPEG of a local image at most `max_side` pixels on its longest side, turned upright by its
 /// EXIF orientation: the `thumbnail` action of this PC's own file server (fs_server.rs), for a phone
 /// browsing it. Blocking: call off the async threads.
-pub fn thumbnail_jpeg(path: &Path, max_side: u32, quality: u8) -> Result<Vec<u8>, String> {
+pub fn thumbnail_jpeg(path: &Path, max_side: u32, quality: u8) -> Result<Vec<u8>, crate::error::LinkError> {
     let image = if decodes_with_windows(&path.to_string_lossy()) { wic::thumbnail(path, max_side)? } else { decode_thumbnail(path, max_side)? };
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
         .encode_image(&image.to_rgb8())
-        .map_err(|e| e.to_string())?;
+        .map_err(crate::error::LinkError::other)?;
     Ok(jpeg)
 }
 
@@ -106,10 +106,10 @@ fn decodes_with_windows(path: &str) -> bool {
     matches!(extension_of(path).as_str(), "heic" | "heif" | "hif" | "avif")
 }
 
-fn decode_thumbnail(path: &Path, max_side: u32) -> Result<image::DynamicImage, String> {
+fn decode_thumbnail(path: &Path, max_side: u32) -> Result<image::DynamicImage, crate::error::LinkError> {
     use image::ImageDecoder;
     let cannot = |e: image::ImageError| format!("Cannot decode this image: {}", e);
-    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::open(path).map_err(crate::error::LinkError::other)?.with_guessed_format().map_err(crate::error::LinkError::other)?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(THUMB_DECODE_LIMIT);
     reader.limits(limits);
@@ -137,6 +137,7 @@ mod wic {
     impl Drop for Com {
         fn drop(&mut self) {
             if self.0 {
+                // SAFETY: pairs the CoInitializeEx that succeeded on this same thread.
                 unsafe { CoUninitialize() };
             }
         }
@@ -144,8 +145,9 @@ mod wic {
 
     /// Decodes the first frame scaled inside the decoder (WIC's Fant scaler reads only what it needs, so a 48 MP HEIC
     /// is never expanded in full), then turns it upright: WIC decoders report the orientation but never apply it.
-    pub fn thumbnail(path: &Path, max_side: u32) -> Result<image::DynamicImage, String> {
+    pub fn thumbnail(path: &Path, max_side: u32) -> Result<image::DynamicImage, crate::error::LinkError> {
         let fail = |what: &str, e: windows::core::Error| format!("Cannot decode this image ({}): {}", what, e.message());
+        // SAFETY: COM is initialised on this thread first; every interface below is used only within this block, and every out value is a local.
         unsafe {
             // A blocking-pool thread may already be in COM; only a successful init here is undone.
             let _com = Com(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
@@ -181,9 +183,14 @@ mod wic {
     }
 
     /// The EXIF-style orientation (1-8) the decoder reports, if any.
+    ///
+    /// # Safety
+    /// `frame` is a live frame of a decoder, used on the thread whose COM apartment created it.
     unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> Option<u8> {
+        // SAFETY: frame is a live decoder frame (see the function's safety section).
         let reader = unsafe { frame.GetMetadataQueryReader() }.ok()?;
         let mut value = PROPVARIANT::default();
+        // SAFETY: value is a valid PROPVARIANT for the call to fill; the name is a static string.
         unsafe { reader.GetMetadataByName(w!("System.Photo.Orientation"), &mut value) }.ok()?;
         u16::try_from(&value).ok().and_then(|v| u8::try_from(v).ok())
     }
@@ -191,14 +198,14 @@ mod wic {
 
 #[cfg(not(windows))]
 mod wic {
-    pub fn thumbnail(_path: &std::path::Path, _max_side: u32) -> Result<image::DynamicImage, String> {
+    pub fn thumbnail(_path: &std::path::Path, _max_side: u32) -> Result<image::DynamicImage, crate::error::LinkError> {
         Err("HEIC and AVIF thumbnails are only decoded on Windows".into())
     }
 }
 
 impl DeviceManager {
     /// Newest photos on the phone, as the array the phone returned (see the wire format above).
-    pub async fn recent_photos(&self, device_id: &str, limit: u32, before: Option<i64>) -> Result<Value, String> {
+    pub async fn recent_photos(&self, device_id: &str, limit: u32, before: Option<i64>) -> Result<Value, crate::error::LinkError> {
         let mut args = json!({ "limit": limit.clamp(1, 60) });
         if let Some(before) = before.filter(|b| *b > 0) {
             args["before"] = json!(before);
@@ -214,7 +221,7 @@ impl DeviceManager {
     ///
     /// `max` asks for a larger JPEG (the viewer's screen-sized preview). Those are made on demand
     /// and not stored on disk, so browsing photos leaves no cache behind; the viewer keeps a few in memory.
-    pub async fn photo_thumbnail(&self, device_id: &str, path: &str, known: Option<(u64, u64)>, max: Option<u32>) -> Result<String, String> {
+    pub async fn photo_thumbnail(&self, device_id: &str, path: &str, known: Option<(u64, u64)>, max: Option<u32>) -> Result<String, crate::error::LinkError> {
         if let Some(side) = max.filter(|side| *side > THUMB_SIDE) {
             let jpeg = self.photo_jpeg(device_id, path, side.min(PREVIEW_SIDE_LIMIT), PREVIEW_QUALITY).await?;
             return Ok(data_url(&jpeg));
@@ -231,11 +238,10 @@ impl DeviceManager {
             Some((size, mtime)) => Some(self.thumbnail_cache_file(device_id, path, size, mtime).await),
             None => None,
         };
-        if let Some(file) = &cache_file {
-            if let Ok(jpeg) = tokio::fs::read(file).await {
+        if let Some(file) = &cache_file
+            && let Ok(jpeg) = tokio::fs::read(file).await {
                 return Ok(data_url(&jpeg));
             }
-        }
         let jpeg = self.photo_jpeg(device_id, path, THUMB_SIDE, THUMB_QUALITY).await?;
         if let Some(file) = cache_file {
             let bytes = jpeg.clone();
@@ -254,12 +260,12 @@ impl DeviceManager {
         dir.join(format!("{}.jpg", hex::encode(&key[..16])))
     }
 
-    async fn photo_jpeg(&self, device_id: &str, path: &str, side: u32, quality: u32) -> Result<Vec<u8>, String> {
+    async fn photo_jpeg(&self, device_id: &str, path: &str, side: u32, quality: u32) -> Result<Vec<u8>, crate::error::LinkError> {
         let reply = self.fs_request_data(device_id, false, "thumbnail", json!({ "path": path, "max": side, "quality": quality })).await?;
-        reply.data.filter(|d| !d.is_empty()).ok_or_else(|| "The phone sent no image data".to_string())
+        (reply.data.filter(|d| !d.is_empty()).ok_or_else(|| "The phone sent no image data".to_string())).map_err(crate::error::LinkError::from)
     }
 
-    async fn read_whole(&self, device_id: &str, path: &str, size: u64) -> Result<Vec<u8>, String> {
+    async fn read_whole(&self, device_id: &str, path: &str, size: u64) -> Result<Vec<u8>, crate::error::LinkError> {
         let mut bytes = Vec::with_capacity(size as usize);
         let mut offset = 0;
         while offset < size {
@@ -275,30 +281,30 @@ impl DeviceManager {
 
     /// Puts a photo on this PC's clipboard as an image. PNG / WebP / GIF / BMP originals are copied as they are (a screenshot
     /// stays sharp); anything else, or anything that will not decode, is converted to a full-size JPEG by the phone.
-    pub async fn copy_photo_to_clipboard(&self, device_id: &str, path: &str) -> Result<(), String> {
+    pub async fn copy_photo_to_clipboard(&self, device_id: &str, path: &str) -> Result<(), crate::error::LinkError> {
         let mut decoded = None;
         if decodes_here(path) {
             let (_, size) = self.fs_stat(device_id, path).await?;
             if size > 0 && size <= MAX_ORIGINAL_BYTES {
                 let bytes = self.read_whole(device_id, path, size).await?;
-                decoded = tokio::task::spawn_blocking(move || to_rgba(&bytes)).await.map_err(|e| e.to_string())?.ok();
+                decoded = tokio::task::spawn_blocking(move || to_rgba(&bytes)).await.map_err(crate::error::LinkError::other)?.ok();
             }
         }
         let (width, height, rgba) = match decoded {
             Some(done) => done,
             None => {
                 let jpeg = self.photo_jpeg(device_id, path, COPY_SIDE, COPY_QUALITY).await?;
-                tokio::task::spawn_blocking(move || to_rgba(&jpeg)).await.map_err(|e| e.to_string())??
+                tokio::task::spawn_blocking(move || to_rgba(&jpeg)).await.map_err(crate::error::LinkError::other)??
             }
         };
         tokio::task::spawn_blocking(move || {
-            let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+            let mut clipboard = arboard::Clipboard::new().map_err(crate::error::LinkError::other)?;
             clipboard
                 .set_image(arboard::ImageData { width, height, bytes: std::borrow::Cow::Owned(rgba) })
-                .map_err(|e| format!("Could not copy the image: {}", e))
+                .map_err(|e| crate::error::LinkError::from(format!("Could not copy the image: {}", e)))
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(crate::error::LinkError::other)?
     }
 }
 
@@ -344,6 +350,7 @@ mod tests {
                 bgr.extend_from_slice(if x < w / 2 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
             }
         }
+        // SAFETY: test set-up: COM calls with arguments that live across each call.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();

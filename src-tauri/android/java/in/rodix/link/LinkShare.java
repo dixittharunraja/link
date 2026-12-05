@@ -1,5 +1,8 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+
 // File sharing between paired devices (Android side of core/share.rs).
 //
 // Wire protocol, all packets over the trusted control channel:
@@ -11,7 +14,7 @@ package in.rodix.link;
 // TLS connection that the receiver opens to the sender (LinkPayloadTransfer).
 //
 // This phone never asks before receiving: an offer from a paired device with file access allowed
-// is accepted at once and saved under <storage>/Link/ with a "copied" notification. The PC is the
+// is accepted at once and saved under <storage>/Link/Downloads/ with a "copied" notification. The PC is the
 // side that prompts.
 
 import android.app.Notification;
@@ -56,8 +59,7 @@ public class LinkShare {
     private static final long RECEIVER_CONNECT_TIMEOUT_MS = 60_000;
     private static final long DONE_TIMEOUT_MS = 120_000;
     private static final long STALE_INCOMING_MS = 10 * 60_000;
-    private static final String SHORTCUT_PREFIX = "link-share-";
-    static final String SHORTCUT_CATEGORY = "in.rodix.link.category.SHARE_TARGET";
+
 
     private LinkShare() {
     }
@@ -89,7 +91,7 @@ public class LinkShare {
         }
 
         void release() {
-            try { if (pfd != null) pfd.close(); } catch (Exception ignored) { }
+            LinkQuiet.close(pfd);
             if (file != null) {
                 //noinspection ResultOfMethodCallIgnored
                 file.delete();
@@ -107,6 +109,7 @@ public class LinkShare {
             LinkTrustStore.TrustedDevice trusted = dm.getTrustStore().get(deviceId);
             if (trusted != null && trusted.deviceName != null) return trusted.deviceName;
         } catch (Exception ignored) {
+            // An unreadable identity falls back to the device id as the name.
         }
         return "device";
     }
@@ -269,6 +272,7 @@ public class LinkShare {
             body.put("reason", reason);
             reply(dm, deviceId, PACKET_ANSWER, body);
         } catch (Exception ignored) {
+            // The refusal is best effort; the sender times out on its own if it never arrives.
         }
     }
 
@@ -329,11 +333,22 @@ public class LinkShare {
         String host = dm.remoteAddressOf(deviceId);
         String fingerprint = dm.pinnedFingerprintOf(deviceId);
         String from = deviceName(dm, deviceId);
-        new Thread(() -> receive(context, dm, in, host, port, fingerprint, from), "link-share-receive").start();
+        LinkExecutors.startLoop("link-share-receive", () -> {
+            // A transfer keeps the heartbeat to this device at its short interval (LinkSessions).
+            LinkSessions.begin(deviceId, LinkSessions.Kind.TRANSFER);
+            try {
+                receive(context, dm, in, host, port, fingerprint, from);
+            } finally {
+                LinkSessions.end(deviceId, LinkSessions.Kind.TRANSFER);
+            }
+        });
     }
 
-    private static File linkRoot() {
-        return new File(Environment.getExternalStorageDirectory(), "Link");
+    /** The one folder everything this phone receives or downloads is saved in: <storage>/Link/Downloads. */
+    static final String SAVE_DIR = "Link/Downloads";
+
+    static File saveDir() {
+        return new File(Environment.getExternalStorageDirectory(), SAVE_DIR);
     }
 
     private static File uniqueFile(File dir, String name) {
@@ -366,7 +381,7 @@ public class LinkShare {
                 long received = 0;
                 for (int i = 0; i < in.parts.length; i++) {
                     String[] parts = in.parts[i];
-                    File dir = linkRoot();
+                    File dir = saveDir();
                     for (int p = 0; p < parts.length - 1; p++) dir = new File(dir, parts[p]);
                     if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create " + dir.getName());
                     String fileName = parts[parts.length - 1];
@@ -407,6 +422,7 @@ public class LinkShare {
             if (!ok) body.put("error", error);
             reply(dm, in.deviceId, PACKET_DONE, body);
         } catch (Exception ignored) {
+            // The result is best effort; the sender reports a timeout if it never arrives.
         }
 
         if (!saved.isEmpty()) {
@@ -415,12 +431,13 @@ public class LinkShare {
             try {
                 MediaScannerConnection.scanFile(context, paths, null, null);
             } catch (Exception ignored) {
+                // Only refreshes the gallery index; the files are saved either way.
             }
         }
         if (ok) {
             int n = saved.size();
             notifyTransfer(context, in.transferId, "Copied " + n + " file" + (n == 1 ? "" : "s"),
-                    "From " + from + " — saved to Link folder", -1, n == 1 ? viewIntent(context, saved.get(0)) : null);
+                    "From " + from + " — saved to Link/Downloads", -1, n == 1 ? viewIntent(context, saved.get(0)) : null);
         } else {
             notifyTransfer(context, in.transferId, "Couldn't receive files", "From " + from + ": " + error, -1, null);
         }
@@ -431,7 +448,7 @@ public class LinkShare {
         try {
             Uri uri = androidx.core.content.FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", file);
             String ext = android.webkit.MimeTypeMap.getFileExtensionFromUrl(Uri.fromFile(file).toString());
-            String mime = ext != null ? android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase()) : null;
+            String mime = ext != null ? android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.toLowerCase(java.util.Locale.ROOT)) : null;
             Intent view = new Intent(Intent.ACTION_VIEW);
             view.setDataAndType(uri, mime != null ? mime : "*/*");
             view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -467,12 +484,19 @@ public class LinkShare {
      */
     public static void sendItems(Context context, String deviceId, List<Item> items) {
         Context app = context.getApplicationContext();
-        new Thread(() -> send(app, deviceId, items), "link-share-send").start();
+        LinkExecutors.startLoop("link-share-send", () -> {
+            LinkSessions.begin(deviceId, LinkSessions.Kind.TRANSFER);
+            try {
+                send(app, deviceId, items);
+            } finally {
+                LinkSessions.end(deviceId, LinkSessions.Kind.TRANSFER);
+            }
+        });
     }
 
     private static void send(Context context, String deviceId, List<Item> items) {
         String transferId = UUID.randomUUID().toString();
-        LinkDeviceManager dm = LinkPlugin.sDeviceManager;
+        LinkDeviceManager dm = LinkRuntime.get().deviceManager;
         Outgoing out = new Outgoing(deviceId);
         outgoing.put(transferId, out);
         String to = dm != null ? deviceName(dm, deviceId) : "device";
@@ -555,142 +579,5 @@ public class LinkShare {
         FailException(String message) {
             super(message);
         }
-    }
-
-    // ---------------------------------------------------------------- Direct Share shortcuts
-
-    /** Tells the system a device was just shared to, which ranks its share-sheet shortcut higher next time. */
-    static void reportUsed(Context context, String deviceId) {
-        try {
-            androidx.core.content.pm.ShortcutManagerCompat.reportShortcutUsed(context.getApplicationContext(), SHORTCUT_PREFIX + deviceId);
-        } catch (Exception ignored) {
-        }
-    }
-
-    static String deviceIdFromShortcut(String shortcutId) {
-        return shortcutId != null && shortcutId.startsWith(SHORTCUT_PREFIX) ? shortcutId.substring(SHORTCUT_PREFIX.length()) : null;
-    }
-
-    private static String publishedSignature = null;
-
-    /** Publishes the share-sheet shortcuts again only when the paired devices (or their names) changed since last time. */
-    public static void refreshShortcutsIfChanged(Context context, LinkDeviceManager dm) {
-        StringBuilder signature = new StringBuilder();
-        java.util.Map<String, String> liveTypes = knownTypes(context, dm);
-        for (LinkTrustStore.TrustedDevice d : dm.getTrustStore().list()) {
-            signature.append(d.deviceId).append('=').append(d.deviceName).append('=').append(typeFor(context, liveTypes, d.deviceId)).append(';');
-        }
-        String now = signature.toString();
-        if (now.equals(publishedSignature)) return;
-        publishedSignature = now;
-        refreshShortcuts(context, dm);
-    }
-
-    /**
-     * Publishes one share-sheet target per paired device (see res/xml/shortcuts.xml). Each shortcut is long-lived and
-     * carries a Person, which is what makes the system share sheet offer it as its own "Direct Share" tile instead of
-     * only the app's single row.
-     */
-    public static void refreshShortcuts(Context context, LinkDeviceManager dm) {
-        try {
-            Context app = context.getApplicationContext();
-            List<androidx.core.content.pm.ShortcutInfoCompat> list = new ArrayList<>();
-            int max = androidx.core.content.pm.ShortcutManagerCompat.getMaxShortcutCountPerActivity(app);
-            if (max <= 0) max = 4;
-            int rank = 0;
-            java.util.Map<String, String> liveTypes = knownTypes(app, dm);
-            for (LinkTrustStore.TrustedDevice d : dm.getTrustStore().list()) {
-                if (list.size() >= max) break;
-                androidx.core.graphics.drawable.IconCompat icon = deviceIcon(typeFor(app, liveTypes, d.deviceId));
-                String label = (d.deviceName != null && !d.deviceName.isEmpty() ? d.deviceName : "Device") + " (Link)";
-                Intent intent = new Intent(app, ShareActivity.class).setAction(Intent.ACTION_SEND);
-                androidx.core.app.Person person = new androidx.core.app.Person.Builder()
-                        .setName(label)
-                        .setKey(SHORTCUT_PREFIX + d.deviceId)
-                        .setIcon(icon)
-                        .build();
-                list.add(new androidx.core.content.pm.ShortcutInfoCompat.Builder(app, SHORTCUT_PREFIX + d.deviceId)
-                        .setShortLabel(label)
-                        .setLongLabel(label)
-                        .setLongLived(true)
-                        .setIsConversation()
-                        .setPerson(person)
-                        .setRank(rank++)
-                        .setIcon(icon)
-                        .setCategories(java.util.Collections.singleton(SHORTCUT_CATEGORY))
-                        .setIntent(intent)
-                        .build());
-            }
-            boolean ok = androidx.core.content.pm.ShortcutManagerCompat.setDynamicShortcuts(app, list);
-            Log.i(TAG, "Published " + list.size() + " share shortcuts, accepted=" + ok);
-        } catch (Exception e) {
-            Log.w(TAG, "Could not publish share shortcuts", e);
-        }
-    }
-
-    // ---- Device icons: each tile shows what kind of device it is (phone, laptop, tablet, TV); the system adds Link's own
-    // badge in the corner. The type comes from the device when it connects, and is remembered for when it is offline.
-
-    private static final String TYPES_PREFS = "link_share_device_types";
-
-    private static java.util.Map<String, String> knownTypes(Context context, LinkDeviceManager dm) {
-        android.content.SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(TYPES_PREFS, Context.MODE_PRIVATE);
-        android.content.SharedPreferences.Editor edit = null;
-        java.util.Map<String, String> live = new java.util.HashMap<>();
-        for (LinkDeviceManager.ConnectedPeerInfo info : dm.connectedPeers()) {
-            if (!info.trusted || info.identity == null || info.identity.deviceType == null || info.identity.deviceType.isEmpty()) continue;
-            live.put(info.identity.deviceId, info.identity.deviceType);
-            if (!info.identity.deviceType.equals(prefs.getString(info.identity.deviceId, null))) {
-                if (edit == null) edit = prefs.edit();
-                edit.putString(info.identity.deviceId, info.identity.deviceType);
-            }
-        }
-        if (edit != null) edit.apply();
-        return live;
-    }
-
-    private static String typeFor(Context context, java.util.Map<String, String> live, String deviceId) {
-        String type = live.get(deviceId);
-        if (type != null) return type;
-        return context.getApplicationContext().getSharedPreferences(TYPES_PREFS, Context.MODE_PRIVATE).getString(deviceId, "phone");
-    }
-
-    // The same simple outline shapes as the app's own device icon (DeviceIcon.tsx), drawn on a round dark tile.
-    private static androidx.core.graphics.drawable.IconCompat deviceIcon(String type) {
-        final int size = 192;
-        android.graphics.Bitmap bitmap = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888);
-        android.graphics.Canvas canvas = new android.graphics.Canvas(bitmap);
-        android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        paint.setColor(0xFF0F172A);
-        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint);
-
-        paint.setStyle(android.graphics.Paint.Style.STROKE);
-        paint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
-        paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
-        paint.setStrokeWidth(8f);
-        paint.setColor(0xFF60A5FA);
-        // The shapes are laid out on a 24 x 24 grid; this maps the grid onto the middle of the tile.
-        final float scale = 88f / 24f;
-        final float offset = (size - 88f) / 2f;
-        String t = type == null ? "phone" : type.toLowerCase(java.util.Locale.ROOT);
-        if ("tablet".equals(t)) {
-            canvas.drawRoundRect(box(4, 2, 20, 22, scale, offset), 3 * scale, 3 * scale, paint);
-            canvas.drawPoint(offset + 12 * scale, offset + 18 * scale, paint);
-        } else if ("laptop".equals(t) || "desktop".equals(t) || "pc".equals(t) || "computer".equals(t)) {
-            canvas.drawRoundRect(box(2, 3, 22, 17, scale, offset), 2 * scale, 2 * scale, paint);
-            canvas.drawLine(offset + 8 * scale, offset + 21 * scale, offset + 16 * scale, offset + 21 * scale, paint);
-            canvas.drawLine(offset + 12 * scale, offset + 17 * scale, offset + 12 * scale, offset + 21 * scale, paint);
-        } else if ("tv".equals(t)) {
-            canvas.drawRoundRect(box(2, 3, 22, 17, scale, offset), 2 * scale, 2 * scale, paint);
-            canvas.drawLine(offset + 10 * scale, offset + 21 * scale, offset + 14 * scale, offset + 21 * scale, paint);
-        } else {
-            canvas.drawRoundRect(box(5, 2, 19, 22, scale, offset), 2.5f * scale, 2.5f * scale, paint);
-            canvas.drawPoint(offset + 12 * scale, offset + 18 * scale, paint);
-        }
-        return androidx.core.graphics.drawable.IconCompat.createWithBitmap(bitmap);
-    }
-
-    private static android.graphics.RectF box(float left, float top, float right, float bottom, float scale, float offset) {
-        return new android.graphics.RectF(offset + left * scale, offset + top * scale, offset + right * scale, offset + bottom * scale);
     }
 }

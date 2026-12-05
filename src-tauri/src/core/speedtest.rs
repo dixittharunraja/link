@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ pub const REQUEST: &str = "link.speedtest.request";
 pub const RESPONSE: &str = "link.speedtest.response";
 
 const PAYLOAD_MB: usize = 20;
+// How long a speed test keeps the heartbeat at the busy pace (longer than a test takes).
+const SPEED_TEST_SESSION: std::time::Duration = std::time::Duration::from_secs(60);
 // The most a peer may ask this side to send, or send to it, in one leg (it asks PAYLOAD_MB).
 const MAX_PAYLOAD_MB: usize = 64;
 const PING_ROUNDS: usize = 5;
@@ -59,31 +62,19 @@ impl DeviceManager {
     /// Serves `bytes` zero-filled bytes to `device_id` once; returns the port to announce. Only a
     /// client presenting that device's pinned certificate is served; anyone else is dropped and
     /// the listener keeps waiting until STEP_TIMEOUT.
-    async fn serve_payload(self: &Arc<Self>, device_id: &str, bytes: usize) -> Result<u16, String> {
+    async fn serve_payload(self: &Arc<Self>, device_id: &str, bytes: usize) -> Result<u16, LinkError> {
         let (_, pinned) = self
             .peer_endpoint(device_id)
             .await
             .ok_or_else(|| "Missing pinned certificate for peer".to_string())?;
-        let listener = TcpListener::bind("0.0.0.0:0").await.map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        let listener = TcpListener::bind("0.0.0.0:0").await.map_err(LinkError::other)?;
+        let port = listener.local_addr().map_err(LinkError::other)?.port();
         let acceptor = self.tls_acceptor();
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
-            let mut tls = loop {
-                let Ok(Ok((stream, _))) = tokio::time::timeout_at(deadline, listener.accept()).await else { return };
-                let _ = stream.set_nodelay(true);
-                // Bounded so a client that stalls the handshake cannot hold off the real receiver.
-                let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else { continue };
-                let presented = tls
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|c| c.first())
-                    .map(|c| hex::encode(Sha256::digest(c.as_ref())));
-                if presented.as_deref() == Some(pinned.as_str()) {
-                    break tls;
-                }
-            };
+            // Handshakes side by side with a deadline each, so one that stalls cannot hold off the receiver.
+            let Some(mut tls) = crate::core::pinned_accept::accept_pinned(&listener, &acceptor, &pinned, deadline).await else { return };
+            drop(listener);
             let chunk = vec![0u8; 64 * 1024];
             let mut sent = 0;
             while sent < bytes {
@@ -101,7 +92,7 @@ impl DeviceManager {
 
     /// Pulls a payload from the peer's payload server, refusing it unless the certificate it
     /// presents is the one pinned for that device. Returns the byte count.
-    async fn fetch_payload(self: &Arc<Self>, device_id: &str, port: u16) -> Result<usize, String> {
+    async fn fetch_payload(self: &Arc<Self>, device_id: &str, port: u16) -> Result<usize, LinkError> {
         let (host, pinned) = self
             .peer_endpoint(device_id)
             .await
@@ -109,13 +100,13 @@ impl DeviceManager {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
             .await
             .map_err(|_| "The payload connection did not answer".to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(LinkError::other)?;
         let _ = stream.set_nodelay(true);
-        let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(|e| e.to_string())?;
+        let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(LinkError::other)?;
         let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.tls_connector().connect(server_name, stream))
             .await
             .map_err(|_| "The payload connection did not finish its handshake".to_string())?
-            .map_err(|e| e.to_string())?;
+            .map_err(LinkError::other)?;
 
         let presented = tls
             .get_ref()
@@ -133,23 +124,23 @@ impl DeviceManager {
         let mut buf = vec![0u8; 128 * 1024];
         loop {
             match tokio::time::timeout(IDLE_TIMEOUT, tls.read(&mut buf)).await {
-                Err(_) => return Err("The payload connection stalled".to_string()),
+                Err(_) => return Err("The payload connection stalled".into()),
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => total += n,
-                Ok(Err(e)) => return Err(e.to_string()),
+                Ok(Err(e)) => return Err(e.to_string().into()),
             }
             if total > MAX_PAYLOAD_MB * 1024 * 1024 {
-                return Err("The payload was larger than a speed test sends".to_string());
+                return Err("The payload was larger than a speed test sends".into());
             }
         }
         Ok(total)
     }
 
-    async fn await_response(rx: &mut mpsc::Receiver<LinkPacket>, step: &str) -> Result<LinkPacket, String> {
+    async fn await_response(rx: &mut mpsc::Receiver<LinkPacket>, step: &str) -> Result<LinkPacket, LinkError> {
         loop {
             match tokio::time::timeout(STEP_TIMEOUT, rx.recv()).await {
-                Err(_) => return Err(format!("Timed out waiting for the {} step", step)),
-                Ok(None) => return Err("Connection closed during the speed test".to_string()),
+                Err(_) => return Err(format!("Timed out waiting for the {} step", step).into()),
+                Ok(None) => return Err("Connection closed during the speed test".into()),
                 Ok(Some(pkt)) if step_of(&pkt) == step => return Ok(pkt),
                 Ok(Some(_)) => {}
             }
@@ -157,9 +148,10 @@ impl DeviceManager {
     }
 
     /// Initiator: latency, then upload, then download, reporting progress as events.
-    pub async fn run_speed_test(self: &Arc<Self>, device_id: &str) -> Result<SpeedTestResult, String> {
+    pub async fn run_speed_test(self: &Arc<Self>, device_id: &str) -> Result<SpeedTestResult, LinkError> {
         let test_id = format!("st-{}", chrono::Utc::now().timestamp_millis());
         let mut rx = self.register_speedtest(&test_id).await;
+        self.mark_session(device_id, SPEED_TEST_SESSION).await;
         let result = self.speed_test_steps(device_id, &test_id, &mut rx).await;
         self.unregister_speedtest(&test_id).await;
         result
@@ -170,7 +162,7 @@ impl DeviceManager {
         device_id: &str,
         test_id: &str,
         rx: &mut mpsc::Receiver<LinkPacket>,
-    ) -> Result<SpeedTestResult, String> {
+    ) -> Result<SpeedTestResult, LinkError> {
         self.emit_speedtest_progress(device_id, "Starting latency test...").await;
         let mut rtts = Vec::new();
         for _ in 0..PING_ROUNDS {
@@ -212,6 +204,7 @@ impl DeviceManager {
     /// Responder: the peer started a test against this device.
     pub async fn answer_speed_test(self: &Arc<Self>, from: &str, pkt: LinkPacket) {
         let Some(test_id) = pkt.body.get("testId").and_then(|v| v.as_str()).map(str::to_string) else { return };
+        self.mark_session(from, SPEED_TEST_SESSION).await;
         let reply = |step: &str, extra: serde_json::Value| {
             let mut body = serde_json::json!({ "testId": test_id, "step": step });
             if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {

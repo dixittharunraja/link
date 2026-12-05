@@ -17,16 +17,38 @@ npm run dev            # desktop app with hot reload
 Run the checks that CI runs:
 
 ```bash
-npx tsc --noEmit -p .                               # TypeScript
-npm run lint                                        # ESLint
-npm test                                            # UI unit tests (Vitest)
-cargo test --lib --manifest-path src-tauri/Cargo.toml  # Rust unit tests (Windows; needs CMake, see the README)
+npx tsc --noEmit -p .                                   # TypeScript
+npm run lint                                            # ESLint, including the hooks rules and no hard-coded UI text
+npm run test:coverage                                   # UI tests (Vitest); fails if coverage drops below the floor
+npm run knip                                            # unused files, exports and dependencies
+npm run dupes                                           # copy-pasted code; must stay under 1%
+npm run size                                            # builds the UI; the entry bundle must stay within its budget
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings # Rust lint; kept at zero warnings
+cargo test --lib --manifest-path src-tauri/Cargo.toml   # Rust tests (Windows; needs CMake, see the README)
 ```
 
-The Rust tests cover trust, permissions, pairing codes, wire parsing and the virtual camera. A few tests that need
-the network are marked `#[ignore]`; run them with `cargo test --lib -- --ignored` when you change that code.
-If you change something that must agree with the Android side (the pairing code or the pool hash), keep the fixed
-test vectors in `src-tauri/src/core/tests/` passing; they were computed independently of the Rust code.
+`TESTING.md` explains every kind of test, the tests that run on a real phone, and the device checklist for releases.
+Every bug fix comes with a regression test.
+
+For the Android code, run its JVM unit tests from `src-tauri/gen/android`:
+
+```bash
+./gradlew :app:testArmDebugUnitTest      # gradlew.bat on Windows
+```
+
+A few file-system tests use symbolic links and are skipped on Windows; CI runs them on Linux.
+
+**Run coverage from a path with an upper-case drive letter** (`D:\...`, as PowerShell gives you). With a lower-case
+one (`d:/...`, as Git Bash gives you), Vitest counts every file twice and the coverage figure roughly halves.
+
+The Rust tests cover trust, permissions, pairing (including real loopback TLS handshakes), the input channel's
+encryption, file-server path checks, wire parsing and the virtual camera. Every permission switch is tested off and on
+through the real packet dispatch. A few tests that need the network are marked `#[ignore]`; run them with
+`cargo test --lib -- --ignored` when you change that code.
+
+If you change something that must agree with the Android side (pairing, the pool hash, or the input channel's
+encryption), change both sides and keep the fixed test vectors passing in `src-tauri/src/core/tests/` and in the
+Android unit tests; they were computed independently of either implementation.
 
 If you touched the Android code under `src-tauri/android`, also build it once with `npm run build:android` and, if you
 can, try the change on a real phone. Many Link features need two real devices, so please say in the pull request what

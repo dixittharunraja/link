@@ -16,6 +16,12 @@
 // ---------------------------------------------------------------------------------------------
 
 void Trace(const wchar_t* format, ...) {
+#ifndef _DEBUG
+    // Release builds never log: this runs inside Frame Server as LOCAL SERVICE, and the folder below can be
+    // created by any user, who could point the log at a file of their choosing.
+    (void)format;
+}
+#else
     static const wchar_t kDir[] = L"C:\\ProgramData\\LinkVcamDebug";
     if (GetFileAttributesW(kDir) == INVALID_FILE_ATTRIBUTES) return;  // not a development machine
     wchar_t line[512];
@@ -37,6 +43,7 @@ void Trace(const wchar_t* format, ...) {
     WriteFile(file, utf8, bytes, &written, nullptr);
     CloseHandle(file);
 }
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // BGR -> NV12
@@ -354,9 +361,21 @@ void SourceFeed::Run() {
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::vector<uint8_t> frame(kFrameBytes);
     while (WaitForSingleObject(impl_->stop, 0) != WAIT_OBJECT_0) {
-        HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+        HANDLE pipe = CreateFileW(kPipeName, GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+                                  // Identification only: a server that is not Link cannot act as the app using the camera.
+                                  FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             // Link is not running (or is not serving the camera): show black and keep trying.
+            if (WaitForSingleObject(impl_->stop, 500) == WAIT_OBJECT_0) break;
+            continue;
+        }
+        // The pipe name is machine-wide, so another signed-in user's process could take it before Link does
+        // and feed (or see who opens) every app's camera. Only a server in the session at the console is
+        // taken: that is the user in front of the PC, who is the one running Link.
+        ULONG serverSession = 0;
+        if (!GetNamedPipeServerSessionId(pipe, &serverSession) || serverSession != WTSGetActiveConsoleSessionId()) {
+            Trace(L"refused a camera pipe served from session %lu", serverSession);
+            CloseHandle(pipe);
             if (WaitForSingleObject(impl_->stop, 500) == WAIT_OBJECT_0) break;
             continue;
         }

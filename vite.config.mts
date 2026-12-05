@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { resolve } from 'path';
@@ -37,5 +38,24 @@ export default defineConfig({
     port: 5173,
     host: devHost || false,
     hmr: devHost ? { protocol: 'ws', host: devHost, port: 5174 } : undefined,
+  },
+  test: {
+    // Pure modules run in Node; a test that needs a DOM opts in with a `// @vitest-environment jsdom` docblock.
+    environment: 'node',
+    setupFiles: [resolve(__dirname, 'src/test/setup.ts')],
+    restoreMocks: true,
+    coverage: {
+      provider: 'v8',
+      // `root` is src/, so the report would otherwise land inside the sources ESLint and knip scan.
+      reportsDirectory: resolve(__dirname, 'coverage'),
+      include: ['**/*.{ts,tsx}'],
+      exclude: ['**/*.test.{ts,tsx}', 'test/**', 'types/link.ts', 'vite-env.d.ts', 'main.tsx'],
+      reporter: ['text-summary', 'text'],
+      // Only glue with no logic of its own is left out: main.tsx (mounts App), the bridge's type declarations
+      // (types/link.ts) and vite-env.d.ts. The thresholds are a floor a little under what the suite reaches, so CI
+      // fails when coverage drops. Run it from a shell whose path spells the drive letter in upper case (D: rather than
+      // d:): with a lower-case drive Vitest counts each source file twice and the numbers halve.
+      thresholds: { statements: 96, lines: 96, functions: 91, branches: 88 },
+    },
   },
 });

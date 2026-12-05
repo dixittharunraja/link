@@ -1,5 +1,6 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
 import app.tauri.plugin.JSArray;
 import app.tauri.plugin.JSObject;
 
@@ -7,12 +8,12 @@ import app.tauri.plugin.JSObject;
 // codes, accepting or refusing pairing requests, the blocklist, per-device permissions, and the
 // lists of trusted and connected devices with the capabilities each peer sent.
 final class LinkPairing extends LinkFeature {
-    LinkPairing(LinkPlugin plugin) {
-        super(plugin);
+    LinkPairing(LinkCore core) {
+        super(core);
     }
 
     @Override
-    void registerPackets(java.util.Map<String, LinkPlugin.PacketHandler> handlers) {
+    void registerPackets(java.util.Map<String, LinkCore.PacketHandler> handlers) {
         handlers.put(LinkCapabilities.PACKET_TYPE_CAPABILITIES, this::handleCapabilitiesPacket);
         handlers.put("link.rename.request", this::handleRenameRequestPacket);
         handlers.put("link.rename", this::handleRenamePacket);
@@ -44,9 +45,9 @@ final class LinkPairing extends LinkFeature {
         if (requestedName != null) {
             String applied = LinkIdentity.saveDeviceName(getContext(), requestedName);
             try {
-                plugin.myIdentity = LinkIdentity.loadOrCreate(getContext(), LinkCapabilitiesSchema.CAPABILITIES, LinkCapabilitiesSchema.CAPABILITIES);
-                if (plugin.deviceManager != null) {
-                    plugin.deviceManager.updateMyIdentity(plugin.myIdentity);
+                core.myIdentity = LinkIdentity.loadOrCreate(getContext(), LinkCapabilitiesSchema.CAPABILITIES, LinkCapabilitiesSchema.CAPABILITIES);
+                if (core.deviceManager != null) {
+                    core.deviceManager.updateMyIdentity(core.myIdentity);
                 }
             } catch (Exception e) {
                 android.util.Log.e(TAG, "Failed to reload identity after rename request", e);
@@ -58,8 +59,8 @@ final class LinkPairing extends LinkFeature {
                 org.json.JSONObject body = new org.json.JSONObject();
                 body.put("deviceName", applied);
                 LinkPacket renamePacket = new LinkPacket("link.rename", body);
-                for (String peerId : plugin.deviceManager.trustedConnectedDeviceIds()) {
-                    plugin.deviceManager.sendTo(peerId, renamePacket);
+                for (String peerId : core.deviceManager.trustedConnectedDeviceIds()) {
+                    core.deviceManager.sendTo(peerId, renamePacket);
                 }
             } catch (Exception e) {
                 android.util.Log.e(TAG, "Failed to broadcast rename", e);
@@ -73,8 +74,8 @@ final class LinkPairing extends LinkFeature {
         if (!newName.isEmpty()) {
             LinkTrustStore store = LinkTrustStore.getInstance(getContext());
             store.rename(deviceId, newName);
-            if (plugin.deviceManager != null) {
-                plugin.deviceManager.updatePeerName(deviceId, newName);
+            if (core.deviceManager != null) {
+                core.deviceManager.updatePeerName(deviceId, newName);
             }
             JSObject data = new JSObject();
             data.put("deviceId", deviceId);
@@ -86,10 +87,16 @@ final class LinkPairing extends LinkFeature {
     @LinkMethod
     public void getIdentity(LinkCall call) {
         JSObject data = new JSObject();
-        data.put("deviceId", plugin.myIdentity.deviceId);
-        data.put("deviceName", plugin.myIdentity.deviceName);
-        data.put("deviceType", plugin.myIdentity.deviceType);
-        java.util.List<String> allIps = plugin.connections.getAllLocalIpAddresses();
+        data.put("deviceId", core.myIdentity.deviceId);
+        data.put("deviceName", core.myIdentity.deviceName);
+        data.put("deviceType", core.myIdentity.deviceType);
+        // The same fields the desktop's identity carries (payloads.ts parseLocalIdentity).
+        String fingerprint = core.deviceManager != null ? core.deviceManager.fingerprint() : null;
+        if (fingerprint != null) data.put("fingerprint", fingerprint);
+        data.put("incomingCapabilities", new org.json.JSONArray(java.util.Arrays.asList(core.myIdentity.incomingCapabilities)));
+        data.put("outgoingCapabilities", new org.json.JSONArray(java.util.Arrays.asList(core.myIdentity.outgoingCapabilities)));
+        if (core.settings != null) data.put("visibility", core.settings.discoveryVisibility);
+        java.util.List<String> allIps = LinkLocalAddresses.all();
         data.put("ipAddress", allIps.isEmpty() ? "127.0.0.1" : allIps.get(0));
         JSArray arr = new JSArray();
         for (String ip : allIps) {
@@ -101,29 +108,63 @@ final class LinkPairing extends LinkFeature {
 
     @LinkMethod
     public void getVisibility(LinkCall call) {
-        if (plugin.settings == null) plugin.settings = new LinkSettings(getContext());
-        plugin.settings.load();
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.load();
         JSObject data = new JSObject();
-        data.put("enabled", plugin.settings.discoveryVisibility);
+        data.put("enabled", core.settings.discoveryVisibility);
         call.resolve(data);
     }
 
     @LinkMethod
     public void getRemoteTailscale(LinkCall call) {
-        if (plugin.settings == null) plugin.settings = new LinkSettings(getContext());
-        plugin.settings.load();
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.load();
         JSObject data = new JSObject();
-        data.put("enabled", plugin.settings.remoteTailscale);
+        data.put("enabled", core.settings.remoteTailscale);
         call.resolve(data);
+    }
+
+    @LinkMethod
+    public void getInternetConnect(LinkCall call) {
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.load();
+        JSObject data = new JSObject();
+        data.put("enabled", core.settings.internetConnect);
+        data.put("server", core.settings.internetServer);
+        data.put("defaultServer", LinkInternet.defaultServer());
+        call.resolve(data);
+    }
+
+    @LinkMethod
+    public void setInternetServer(LinkCall call) {
+        String server = call.getString("server", "");
+        server = server == null ? "" : server.trim();
+        if (!in.rodix.link.net.LinkRendezvous.validServer(server)) {
+            call.reject("The server address must start with wss://");
+            return;
+        }
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.saveInternetServer(server);
+        if (core.internet != null) core.internet.restart();
+        call.resolve();
+    }
+
+    @LinkMethod
+    public void setInternetConnect(LinkCall call) {
+        boolean enabled = call.getBoolean("enabled", false);
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.saveInternetConnect(enabled);
+        if (core.internet != null) core.internet.restart();
+        call.resolve();
     }
 
     @LinkMethod
     public void setRemoteTailscale(LinkCall call) {
         boolean enabled = call.getBoolean("enabled", false);
-        if (plugin.settings == null) plugin.settings = new LinkSettings(getContext());
-        plugin.settings.saveRemoteTailscale(enabled);
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.saveRemoteTailscale(enabled);
         // Switching it on while away should connect now rather than at the next retry.
-        plugin.connections.refreshConnections(false);
+        core.connections.refreshConnections(false);
         call.resolve();
     }
 
@@ -140,21 +181,23 @@ final class LinkPairing extends LinkFeature {
     @LinkMethod
     public void setVisibility(LinkCall call) {
         boolean enabled = call.getBoolean("enabled", true);
-        if (plugin.settings == null) plugin.settings = new LinkSettings(getContext());
-        plugin.settings.saveDiscoveryVisibility(enabled);
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.saveDiscoveryVisibility(enabled);
         // Visibility only controls whether this device broadcasts its identity over UDP; it still
         // listens for and connects to peers that broadcast.
-        LinkDiscovery.Watcher watcher = plugin.connections.discoveryWatcher != null ? plugin.connections.discoveryWatcher : LinkConnections.sDiscoveryWatcher;
+        // Visibility only controls whether this device broadcasts its identity over UDP; it still
+        // listens for and connects to peers that broadcast.
+        LinkDiscovery.Watcher watcher = core.connections.discoveryWatcher != null ? core.connections.discoveryWatcher : LinkConnections.sDiscoveryWatcher;
         if (watcher != null) {
             watcher.setVisibility(enabled);
         }
 
         // Disconnect untrusted peers immediately instead of waiting for their discovery entries to
         // expire. Paired devices stay connected.
-        if (!enabled && plugin.deviceManager != null) {
-            for (LinkDeviceManager.ConnectedPeerInfo info : plugin.deviceManager.connectedPeers()) {
+        if (!enabled && core.deviceManager != null) {
+            for (LinkDeviceManager.ConnectedPeerInfo info : core.deviceManager.connectedPeers()) {
                 if (!info.trusted) {
-                    plugin.deviceManager.closeConnection(info.identity.deviceId);
+                    core.deviceManager.closeConnection(info.identity.deviceId);
                 }
             }
         }
@@ -167,7 +210,7 @@ final class LinkPairing extends LinkFeature {
         int port = call.getInt("port", 0);
         JSObject ret = new JSObject();
         ret.put("token", LinkGuestAccess.openQr(port));
-        ret.put("fingerprint", plugin.deviceManager.fingerprint());
+        ret.put("fingerprint", core.deviceManager.fingerprint());
         call.resolve(ret);
     }
 
@@ -194,35 +237,35 @@ final class LinkPairing extends LinkFeature {
     @LinkMethod
     public void openPairingWindow(LinkCall call) {
         JSObject ret = new JSObject();
-        ret.put("token", plugin.deviceManager.openPairingWindow());
-        ret.put("fingerprint", plugin.deviceManager.fingerprint());
+        ret.put("token", core.deviceManager.openPairingWindow());
+        ret.put("fingerprint", core.deviceManager.fingerprint());
         call.resolve(ret);
     }
 
     @LinkMethod
     public void refreshPairingToken(LinkCall call) {
         JSObject ret = new JSObject();
-        ret.put("token", plugin.deviceManager.refreshPairingToken());
+        ret.put("token", core.deviceManager.refreshPairingToken());
         call.resolve(ret);
     }
 
     @LinkMethod
     public void closePairingWindow(LinkCall call) {
-        plugin.deviceManager.closePairingWindow();
+        core.deviceManager.closePairingWindow();
         call.resolve(new JSObject());
     }
 
     @LinkMethod
     public void acceptPairing(LinkCall call) {
-        plugin.deviceManager.acceptPairing(call.getString("deviceId"));
+        core.deviceManager.acceptPairing(call.getString("deviceId"));
         call.resolve();
     }
 
     @LinkMethod
     public void cancelPairing(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        if (plugin.deviceManager != null && deviceId != null) {
-            plugin.deviceManager.cancelPairing(deviceId);
+        if (core.deviceManager != null && deviceId != null) {
+            core.deviceManager.cancelPairing(deviceId);
         }
         call.resolve();
     }
@@ -230,14 +273,14 @@ final class LinkPairing extends LinkFeature {
     @LinkMethod
     public void rejectPairing(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        plugin.deviceManager.rejectPairing(deviceId);
+        core.deviceManager.rejectPairing(deviceId);
         Boolean shouldBlock = call.getBoolean("shouldBlock");
         if (Boolean.TRUE.equals(shouldBlock) && deviceId != null) {
             String deviceName = call.getString("deviceName");
             String label = deviceName != null ? deviceName : (deviceId.length() >= 8 ? deviceId.substring(0, 8) : deviceId);
             // Store the IP too: guest joins of untrusted tools are checked by IP only (see
             // LinkBlocklist.isBlocked).
-            String ip = plugin.deviceManager != null ? plugin.deviceManager.remoteAddressOf(deviceId) : null;
+            String ip = core.deviceManager != null ? core.deviceManager.remoteAddressOf(deviceId) : null;
             LinkBlocklist.add(getContext(), deviceId, label, "device", call.getString("deviceType"), ip);
         }
         call.resolve();
@@ -245,11 +288,16 @@ final class LinkPairing extends LinkFeature {
 
     @LinkMethod
     public void getBlocklist(LinkCall call) {
-        JSObject ret = new JSObject();
+        // An unreadable list is reported, not answered as empty: "nothing blocked" would be wrong, and the
+        // blocklist screen shows the error instead.
         try {
+            JSObject ret = new JSObject();
             ret.put("entries", new JSArray(LinkBlocklist.getAll(getContext()).toString()));
-        } catch (Exception ignored) {}
-        call.resolve(ret);
+            call.resolve(ret);
+        } catch (Exception e) {
+            android.util.Log.e("LinkPairing", "Could not read the blocklist", e);
+            call.reject("Could not read the blocklist: " + e.getMessage());
+        }
     }
 
     @LinkMethod
@@ -260,10 +308,10 @@ final class LinkPairing extends LinkFeature {
         if (id != null) {
             // Store the IP too: guest joins of untrusted tools are checked by IP only (see
             // LinkBlocklist.isBlocked).
-            String ip = "device".equals(type) && plugin.deviceManager != null ? plugin.deviceManager.remoteAddressOf(id) : null;
+            String ip = "device".equals(type) && core.deviceManager != null ? core.deviceManager.remoteAddressOf(id) : null;
             LinkBlocklist.add(getContext(), id, label != null ? label : id, type != null ? type : "device", null, ip);
-            if ("device".equals(type) && plugin.deviceManager != null) {
-                plugin.deviceManager.closeConnection(id);
+            if ("device".equals(type) && core.deviceManager != null) {
+                core.deviceManager.closeConnection(id);
             }
         }
         getBlocklist(call);
@@ -279,20 +327,21 @@ final class LinkPairing extends LinkFeature {
     @LinkMethod
     public void unpair(LinkCall call) {
         String deviceId = call.getString("deviceId");
-        if (plugin.deviceManager != null && deviceId != null) {
+        if (core.deviceManager != null && deviceId != null) {
             // Tells the pool, remembers the removal (so members that are offline now cannot bring the
             // device back), then lets go of it.
-            plugin.deviceManager.unpairFromPool(deviceId);
+            core.deviceManager.unpairFromPool(deviceId);
         }
         call.resolve();
     }
 
     @LinkMethod
     public void exitPool(LinkCall call) {
-        if (plugin.deviceManager != null) {
+        if (core.deviceManager != null) {
             LinkTrustStore store = LinkTrustStore.getInstance(getContext());
             for (LinkTrustStore.TrustedDevice d : store.list()) {
-                plugin.deviceManager.unpair(d.deviceId);
+                // Forgotten, not removed: a later pool join brings these devices back.
+                core.deviceManager.unpair(d.deviceId, false);
             }
         }
         call.resolve();
@@ -308,7 +357,11 @@ final class LinkPairing extends LinkFeature {
                 obj.put("deviceId", d.deviceId);
                 obj.put("deviceName", d.deviceName);
                 if (d.lastKnownIp != null) obj.put("lastKnownIp", d.lastKnownIp);
-                obj.put("deviceType", "desktop"); // default assume desktop, updated dynamically on connect
+                // The type the device last reported (kept across restarts), not a guess.
+                // Unknown until it connects or a pool list names it; the UI then shows a neutral icon.
+                String type = LinkShareShortcuts.knownDeviceType(getContext(), core.deviceManager, d.deviceId);
+                if (type != null) obj.put("deviceType", type);
+                if (d.pairedAt > 0) obj.put("pairedAt", d.pairedAt);
                 obj.put("trusted", true);
                 obj.put("connected", false);
                 arr.put(obj);
@@ -326,18 +379,17 @@ final class LinkPairing extends LinkFeature {
     // (resync_all() in core/host.rs).
     @LinkMethod
     public void resyncDevices(LinkCall call) {
-        if (plugin.connections.trustedReconnectRunnable != null) {
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(plugin.connections.trustedReconnectRunnable);
+        if (core.connections.trustedReconnectRunnable != null) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(core.connections.trustedReconnectRunnable);
         }
-        if (plugin.deviceManager != null) {
-            for (String deviceId : plugin.deviceManager.trustedConnectedDeviceIds()) {
+        if (core.deviceManager != null) {
+            for (String deviceId : core.deviceManager.trustedConnectedDeviceIds()) {
                 // Send this device's state to the peer...
-                plugin.sendInitialSync(deviceId);
+                core.sendInitialSync(deviceId);
                 // ...and ask for the peer's, so its sections repopulate in one round trip (answered
                 // by the peer's 'link.resync.request' handler).
-                try {
-                    plugin.deviceManager.sendTo(deviceId, new LinkPacket("link.resync.request", new org.json.JSONObject()));
-                } catch (Exception ignored) {}
+                // Best effort: a peer that is gone resyncs when it next connects.
+                LinkQuiet.bestEffort(() -> core.deviceManager.sendTo(deviceId, new LinkPacket("link.resync.request", new org.json.JSONObject())));
             }
         }
         call.resolve();
@@ -346,57 +398,94 @@ final class LinkPairing extends LinkFeature {
     // Per-device permissions, stored natively by LinkDevicePermissions.
     @LinkMethod
     public void getPermissions(LinkCall call) {
-        JSObject result = new JSObject();
+        // Reported rather than answered as "no permissions", which the UI would show as every switch off;
+        // on an error it keeps what it showed before.
         try {
-            result = new JSObject(LinkDevicePermissions.getAll(getContext()).toString());
-        } catch (Exception ignored) {}
+            call.resolve(new JSObject(LinkDevicePermissions.getAll(getContext()).toString()));
+        } catch (Exception e) {
+            android.util.Log.e("LinkPairing", "Could not read device permissions", e);
+            call.reject("Could not read device permissions: " + e.getMessage());
+        }
+    }
+
+    // Devices whose setup step the user has not answered yet (shown again after a restart).
+    @LinkMethod
+    public void getPermissionSetupPending(LinkCall call) {
+        JSObject result = new JSObject();
+        result.put("deviceIds", new org.json.JSONArray(LinkDevicePermissions.setupPending(getContext())));
         call.resolve(result);
+    }
+
+    @LinkMethod
+    public void completePermissionSetup(LinkCall call) {
+        String deviceId = call.getString("deviceId");
+        if (deviceId == null) {
+            call.reject("deviceId is required");
+            return;
+        }
+        LinkDevicePermissions.completeSetup(getContext(), deviceId);
+        call.resolve();
     }
 
     @LinkMethod
     public void setPermissions(LinkCall call) {
         org.json.JSONObject newPermissions = call.getData();
         org.json.JSONObject oldPermissions = LinkDevicePermissions.getAll(getContext());
-        LinkDevicePermissions.setAll(getContext(), newPermissions);
+        if (!LinkDevicePermissions.setAll(getContext(), newPermissions)) {
+            // Nothing changed, so peers are not told; the UI must not show the toggle as saved.
+            call.reject("Could not save permissions");
+            return;
+        }
+        // A switch turned off ends what it allowed at once, not at the next request: the screen or
+        // camera stream, and the guest sessions and controllers a paired device joined with.
+        core.remoteControl.enforcePermissions();
+        java.util.Iterator<String> changed = newPermissions.keys();
+        while (changed.hasNext()) {
+            String deviceId = changed.next();
+            LinkInputGuestServer guests = LinkRuntime.get().inputGuestServer;
+            if (guests != null) guests.revokeFor(deviceId);
+            LinkJoystickServer controllers = LinkRuntime.get().joystickServer;
+            if (controllers != null) controllers.revokeFor(deviceId);
+        }
 
         // Send each affected peer its updated capabilities, which alone drive section visibility
         // in its UI. When systemvolume/mpris/flashlight/dnd has just been allowed, also send the
         // current state so the newly shown section is not empty. An unset key counts as allowed,
         // as in LinkDevicePermissions.check(), hence optBoolean(..., true).
-        if (plugin.deviceManager != null) {
+        if (core.deviceManager != null) {
             java.util.Iterator<String> keys = newPermissions.keys();
             while (keys.hasNext()) {
                 String deviceId = keys.next();
-                if (!plugin.deviceManager.trustedConnectedDeviceIds().contains(deviceId)) continue;
+                if (!core.deviceManager.trustedConnectedDeviceIds().contains(deviceId)) continue;
                 org.json.JSONObject oldPerm = oldPermissions.optJSONObject(deviceId);
                 org.json.JSONObject newPerm = newPermissions.optJSONObject(deviceId);
                 if (newPerm == null) continue;
 
-                plugin.deviceManager.sendTo(deviceId, LinkCapabilities.createCapabilitiesPacket(getContext(), deviceId));
+                core.deviceManager.sendTo(deviceId, LinkCapabilities.createCapabilitiesPacket(getContext(), deviceId));
 
                 boolean volumeWasAllowed = oldPerm == null || oldPerm.optBoolean("systemvolume", true);
                 boolean volumeNowAllowed = newPerm.optBoolean("systemvolume", true);
                 if (volumeNowAllowed && !volumeWasAllowed) {
                     android.media.AudioManager audio = (android.media.AudioManager) getContext().getSystemService(android.content.Context.AUDIO_SERVICE);
-                    plugin.deviceManager.sendTo(deviceId, LinkSystemVolume.createLocalSinksPacket(audio));
+                    core.deviceManager.sendTo(deviceId, LinkSystemVolume.createLocalSinksPacket(audio));
                 }
 
                 boolean mprisWasAllowed = oldPerm == null || oldPerm.optBoolean("mpris", true);
                 boolean mprisNowAllowed = newPerm.optBoolean("mpris", true);
                 if (mprisNowAllowed && !mprisWasAllowed) {
-                    plugin.deviceManager.sendTo(deviceId, LinkMpris.createLocalStatePacket(getContext()));
+                    core.deviceManager.sendTo(deviceId, LinkMpris.createLocalStatePacket(getContext()));
                 }
 
                 boolean flashlightWasAllowed = oldPerm == null || oldPerm.optBoolean("flashlight", true);
                 boolean flashlightNowAllowed = newPerm.optBoolean("flashlight", true);
                 if (flashlightNowAllowed && !flashlightWasAllowed) {
-                    plugin.deviceManager.sendTo(deviceId, LinkFlashlight.createStatusPacket(LinkFlashlight.isTorchOn()));
+                    core.deviceManager.sendTo(deviceId, LinkFlashlight.createStatusPacket(LinkFlashlight.isTorchOn()));
                 }
 
                 boolean dndWasAllowed = oldPerm == null || oldPerm.optBoolean("dnd", true);
                 boolean dndNowAllowed = newPerm.optBoolean("dnd", true);
                 if (dndNowAllowed && !dndWasAllowed) {
-                    plugin.deviceManager.sendTo(deviceId, LinkDND.createStatusPacket(getContext()));
+                    core.deviceManager.sendTo(deviceId, LinkDND.createStatusPacket(getContext()));
                 }
             }
         }
@@ -410,18 +499,18 @@ final class LinkPairing extends LinkFeature {
     public void getConnectedDevices(LinkCall call) {
         try {
             JSArray arr = new JSArray();
-            if (plugin.deviceManager != null) {
+            if (core.deviceManager != null) {
                 LinkTrustStore store = LinkTrustStore.getInstance(getContext());
-                for (LinkDeviceManager.ConnectedPeerInfo info : plugin.deviceManager.connectedPeers()) {
+                for (LinkDeviceManager.ConnectedPeerInfo info : core.deviceManager.connectedPeers()) {
                     JSObject obj = new JSObject();
                     obj.put("deviceId", info.identity.deviceId);
                     LinkTrustStore.TrustedDevice trustedDev = store.get(info.identity.deviceId);
                     String name = (trustedDev != null && trustedDev.deviceName != null) ? trustedDev.deviceName : info.identity.deviceName;
                     obj.put("deviceName", name);
-                    String remoteIp = plugin.deviceManager.remoteAddressOf(info.identity.deviceId);
+                    String remoteIp = core.deviceManager.remoteAddressOf(info.identity.deviceId);
                     if (remoteIp != null) {
                         obj.put("ipAddress", remoteIp);
-                        obj.put("link", LinkTailscale.isTailscaleAddr(remoteIp) ? "remote" : "lan");
+                        obj.put("link", LinkTailscale.isRemoteAddr(remoteIp) ? "remote" : "lan");
                     }
                     obj.put("deviceType", info.identity.deviceType);
                     obj.put("incomingCapabilities", new JSArray(info.identity.incomingCapabilities));
@@ -452,14 +541,14 @@ final class LinkPairing extends LinkFeature {
             call.reject("Missing deviceId or name");
             return;
         }
-        if (plugin.deviceManager == null || !plugin.deviceManager.trustedConnectedDeviceIds().contains(deviceId)) {
+        if (core.deviceManager == null || !core.deviceManager.trustedConnectedDeviceIds().contains(deviceId)) {
             call.reject("Device must be connected to be renamed");
             return;
         }
         try {
             org.json.JSONObject body = new org.json.JSONObject();
             body.put("deviceName", name);
-            plugin.deviceManager.sendTo(deviceId, new LinkPacket("link.rename.request", body));
+            core.deviceManager.sendTo(deviceId, new LinkPacket("link.rename.request", body));
             call.resolve();
         } catch (Exception e) {
             call.reject("Failed to send rename request: " + e.getMessage());
@@ -471,27 +560,27 @@ final class LinkPairing extends LinkFeature {
         String newName = call.getString("name");
         String applied = LinkIdentity.saveDeviceName(getContext(), newName);
         try {
-            plugin.myIdentity = LinkIdentity.loadOrCreate(getContext(), LinkCapabilitiesSchema.CAPABILITIES, LinkCapabilitiesSchema.CAPABILITIES);
-            if (plugin.deviceManager != null) {
-                plugin.deviceManager.updateMyIdentity(plugin.myIdentity);
+            core.myIdentity = LinkIdentity.loadOrCreate(getContext(), LinkCapabilitiesSchema.CAPABILITIES, LinkCapabilitiesSchema.CAPABILITIES);
+            if (core.deviceManager != null) {
+                core.deviceManager.updateMyIdentity(core.myIdentity);
             }
-            if (plugin.connections.discoveryWatcher != null) {
-                plugin.connections.discoveryWatcher.updateLocalIdentity(plugin.myIdentity);
+            if (core.connections.discoveryWatcher != null) {
+                core.connections.discoveryWatcher.updateLocalIdentity(core.myIdentity);
             }
             if (LinkConnections.sDiscoveryWatcher != null) {
-                LinkConnections.sDiscoveryWatcher.updateLocalIdentity(plugin.myIdentity);
+                LinkConnections.sDiscoveryWatcher.updateLocalIdentity(core.myIdentity);
             }
         } catch (Exception e) {
             android.util.Log.e(TAG, "Failed to reload identity in renameDevice", e);
         }
         // Tell connected peers so their view updates without reconnecting. Not feature-gated.
-        if (plugin.deviceManager != null) {
+        if (core.deviceManager != null) {
             try {
                 org.json.JSONObject body = new org.json.JSONObject();
                 body.put("deviceName", applied);
                 LinkPacket renamePacket = new LinkPacket("link.rename", body);
-                for (String peerId : plugin.deviceManager.trustedConnectedDeviceIds()) {
-                    plugin.deviceManager.sendTo(peerId, renamePacket);
+                for (String peerId : core.deviceManager.trustedConnectedDeviceIds()) {
+                    core.deviceManager.sendTo(peerId, renamePacket);
                 }
             } catch (Exception e) {
                 android.util.Log.e(TAG, "Failed to broadcast own rename", e);

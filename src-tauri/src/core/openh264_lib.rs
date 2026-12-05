@@ -9,6 +9,7 @@
 // Only the encoder on this PC needs the library: phones encode with their own hardware, and the
 // WebView decodes what the PC receives.
 
+use crate::error::LinkError;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -46,11 +47,10 @@ pub fn is_installed(config_dir: &Path) -> bool {
     let path = library_path(config_dir);
     let Ok(meta) = std::fs::metadata(&path) else { return false };
     let stamp = meta.modified().ok().map(|modified| (meta.len(), modified));
-    if let (Some((len, modified)), Ok(verified)) = (stamp, VERIFIED.lock()) {
-        if verified.as_ref().is_some_and(|(p, l, m)| *p == path && *l == len && *m == modified) {
+    if let (Some((len, modified)), Ok(verified)) = (stamp, VERIFIED.lock())
+        && verified.as_ref().is_some_and(|(p, l, m)| *p == path && *l == len && *m == modified) {
             return true;
         }
-    }
     let ok = std::fs::read(&path).map(|bytes| sha256_hex(&bytes) == SHA256_HEX).unwrap_or(false);
     if let (true, Some((len, modified)), Ok(mut verified)) = (ok, stamp, VERIFIED.lock()) {
         *verified = Some((path, len, modified));
@@ -69,7 +69,7 @@ pub fn status(config_dir: &Path) -> Value {
 
 /// Downloads, unpacks and verifies the library. Blocking; call it from a worker thread.
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub fn install(config_dir: &Path) -> Result<(), String> {
+pub fn install(config_dir: &Path) -> Result<(), LinkError> {
     use std::io::Read;
 
     if is_installed(config_dir) {
@@ -112,17 +112,17 @@ pub fn install(config_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(all(windows, target_arch = "x86_64")))]
-pub fn install(_config_dir: &Path) -> Result<(), String> {
+pub fn install(_config_dir: &Path) -> Result<(), LinkError> {
     Err("The H.264 video component is only available for 64-bit Windows.".into())
 }
 
 /// Loads the library for the encoder. The openh264 crate checks the file against its own list of Cisco's
 /// published hashes as well, on top of the check above.
-pub fn load_api(config_dir: &Path) -> Result<openh264::OpenH264API, String> {
+pub fn load_api(config_dir: &Path) -> Result<openh264::OpenH264API, LinkError> {
     if !is_installed(config_dir) {
         return Err(NOT_INSTALLED.into());
     }
-    openh264::OpenH264API::from_blob_path(library_path(config_dir)).map_err(|e| format!("Could not load the video component: {e}"))
+    (openh264::OpenH264API::from_blob_path(library_path(config_dir)).map_err(|e| format!("Could not load the video component: {e}"))).map_err(crate::error::LinkError::from)
 }
 
 #[cfg(all(test, windows, target_arch = "x86_64"))]
@@ -138,7 +138,7 @@ mod tests {
     fn downloads_verifies_loads_and_encodes() {
         let dir = std::env::temp_dir().join(format!("link-h264-test-{}", std::process::id()));
         assert!(!is_installed(&dir));
-        assert_eq!(load_api(&dir).err().as_deref(), Some(NOT_INSTALLED));
+        assert_eq!(load_api(&dir).err().map(|e| e.message).as_deref(), Some(NOT_INSTALLED));
 
         install(&dir).expect("download and verify");
         assert!(is_installed(&dir));
@@ -155,7 +155,7 @@ mod tests {
         // A file that is not Cisco's must be refused.
         std::fs::write(library_path(&dir), b"not the real library").unwrap();
         assert!(!is_installed(&dir));
-        assert_eq!(load_api(&dir).err().as_deref(), Some(NOT_INSTALLED));
+        assert_eq!(load_api(&dir).err().map(|e| e.message).as_deref(), Some(NOT_INSTALLED));
 
         std::fs::remove_dir_all(&dir).ok();
     }

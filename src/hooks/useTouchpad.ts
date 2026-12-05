@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { LinkApi } from '../vite-env';
+import { sendOrReport, sendQuietly } from '../components/overlays/sendInput';
+import { link } from '../bridge/link';
 
 interface UseTouchpadOptions {
   deviceId: string;
@@ -17,10 +18,11 @@ const LONG_PRESS_MS = 450;
  * Touchpad gestures for a remote cursor: one finger drags the cursor, a tap is a left click, a
  * two-finger tap a right click, two fingers scroll, a double tap or a press and hold click-drags.
  * Shared by the Remote Input surface for a PC and the touchpad mode for a TV; both send the same
- * relative moves and clicks (sendMouse*), never absolute positions.
+ * relative moves and clicks (sendMouse*), never absolute positions. Moves, scrolls and drags are a stream and
+ * fail quietly; a tap's click is a discrete press, so its failure is shown.
  */
 export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, enabled = true }: UseTouchpadOptions) {
-  const linkApi = (window as any).link as LinkApi;
+  const linkApi = link;
 
   const touchpadLast = useRef<{ x: number; y: number } | null>(null);
   const touchpadLastScroll = useRef<{ x: number; y: number } | null>(null);
@@ -41,17 +43,17 @@ export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, 
   const mouseAccumulated = useRef({ dx: 0, dy: 0, scrollDx: 0, scrollDy: 0 });
 
   useEffect(() => {
-    if (!linkApi || !enabled) return;
+    if (!enabled) return;
 
     const batchInterval = setInterval(() => {
       const { dx, dy, scrollDx, scrollDy } = mouseAccumulated.current;
       if (dx !== 0 || dy !== 0) {
-        linkApi.sendMouseMove(deviceId, dx, dy);
+        sendQuietly(linkApi.sendMouseMove(deviceId, dx, dy));
         mouseAccumulated.current.dx = 0;
         mouseAccumulated.current.dy = 0;
       }
       if (scrollDx !== 0 || scrollDy !== 0) {
-        linkApi.sendMouseScroll(deviceId, scrollDx, scrollDy);
+        sendQuietly(linkApi.sendMouseScroll(deviceId, scrollDx, scrollDy));
         mouseAccumulated.current.scrollDx = 0;
         mouseAccumulated.current.scrollDy = 0;
       }
@@ -61,7 +63,7 @@ export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, 
       clearInterval(batchInterval);
       if (longPressTimer.current) clearTimeout(longPressTimer.current);
       if (isDoubleTapDrag.current || isLongPressDrag.current) {
-        linkApi.sendMouseDrag(deviceId, false);
+        sendQuietly(linkApi.sendMouseDrag(deviceId, false));
       }
     };
   }, [deviceId, linkApi, enabled]);
@@ -74,12 +76,12 @@ export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, 
     const delta = now - lastTapTime.current;
     if (delta < 400 && lastTapTime.current > 0) {
       isDoubleTapDrag.current = true;
-      linkApi?.sendMouseDrag(deviceId, true);
+      sendQuietly(linkApi.sendMouseDrag(deviceId, true));
     } else {
       longPressTimer.current = setTimeout(() => {
         if (isPressed.current && !hasMoved.current && !isDoubleTapDrag.current) {
           isLongPressDrag.current = true;
-          linkApi?.sendMouseDrag(deviceId, true);
+          sendQuietly(linkApi.sendMouseDrag(deviceId, true));
         }
       }, LONG_PRESS_MS);
     }
@@ -117,7 +119,6 @@ export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, 
 
   const handleTouchMove = (e: React.TouchEvent) => {
     e.preventDefault();
-    if (!linkApi) return;
 
     if (e.touches.length === 1 && touchpadLast.current) {
       const t = e.touches[0];
@@ -165,7 +166,6 @@ export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, 
 
   const handleTouchEnd = (e: React.TouchEvent) => {
     e.preventDefault();
-    if (!linkApi) return;
 
     isPressed.current = false;
     if (longPressTimer.current) {
@@ -178,19 +178,19 @@ export function useTouchpad({ deviceId, transformDelta = identity, sensitivity, 
 
     if (isLongPressDrag.current) {
       isLongPressDrag.current = false;
-      linkApi.sendMouseDrag(deviceId, false);
+      sendQuietly(linkApi.sendMouseDrag(deviceId, false));
       lastTapTime.current = 0;
     } else if (isDoubleTapDrag.current) {
       isDoubleTapDrag.current = false;
-      linkApi.sendMouseDrag(deviceId, false);
+      sendQuietly(linkApi.sendMouseDrag(deviceId, false));
       lastTapTime.current = 0;
     } else if (e.touches.length === 0 && !hasMoved.current && duration < 300) {
       // Decided from the peak finger count (see maxTouches).
       if (maxTouches.current >= 2) {
-        linkApi.sendMouseClick(deviceId, 'right');
+        sendOrReport(linkApi.sendMouseClick(deviceId, 'right'));
         lastTapTime.current = 0;
       } else {
-        linkApi.sendMouseClick(deviceId, 'left');
+        sendOrReport(linkApi.sendMouseClick(deviceId, 'left'));
         lastTapTime.current = now;
       }
     }

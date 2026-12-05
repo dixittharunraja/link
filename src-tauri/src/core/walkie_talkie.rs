@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -61,7 +62,7 @@ async fn guest_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
     // Registered before the PIN prompt: the host UI sends its first signal the moment it accepts,
     // and that has to queue behind the admission rather than find nobody there.
     let (tx, mut rx) = mpsc::channel::<Outgoing>(64);
-    manager.walkie.guests.lock().map(|mut g| g.insert(conn_id.clone(), Guest { ip: guest.remote_ip.clone(), tx })).ok();
+    manager.features.walkie.guests.lock().map(|mut g| g.insert(conn_id.clone(), Guest { ip: guest.remote_ip.clone(), tx })).ok();
     // The UI admits a member only on an explicit accept, so a paired device (which skips the PIN)
     // is announced as joined here instead. It is listed under the name it sends, which is current;
     // the paired record may still hold the name it had when it was paired.
@@ -69,7 +70,7 @@ async fn guest_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
         manager.emit_event("walkie-talkie-guest-joined", json!([conn_id, guest.remote_ip, name])).await;
     }
     if manager.confirm_guest(&mut guest, &conn_id, Some(name), "walkie-talkie-guest-pin-pending", vec![]).await != Decision::Accept {
-        manager.walkie.guests.lock().map(|mut g| g.remove(&conn_id)).ok();
+        manager.features.walkie.guests.lock().map(|mut g| g.remove(&conn_id)).ok();
         return;
     }
 
@@ -95,36 +96,36 @@ async fn guest_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
             }
         }
     }
-    manager.walkie.guests.lock().map(|mut g| g.remove(&conn_id)).ok();
+    manager.features.walkie.guests.lock().map(|mut g| g.remove(&conn_id)).ok();
     manager.emit_event("walkie-talkie-guest-left", json!(conn_id)).await;
 }
 
 impl DeviceManager {
-    pub async fn start_walkie_talkie_listener(self: &Arc<Self>) -> Result<u16, String> {
-        if self.walkie.server.lock().map(|s| s.is_some()).unwrap_or(false) {
+    pub async fn start_walkie_talkie_listener(self: &Arc<Self>) -> Result<u16, LinkError> {
+        if self.features.walkie.server.lock().map(|s| s.is_some()).unwrap_or(false) {
             return Ok(WALKIE_TALKIE_PORT);
         }
         let handle = self.serve_guests(WALKIE_TALKIE_PORT, "Walkie-talkie guest listener", guest_connection).await?;
-        self.walkie.server.lock().map(|mut s| *s = Some(handle)).ok();
+        self.features.walkie.server.lock().map(|mut s| *s = Some(handle)).ok();
         Ok(WALKIE_TALKIE_PORT)
     }
 
     pub async fn stop_walkie_talkie_listener(&self) {
-        if let Some(handle) = self.walkie.server.lock().ok().and_then(|mut s| s.take()) {
+        if let Some(handle) = self.features.walkie.server.lock().ok().and_then(|mut s| s.take()) {
             handle.abort();
         }
-        let guests: Vec<Guest> = self.walkie.guests.lock().map(|mut g| g.drain().map(|(_, v)| v).collect()).unwrap_or_default();
+        let guests: Vec<Guest> = self.features.walkie.guests.lock().map(|mut g| g.drain().map(|(_, v)| v).collect()).unwrap_or_default();
         for guest in guests {
             let _ = guest.tx.send(Outgoing::Kick).await;
         }
     }
 
     fn walkie_guest(&self, conn_id: &str) -> Option<mpsc::Sender<Outgoing>> {
-        self.walkie.guests.lock().ok()?.get(conn_id).map(|g| g.tx.clone())
+        self.features.walkie.guests.lock().ok()?.get(conn_id).map(|g| g.tx.clone())
     }
 
     pub fn walkie_guest_ip(&self, conn_id: &str) -> Option<String> {
-        self.walkie.guests.lock().ok()?.get(conn_id).map(|g| g.ip.clone())
+        self.features.walkie.guests.lock().ok()?.get(conn_id).map(|g| g.ip.clone())
     }
 
     pub async fn walkie_guest_signal(&self, conn_id: &str, kind: &str, body: Value) {
@@ -141,7 +142,7 @@ impl DeviceManager {
 
     // ---- joining someone else's session as a guest ----
 
-    pub async fn join_walkie_talkie_guest(self: &Arc<Self>, host: &str) -> Result<(), String> {
+    pub async fn join_walkie_talkie_guest(self: &Arc<Self>, host: &str) -> Result<(), LinkError> {
         self.leave_walkie_talkie_guest().await;
         // A host lists every address it has and only some are reachable from here: try them together
         // and keep whichever answers first.
@@ -153,17 +154,17 @@ impl DeviceManager {
         let (mut ws, server_cert) = match futures_util::future::select_ok(attempts).await {
             Ok((connected, _)) => connected,
             Err(message) => {
-                self.emit_event("walkie-talkie-host-error", json!({ "message": message })).await;
+                self.emit_event("walkie-talkie-host-error", json!({ "message": message.message })).await;
                 return Ok(());
             }
         };
         let (tx, mut rx) = mpsc::channel::<ClientCommand>(32);
-        self.walkie.client.lock().map(|mut c| *c = Some(tx)).ok();
+        self.features.walkie.client.lock().map(|mut c| *c = Some(tx)).ok();
 
         // The host's certificate is known from the handshake, so the PIN is computed locally.
-        let pin = self.client_pin(&server_cert);
+        let pin = self.client_pin(&ws, &server_cert);
         self.emit_event("walkie-talkie-guest-pin-computed", json!({ "pin": pin })).await;
-        let name = self.device_name.read().await.clone();
+        let name = self.stores.device_name.read().await.clone();
         send_json(&mut ws, json!({ "type": "join-guest", "deviceName": name })).await;
 
         let manager = self.clone();
@@ -196,7 +197,7 @@ impl DeviceManager {
                     }
                 }
             }
-            manager.walkie.client.lock().map(|mut c| *c = None).ok();
+            manager.features.walkie.client.lock().map(|mut c| *c = None).ok();
             let event = if graceful { "walkie-talkie-host-ended" } else { "walkie-talkie-host-closed" };
             manager.emit_event(event, json!({ "reason": reason })).await;
         });
@@ -204,14 +205,14 @@ impl DeviceManager {
     }
 
     pub async fn leave_walkie_talkie_guest(&self) {
-        let tx = self.walkie.client.lock().ok().and_then(|mut c| c.take());
+        let tx = self.features.walkie.client.lock().ok().and_then(|mut c| c.take());
         if let Some(tx) = tx {
             let _ = tx.send(ClientCommand::Leave).await;
         }
     }
 
     pub async fn send_walkie_talkie_guest_message(&self, kind: &str, body: Value) {
-        let tx = self.walkie.client.lock().ok().and_then(|c| c.clone());
+        let tx = self.features.walkie.client.lock().ok().and_then(|c| c.clone());
         if let Some(tx) = tx {
             let _ = tx.send(ClientCommand::Send(kind.to_string(), body)).await;
         }

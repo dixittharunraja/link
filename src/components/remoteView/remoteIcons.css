@@ -1,0 +1,57 @@
+/* Shared remote-surface controls (RemoteIcons.tsx). Class prefix: ri-.
+   The colours carry !important because the app-wide button rules (the light theme's has a very high
+   specificity) would otherwise win, as the inline styles these replace did not let them. A caller's own
+   inline style still sets the size and padding. */
+
+.ri-icon-btn {
+  padding: 10px 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  transition: all 0.15s ease;
+  background: rgba(127, 127, 127, 0.06) !important;
+  color: var(--text-color) !important;
+  border: 1px solid var(--border-color) !important;
+  box-shadow: none !important;
+}
+.ri-icon-btn.ri-icon-btn--active {
+  background: var(--accent-solid, #0077a8) !important;
+  color: var(--btn-primary-text) !important;
+  box-shadow: 0 0 12px var(--accent-color) !important;
+}
+
+.ri-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ri-header-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  padding: 6px;
+  border-radius: 10px;
+}
+.ri-header-btn.ri-view-btn {
+  background: rgba(255, 255, 255, 0.05) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+.ri-header-btn.ri-close-btn {
+  background: rgba(239, 68, 68, 0.15) !important;
+  border: 1px solid rgba(239, 68, 68, 0.5) !important;
+  color: var(--danger-text) !important;
+}
+
+/* Receives the phone's soft keyboard without being seen. */
+.ri-soft-input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  width: 1px;
+  height: 1px;
+}

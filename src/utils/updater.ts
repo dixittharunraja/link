@@ -3,6 +3,8 @@
 // Releases are published on the project's own repository, one tag per version (v0.1.0, v0.2.0, ...),
 // so each download is tied to the exact source it was built from. Nothing is downloaded here; the user is
 // sent to the release page.
+import { errorMessage } from './errors';
+import { t } from '../i18n';
 
 interface ReleaseAsset {
   name: string;
@@ -62,12 +64,12 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
     const res = await fetch(`https://api.github.com/repos/${RELEASE_REPO}/releases/latest`, {
       headers: { Accept: 'application/vnd.github.v3+json' },
     });
-    if (res.status === 404) return none('No releases published yet.');
+    if (res.status === 404) return none(t('common.update.none'));
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
 
     const data = await res.json();
     const version = versionOfRelease(data.tag_name, data.name, data.body);
-    if (!version) return none('The latest release does not say which version it is.');
+    if (!version) return none(t('common.update.noVersion'));
 
     return {
       hasUpdate: compareVersions(CURRENT_VERSION, version) > 0,
@@ -79,10 +81,10 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
         body: data.body || '',
         publishedAt: data.published_at || '',
         htmlUrl: data.html_url || `https://github.com/${RELEASE_REPO}/releases`,
-        assets: (data.assets || []).map((a: any) => ({ name: a.name, size: a.size, browser_download_url: a.browser_download_url })),
+        assets: (data.assets || []).map((a: ReleaseAsset) => ({ name: a.name, size: a.size, browser_download_url: a.browser_download_url })),
       },
     };
-  } catch (err: any) {
-    return none(err?.message || 'Failed to check for updates. Check your internet connection.');
+  } catch (err) {
+    return none(errorMessage(err, t('common.update.failed')));
   }
 }

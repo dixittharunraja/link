@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
+import { Terminal } from 'lucide-react';
 import { IS_ANDROID } from '../utils/platform';
+import EmptyState from './shared/EmptyState';
+import { t } from '../i18n';
+import '../i18n/en/commands';
+import { toast } from '../utils/toast';
+import { errorMessage } from '../utils/errors';
+import { link } from '../bridge/link';
+import './tabs/commands.css';
 
 interface CommandEntry {
   name: string;
@@ -8,7 +16,8 @@ interface CommandEntry {
 
 interface CommandsTabProps {
   commands: Record<string, CommandEntry>;
-  onAddCommand: (key: string, name: string, command: string) => void;
+  /** Resolves false when the save was refused (declined on the PC); the form then keeps what was typed. */
+  onAddCommand: (key: string, name: string, command: string) => Promise<boolean>;
   onRemoveCommand: (key: string) => void;
 }
 
@@ -41,7 +50,7 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
 
   const handleBrowse = async () => {
     try {
-      const selectedPath = await window.link?.pickCommandFile?.();
+      const selectedPath = await link.pickCommandFile();
       if (!selectedPath) return;
 
       setCmdCommand(selectedPath);
@@ -51,7 +60,7 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
         const rawName = selectedPath.split(/[\\/]/).pop() || '';
         const cleanName = rawName.replace(/\.[^/.]+$/, ''); // remove extension
         if (cleanName) {
-          // Format e.g. "photoshop" -> "Photoshop" or "open_browser" -> "Open Browser"
+          // Format e.g. "open_browser" -> "Open Browser"
           const formatted = cleanName
             .replace(/[_-]+/g, ' ')
             .replace(/\b\w/g, (c) => c.toUpperCase());
@@ -60,6 +69,7 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
       }
     } catch (err) {
       console.error('Failed to pick file:', err);
+      toast.error(t('commands.pickFailed', { reason: errorMessage(err) }));
     }
   };
 
@@ -71,9 +81,15 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
     // Auto-generate key from name (e.g. "open_photoshop")
     const key = generateSlugKey(name, keys);
 
-    onAddCommand(key, name, command);
-    setCmdName('');
-    setCmdCommand('');
+    onAddCommand(key, name, command).then(
+      (saved) => {
+        if (!saved) return;
+        setCmdName('');
+        setCmdCommand('');
+      },
+      // A refusal normally resolves false; a rejection (the bridge failed) keeps the form too, and says why.
+      (err: unknown) => toast.error(t('commands.addFailed', { reason: errorMessage(err) })),
+    );
   };
 
   const isDesktop = !IS_ANDROID;
@@ -81,37 +97,30 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
   return (
     <div id="tab-commands" className="tab-content active">
       <div className="card">
-        <div className="card-title">Configured Shell Commands & Apps</div>
+        <h2 className="card-title">{t('commands.listTitle')}</h2>
         <div id="commands-list">
           {keys.length === 0 ? (
-            <div style={{ color: 'var(--text-muted)', fontSize: '12px', fontStyle: 'italic' }}>
-              No commands or applications configured
-            </div>
+            <EmptyState icon={Terminal} title={t('commands.emptyTitle')} hint={t('commands.emptyHint')} />
           ) : (
             keys.map((key) => {
               const entry = commands[key];
               return (
-                <div key={key} className="peer-row" style={{ padding: '12px 14px' }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, flex: 1, marginRight: '12px' }}>
-                    <span style={{ fontSize: '13.5px', fontWeight: 600 }}>
+                <div key={key} className="peer-row tab-cmd-row">
+                  <div className="tab-cmd-text">
+                    <span className="truncate tab-cmd-name" title={entry.name}>
                       {entry.name}
                     </span>
-                    <span
-                      style={{
-                        color: 'var(--text-muted)',
-                        fontFamily: 'monospace',
-                        fontSize: '11px',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                      title={entry.command}
-                    >
+                    <span className="tab-cmd-command" title={entry.command}>
                       {entry.command}
                     </span>
                   </div>
-                  <button onClick={() => onRemoveCommand(key)} style={{ padding: '4px 10px', fontSize: '11.5px', flexShrink: 0 }}>
-                    Remove
+                  <button
+                    type="button"
+                    className="tab-cmd-remove"
+                    onClick={() => onRemoveCommand(key)}
+                    aria-label={t('commands.removeNamed', { name: entry.name })}
+                  >
+                    {t('commands.remove')}
                   </button>
                 </div>
               );
@@ -121,24 +130,26 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
       </div>
 
       <div className="card">
-        <div className="card-title">Add Command or Application</div>
-        <div className="flex-row" style={{ flexWrap: 'wrap', gap: '10px', alignItems: 'stretch' }}>
+        <h2 className="card-title">{t('commands.addTitle')}</h2>
+        <div className="flex-row tab-cmd-form">
           <input
             id="cmdName"
             type="text"
-            placeholder="Name (e.g. Open Photoshop / Mute Volume)"
+            className="tab-cmd-name-input"
+            placeholder={t('commands.namePlaceholder')}
+            aria-label={t('commands.nameLabel')}
             value={cmdName}
             onChange={(e) => setCmdName(e.target.value)}
-            style={{ flexGrow: 1, flexBasis: '200px', minWidth: '160px' }}
           />
-          <div style={{ display: 'flex', flexGrow: 2, flexBasis: '280px', minWidth: '220px', gap: '8px' }}>
+          <div className="tab-cmd-command-group">
             <input
               id="cmdCommand"
               type="text"
-              placeholder="Command or File Path (e.g. C:\App.exe or nircmd.exe)"
+              className="tab-cmd-command-input"
+              placeholder={t('commands.commandPlaceholder')}
+              aria-label={t('commands.commandLabel')}
               value={cmdCommand}
               onChange={(e) => setCmdCommand(e.target.value)}
-              style={{ flexGrow: 1, minWidth: 0 }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleAdd();
               }}
@@ -146,45 +157,22 @@ const CommandsTab: React.FC<CommandsTabProps> = ({
             {isDesktop && (
               <button
                 type="button"
+                className="tab-cmd-browse"
                 onClick={handleBrowse}
-                title="Browse for application or file"
-                style={{
-                  padding: '10px 16px',
-                  fontSize: '13px',
-                  whiteSpace: 'nowrap',
-                  background: 'rgba(255, 255, 255, 0.05)',
-                  border: '1px solid var(--border-color)',
-                  color: 'var(--text-color)',
-                  borderRadius: '8px',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexShrink: 0,
-                }}
+                title={t('commands.browseTitle')}
               >
-                Browse...
+                {t('commands.browse')}
               </button>
             )}
           </div>
           <button
             id="addCommandBtn"
+            type="button"
+            className="tab-cmd-add"
             onClick={handleAdd}
             disabled={!cmdName.trim() || !cmdCommand.trim()}
-            style={{
-              padding: '10px 20px',
-              fontSize: '13px',
-              fontWeight: 600,
-              whiteSpace: 'nowrap',
-              borderRadius: '8px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              opacity: (!cmdName.trim() || !cmdCommand.trim()) ? 0.45 : 1,
-              cursor: (!cmdName.trim() || !cmdCommand.trim()) ? 'not-allowed' : 'pointer',
-              flexShrink: 0,
-            }}
           >
-            Add Command
+            {t('commands.add')}
           </button>
         </div>
       </div>

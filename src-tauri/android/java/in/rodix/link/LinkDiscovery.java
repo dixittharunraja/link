@@ -1,5 +1,8 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+
 import android.net.wifi.WifiManager;
 import android.content.Context;
 import org.json.JSONObject;
@@ -29,8 +32,8 @@ public class LinkDiscovery {
         private final ExpiryListener expiryListener;
         private final Context context;
         private DatagramSocket rxSocket;
-        private Thread rxThread;
-        private Thread txThread;
+        private LinkExecutors.Loop rxThread;
+        private LinkExecutors.Loop txThread;
         private volatile boolean running = false;
         private volatile boolean visibilityEnabled = false;
 
@@ -46,7 +49,10 @@ public class LinkDiscovery {
         // yet) and slowly once every paired device is connected. A device that hears a stranger it has not seen
         // announces at once, so discovery stays quick whatever pace each side is at.
         private static final long FAST_INTERVAL_MS = 2000;
-        private static final long SLOW_INTERVAL_MS = 30000;
+        // Each announcement states its interval and peers expire this device by it, so the slow pace can be long:
+        // with everything connected it only keeps this phone listed for a new device, which gets an instant reply
+        // to its own announcement anyway.
+        private static final long SLOW_INTERVAL_MS = 120000;
         // The fast pace only lasts this long; after it a still-missing device is looked for every
         // FAST_BACKOFF_INTERVAL_MS, until the network changes or the search starts over. Matches
         // core/discovery.rs.
@@ -62,7 +68,8 @@ public class LinkDiscovery {
         private final Map<String, Long> discoveredPeerIntervalMs = new ConcurrentHashMap<>();
 
         public Watcher(Context context, LinkIdentity.Identity localIdentity, String myCertFingerprint, Listener listener, ExpiryListener expiryListener) {
-            this.context = context;
+            // Application context: this object outlives the activity in a static field (see its owner).
+            this.context = context.getApplicationContext();
             this.localIdentity = localIdentity;
             this.myCertFingerprint = myCertFingerprint != null ? myCertFingerprint : "";
             this.listener = listener;
@@ -153,7 +160,7 @@ public class LinkDiscovery {
 
             // The receiver runs regardless of this device's visibility setting, so other devices'
             // broadcasts keep their last-seen times current.
-            rxThread = new Thread(() -> {
+            rxThread = LinkExecutors.startLoop("link-discovery-rx", () -> {
                 try {
                     rxSocket = new DatagramSocket(null);
                     rxSocket.setReuseAddress(true);
@@ -173,8 +180,10 @@ public class LinkDiscovery {
                                 JSONObject body = packet.optJSONObject("body");
                                 if (body != null) {
                                     LinkIdentity.Identity peer = LinkIdentity.Identity.fromJson(body);
-                                    boolean isPaired = trustStore().isPaired(peer.deviceId);
-                                    if (!peer.deviceId.equals(localIdentity.deviceId) && (isPaired || peer.visibility)) {
+                                    // A malformed id is not shown or dialled: the connection would refuse it anyway.
+                                    boolean validId = LinkIdentity.isValidDeviceId(peer.deviceId);
+                                    boolean isPaired = validId && trustStore().isPaired(peer.deviceId);
+                                    if (validId && !peer.deviceId.equals(localIdentity.deviceId) && (isPaired || peer.visibility)) {
                                         noteSeen(peer.deviceId, body);
                                         String senderIp = datagram.getAddress().getHostAddress();
                                         listener.onDeviceDiscovered(senderIp, peer);
@@ -204,7 +213,9 @@ public class LinkDiscovery {
                                                     listener.onDeviceDiscovered(senderIp, matched);
                                                     break;
                                                 }
-                                            } catch (Exception ignored) {}
+                                            } catch (Exception ignored) {
+                                                // A stored certificate that does not parse cannot match; try the next device.
+                                            }
                                         }
                                     }
                                 }
@@ -217,12 +228,10 @@ public class LinkDiscovery {
                 } catch (Exception e) {
                     android.util.Log.e("LinkDiscovery", "Failed to bind receiver socket", e);
                 }
-            }, "link-discovery-rx");
-            rxThread.setDaemon(true);
-            rxThread.start();
+            });
 
             // Broadcasts this device's announcement and expires peers that have gone silent.
-            txThread = new Thread(() -> {
+            txThread = LinkExecutors.startLoop("link-discovery-tx", () -> {
                 while (running) {
                     // Said in the announcement and then waited, so peers expire this device on the same pace.
                     long interval = currentInterval();
@@ -261,9 +270,7 @@ public class LinkDiscovery {
                         if (!running) break;
                     }
                 }
-            }, "link-discovery-tx");
-            txThread.setDaemon(true);
-            txThread.start();
+            });
         }
 
         /** This device's announcement: full identity when visible, an anonymous token for paired devices otherwise. */
@@ -367,6 +374,8 @@ public class LinkDiscovery {
         public void setFastMode(boolean fast) {
             boolean wasFast = fastMode;
             fastMode = fast;
+            LinkMdns m = mdns;
+            if (m != null) m.setSearching(fast);
             if (fast != wasFast) updateMulticastLock();
             if (fast && !wasFast) {
                 fastSince = System.currentTimeMillis();
@@ -410,16 +419,12 @@ public class LinkDiscovery {
             }
 
             if (multicastLock != null) {
-                try {
-                    if (multicastLock.isHeld()) multicastLock.release();
-                } catch (Exception ignored) {}
+                LinkQuiet.release(multicastLock);
                 multicastLock = null;
             }
 
             if (rxSocket != null) {
-                try {
-                    rxSocket.close();
-                } catch (Exception ignored) {}
+                LinkQuiet.close(rxSocket);
                 rxSocket = null;
             }
 
@@ -455,9 +460,7 @@ public class LinkDiscovery {
                 android.util.Log.e("LinkDiscovery", "Failed to query network interfaces", e);
             }
             if (addresses.isEmpty()) {
-                try {
-                    addresses.add(InetAddress.getByName("255.255.255.255"));
-                } catch (Exception ignored) {}
+                LinkQuiet.bestEffort(() -> addresses.add(InetAddress.getByName("255.255.255.255")));
             }
             return addresses;
         }

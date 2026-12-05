@@ -9,6 +9,7 @@
 // DeviceManager::stop_screen_share) tears the whole session down. Sessions showing the same monitor
 // share one capture of it (screen_capture::Subscription).
 
+use crate::error::LinkError;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -34,7 +35,7 @@ use webrtc::media_stream::Track;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry,
+    RTCIceCandidateInit, RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry,
 };
 
 use crate::core::packet::LinkPacket;
@@ -42,6 +43,9 @@ use crate::core::transport::DeviceManager;
 
 /// Biggest frame that is encoded when the viewer does not say how large its screen is, by its long
 /// and short edges, so a portrait screen gets the same detail as a landscape one.
+mod feedback;
+use feedback::{poll_feedback, read_feedback, Feedback, FeedbackForwarder};
+
 const MAX_LONG_EDGE: u32 = 1920;
 const MAX_SHORT_EDGE: u32 = 1080;
 /// What a viewer's own screen size is held to: never smaller than HD, so text stays sharp when the
@@ -215,10 +219,10 @@ impl Viewer {
         }
     }
 
-    async fn signal(&self, manager: &DeviceManager, body: Value) -> Result<(), String> {
+    async fn signal(&self, manager: &DeviceManager, body: Value) -> Result<(), LinkError> {
         match self {
             Viewer::Paired(id) => manager.send_link_packet(id, LinkPacket::new("link.remotecontrol.signal", body)).await,
-            Viewer::Guest { signals, .. } => signals.send(body).map_err(|_| "the guest left".to_string()),
+            Viewer::Guest { signals, .. } => (signals.send(body).map_err(|_| "the guest left".to_string())).map_err(crate::error::LinkError::from),
         }
     }
 }
@@ -278,7 +282,7 @@ pub async fn run(manager: Arc<DeviceManager>, viewer: Viewer, display: Display, 
     }
 }
 
-async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Display, screen: &Arc<AtomicU32>, viewport: Option<(u32, u32)>, signals: &mut mpsc::UnboundedReceiver<Signal>) -> Result<(), String> {
+async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Display, screen: &Arc<AtomicU32>, viewport: Option<(u32, u32)>, signals: &mut mpsc::UnboundedReceiver<Signal>) -> Result<(), LinkError> {
     let video_codec = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: MIME_TYPE_H264.to_owned(),
@@ -295,11 +299,10 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
             ],
         },
         payload_type: H264_PAYLOAD_TYPE,
-        ..Default::default()
     };
 
     let mut media_engine = MediaEngine::default();
-    media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video).map_err(|e| e.to_string())?;
+    media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video).map_err(LinkError::other)?;
     let opus_codec = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: MIME_TYPE_OPUS.to_owned(),
@@ -309,10 +312,9 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
             rtcp_feedback: vec![],
         },
         payload_type: OPUS_PAYLOAD_TYPE,
-        ..Default::default()
     };
-    media_engine.register_codec(opus_codec.clone(), RtpCodecKind::Audio).map_err(|e| e.to_string())?;
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine).map_err(|e| e.to_string())?;
+    media_engine.register_codec(opus_codec.clone(), RtpCodecKind::Audio).map_err(LinkError::other)?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine).map_err(LinkError::other)?;
     // Last in the chain, after the interceptors that act on RTCP themselves (the NACK responder
     // resends lost packets), so the feedback only this session can act on reaches it.
     let registry = registry.with(Slot::from(14_000), FeedbackForwarder::default());
@@ -320,19 +322,23 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
     let (gathered_tx, mut gathered_rx) = mpsc::unbounded_channel();
     let (ended_tx, mut ended_rx) = mpsc::unbounded_channel();
 
-    // No STUN server: both ends are on the same network, and a public one would only leak that
-    // this device is about to start a session.
+    // A viewer reached over the internet gets STUN; on the LAN none (see internet::session_ice).
+    let remote = match viewer {
+        Viewer::Paired(id) => manager.reached_over_internet(id).await,
+        Viewer::Guest { .. } => false,
+    };
+    let (ice, udp_addrs) = crate::core::internet::session_ice(remote);
     let peer: Arc<dyn PeerConnection> = Arc::new(
         PeerConnectionBuilder::new()
-            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_configuration(ice)
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .with_handler(Arc::new(Handler { gathered: gathered_tx, ended: ended_tx }))
             .with_runtime(webrtc::runtime::default_runtime().ok_or("no async runtime for WebRTC")?)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+            .with_udp_addrs(udp_addrs)
             .build()
             .await
-            .map_err(|e| e.to_string())?,
+            .map_err(LinkError::other)?,
     );
 
     let ssrc = rand_ssrc();
@@ -351,9 +357,9 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
                 }],
             ),
         )
-        .map_err(|e| e.to_string())?,
+        .map_err(LinkError::other)?,
     );
-    let sender = peer.add_track(track.clone() as Arc<dyn TrackLocal>).await.map_err(|e| e.to_string())?;
+    let sender = peer.add_track(track.clone() as Arc<dyn TrackLocal>).await.map_err(LinkError::other)?;
 
     // The PC's sound goes with the picture for both remote control and the second screen, so a video or a
     // call on either can be heard on the phone. If capture cannot start, the picture still works.
@@ -394,8 +400,8 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
 
     // Offer with every candidate already inside it (no trickle), so the viewer never receives a
     // candidate before it has a remote description to attach it to.
-    let offer = peer.create_offer(None).await.map_err(|e| e.to_string())?;
-    peer.set_local_description(offer).await.map_err(|e| e.to_string())?;
+    let offer = peer.create_offer(None).await.map_err(LinkError::other)?;
+    peer.set_local_description(offer).await.map_err(LinkError::other)?;
     let _ = tokio::time::timeout(GATHER_TIMEOUT, gathered_rx.recv()).await;
     let sdp = peer.local_description().await.ok_or("no local description")?.sdp;
     viewer.signal(manager, json!({ "type": "webrtc_offer", "sdp": sdp })).await?;
@@ -406,8 +412,8 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
     loop {
         match signals.recv().await.ok_or("signalling closed before an answer arrived")? {
             Signal::Answer(sdp) => {
-                let answer = RTCSessionDescription::answer(sdp).map_err(|e| e.to_string())?;
-                peer.set_remote_description(answer).await.map_err(|e| e.to_string())?;
+                let answer = RTCSessionDescription::answer(sdp).map_err(LinkError::other)?;
+                peer.set_remote_description(answer).await.map_err(LinkError::other)?;
                 break;
             }
             Signal::Candidate(c) => early_candidates.push(c),
@@ -420,7 +426,7 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
     let payload_type = sender
         .get_parameters()
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(LinkError::other)?
         .rtp_parameters
         .codecs
         .first()
@@ -457,7 +463,7 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
     // The GPU's encoder, or OpenH264 on a PC without one. The highest bitrate any picture may get;
     // the real one is set once the picture's size is known, and follows the viewer's feedback (see
     // Feedback). Keyframes are asked for explicitly (see Pipeline::run).
-    let encoder = H264Encoder::new(&manager.config_dir, MAX_BITRATE_BPS, FRAME_RATE)?;
+    let encoder = H264Encoder::new(&manager.stores.config_dir, MAX_BITRATE_BPS, FRAME_RATE)?;
 
     // Capturing and encoding wait for the screen on a thread of their own, so a frame is encoded the
     // moment the screen changes; the finished frames come back here to be sent.
@@ -479,7 +485,7 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
         feedback,
         bitrate: None,
     };
-    std::thread::Builder::new().name("screen-capture".into()).spawn(move || pipeline.run()).map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("screen-capture".into()).spawn(move || pipeline.run()).map_err(LinkError::other)?;
 
     loop {
         tokio::select! {
@@ -487,7 +493,7 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
                 let Some(frame) = frame else { return Err("screen capture stopped".into()) };
                 let sample = Sample { data: Bytes::from(frame.data), duration: frame.duration, ..Sample::new(Instant::now()) };
                 if let Err(e) = track.sample_writer(ssrc, payload_type).write_sample(&sample).await {
-                    return Err(e.to_string());
+                    return Err(e.to_string().into());
                 }
             }
             signal = signals.recv() => match signal {
@@ -605,7 +611,7 @@ impl Pipeline {
 
     /// Scales the picture to what the viewer can show and encodes it as H.264 (Annex B). None when
     /// it produced nothing to send; an error when there is no encoder left.
-    fn encode(&mut self, frame: crate::core::screen_capture::Frame<'_>, yuv: &mut crate::core::screen_capture::I420) -> Result<Option<Vec<u8>>, String> {
+    fn encode(&mut self, frame: crate::core::screen_capture::Frame<'_>, yuv: &mut crate::core::screen_capture::I420) -> Result<Option<Vec<u8>>, LinkError> {
         let limit = self.viewport.unwrap_or((MAX_LONG_EDGE, MAX_SHORT_EDGE));
         let scale = fit_scale_within(frame.width, frame.height, limit);
         // H.264 4:2:0 needs even dimensions.
@@ -636,162 +642,6 @@ impl Pipeline {
         }
         self.encoder.set_bitrate(wanted);
         self.bitrate = Some((wanted, size));
-    }
-}
-
-/// What the viewer's RTCP feedback says, shared between the task that reads it and the thread that
-/// encodes.
-struct Feedback {
-    /// Any feedback at all has arrived, so the viewer is known to ask for what it misses.
-    seen: AtomicBool,
-    /// The viewer asked for a keyframe (PLI or FIR).
-    keyframe_wanted: AtomicBool,
-    /// The share of the picture's bitrate ceiling to use, in thousandths. Cut when the viewer
-    /// reports loss, raised again slowly while it reports none.
-    share: AtomicU32,
-    /// The viewer's own estimate of what it can receive (REMB), in bits a second; 0 until it sends one.
-    estimate: AtomicU32,
-}
-
-impl Default for Feedback {
-    fn default() -> Self {
-        Self { seen: AtomicBool::new(false), keyframe_wanted: AtomicBool::new(false), share: AtomicU32::new(1000), estimate: AtomicU32::new(0) }
-    }
-}
-
-impl Feedback {
-    /// The most a picture of this size may cost: about 8 Mbps at 1080p, more for bigger pictures.
-    fn ceiling(size: (u32, u32)) -> u32 {
-        let pixels = size.0 as u64 * size.1 as u64;
-        ((BITRATE_BPS_1080P as u64 * pixels / (1920 * 1080)) as u32).clamp(BITRATE_BPS_1080P * 3 / 4, MAX_BITRATE_BPS)
-    }
-
-    /// The bitrate to encode a picture of this size at now.
-    fn bitrate(&self, size: (u32, u32)) -> u32 {
-        let mut bps = (Self::ceiling(size) as u64 * self.share.load(Ordering::Relaxed) as u64 / 1000) as u32;
-        let estimate = self.estimate.load(Ordering::Relaxed);
-        if estimate > 0 {
-            // A little under the estimate, so the stream does not sit right at the edge of what fits.
-            bps = bps.min(estimate / 10 * 9);
-        }
-        bps.max(MIN_BITRATE_BPS)
-    }
-
-    /// Takes in one receiver report's fraction of lost packets (out of 256) for the video.
-    fn on_loss(&self, fraction_lost: u8) {
-        let share = self.share.load(Ordering::Relaxed);
-        let next = match fraction_lost {
-            // Over 10% lost: the link is overloaded, back off a quarter.
-            26.. => share * 3 / 4,
-            // 2% to 10%: ease off a little.
-            6..=25 => share * 95 / 100,
-            // Clean: creep back up, about 8% a report (reports come roughly once a second).
-            _ => (share * 108 / 100).max(share + 1),
-        };
-        self.share.store(next.clamp(100, 1000), Ordering::Relaxed);
-    }
-}
-
-/// Lets the viewer's keyframe requests, receiver reports and bandwidth estimates through to the
-/// session (see `TrackLocalEvent`), one packet at a time so each reaches the track it is about.
-/// Everything else stops here, after the interceptors that act on it have seen it.
-#[derive(Default)]
-struct FeedbackForwarder {
-    reads: VecDeque<TaggedPacket>,
-    writes: VecDeque<TaggedPacket>,
-}
-
-impl rtc::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for FeedbackForwarder {
-    type Rout = TaggedPacket;
-    type Wout = TaggedPacket;
-    type Eout = ();
-    type Error = rtc::shared::error::Error;
-    type Time = Instant;
-
-    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        let Packet::Rtcp(packets) = &msg.message.packet else {
-            self.reads.push_back(msg);
-            return Ok(());
-        };
-        for packet in packets {
-            let any = packet.as_any();
-            if any.is::<PictureLossIndication>() || any.is::<FullIntraRequest>() || any.is::<ReceiverReport>() || any.is::<ReceiverEstimatedMaximumBitrate>() {
-                // A compound packet is filed under the first SSRC it names, which may be the audio's;
-                // split up, a keyframe request always reaches the video track.
-                let message = AttributedPacket::new(Packet::Rtcp(vec![packet.clone()])).with(Attribute::DeliverToApplication);
-                self.reads.push_back(TaggedPacket { now: msg.now, transport: msg.transport, message });
-            }
-        }
-        Ok(())
-    }
-
-    fn poll_read(&mut self) -> Option<Self::Rout> {
-        self.reads.pop_front()
-    }
-
-    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        self.writes.push_back(msg);
-        Ok(())
-    }
-
-    fn poll_write(&mut self) -> Option<Self::Wout> {
-        self.writes.pop_front()
-    }
-}
-
-impl Interceptor for FeedbackForwarder {
-    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
-    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
-    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
-}
-
-type RtcpPackets = Vec<Box<dyn rtc::rtcp::Packet>>;
-
-/// Passes on the RTCP the viewer sends about one of this session's tracks.
-async fn poll_feedback(track: Arc<dyn TrackLocal>, out: mpsc::UnboundedSender<RtcpPackets>) {
-    loop {
-        match track.poll().await {
-            Some(TrackLocalEvent::OnRtcpPacket(packets)) => {
-                if out.send(packets).is_err() {
-                    return;
-                }
-            }
-            #[allow(unreachable_patterns)]
-            Some(_) => {}
-            // Not bound to the connection yet (or no longer): look again shortly. The task ends
-            // with the session.
-            None => tokio::time::sleep(Duration::from_millis(250)).await,
-        }
-    }
-}
-
-/// Acts on the viewer's feedback about the video track, whose SSRC is `video`.
-async fn read_feedback(mut packets: mpsc::UnboundedReceiver<RtcpPackets>, video: u32, feedback: Arc<Feedback>) {
-    while let Some(batch) = packets.recv().await {
-        for packet in batch {
-            let any = packet.as_any();
-            if let Some(pli) = any.downcast_ref::<PictureLossIndication>() {
-                if pli.media_ssrc == video {
-                    feedback.keyframe_wanted.store(true, Ordering::Relaxed);
-                }
-            } else if let Some(fir) = any.downcast_ref::<FullIntraRequest>() {
-                if fir.media_ssrc == video || fir.fir.iter().any(|entry| entry.ssrc == video) {
-                    feedback.keyframe_wanted.store(true, Ordering::Relaxed);
-                }
-            } else if let Some(report) = any.downcast_ref::<ReceiverReport>() {
-                for block in report.reports.iter().filter(|block| block.ssrc == video) {
-                    feedback.on_loss(block.fraction_lost);
-                }
-            } else if let Some(remb) = any.downcast_ref::<ReceiverEstimatedMaximumBitrate>() {
-                if remb.ssrcs.is_empty() || remb.ssrcs.contains(&video) {
-                    feedback.estimate.store(remb.bitrate.clamp(0.0, u32::MAX as f32) as u32, Ordering::Relaxed);
-                }
-            } else {
-                continue;
-            }
-            feedback.seen.store(true, Ordering::Relaxed);
-        }
     }
 }
 
@@ -839,9 +689,9 @@ async fn send_audio(
     while let Some(chunk) = chunks.recv().await {
         // Converted straight into the pending queue, without an intermediate byte buffer.
         if float {
-            pending.extend(chunk.chunks_exact(4).map(|b| crate::core::audio_sink::float_sample_to_int16(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))));
+            pending.extend(chunk.as_chunks::<4>().0.iter().map(|b| crate::core::audio_sink::float_sample_to_int16(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))));
         } else {
-            pending.extend(chunk.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+            pending.extend(chunk.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])));
         }
         // Whole frames are encoded straight from the queue and dropped from it once, together.
         let mut used = 0;
@@ -930,11 +780,24 @@ mod pipeline_tests {
             feedback.on_loss(255);
         }
         assert_eq!(feedback.bitrate(full_hd), MIN_BITRATE_BPS, "never below the floor");
+    }
+
+    #[test]
+    fn the_viewers_low_starting_estimate_does_not_hold_a_clean_link_down() {
+        let feedback = Feedback::default();
+        let full_hd = (1920, 1080);
+        // A browser's first estimate is low; on a clean link the stream still starts at full quality.
+        feedback.estimate.store(300_000, Ordering::Relaxed);
+        assert_eq!(feedback.bitrate(full_hd), BITRATE_BPS_1080P);
+        // Once packets are lost, the estimate is a ceiling (a little under it).
         feedback.estimate.store(2_000_000, Ordering::Relaxed);
-        for _ in 0..50 {
+        feedback.on_loss(12);
+        assert_eq!(feedback.bitrate(full_hd), 1_800_000);
+        // Clean again: back to the full ceiling.
+        for _ in 0..20 {
             feedback.on_loss(0);
         }
-        assert_eq!(feedback.bitrate(full_hd), 1_800_000, "the viewer's estimate is a ceiling");
+        assert_eq!(feedback.bitrate(full_hd), BITRATE_BPS_1080P);
     }
 
     #[test]

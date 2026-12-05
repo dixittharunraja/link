@@ -1,5 +1,9 @@
-import React, { useState } from 'react';
-import { IS_TV } from '../utils/platform';
+import React, { useId, useRef, useState } from 'react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
+import { toast } from '../utils/toast';
+import { t, type MessageKey } from '../i18n';
+import '../i18n/en/onboarding';
+import './tabs/onboarding.css';
 
 interface OnboardingWizardProps {
   isMobile: boolean;
@@ -8,6 +12,44 @@ interface OnboardingWizardProps {
   onComplete: () => void;
 }
 
+/** One screen of the wizard. A step with a heading is shown numbered by its place in the list. */
+interface WizardStep {
+  heading?: MessageKey;
+  text: MessageKey;
+  button: MessageKey;
+  permissionKey: string | null;
+}
+
+/** A permission step: its strings are keyed by the permission it asks for. */
+const permissionStep = (key: string, heading: MessageKey, text: MessageKey, button: MessageKey): WizardStep => ({
+  heading, text, button, permissionKey: key,
+});
+
+const DONE_STEP: WizardStep = { text: 'onboarding.done.text', button: 'onboarding.done.button', permissionKey: null };
+
+const DESKTOP_STEPS: WizardStep[] = [
+  { text: 'onboarding.desktop1.text', button: 'onboarding.desktop1.button', permissionKey: null },
+  { heading: 'onboarding.desktop2.heading', text: 'onboarding.desktop2.text', button: 'onboarding.desktop2.button', permissionKey: null },
+  { heading: 'onboarding.desktop3.heading', text: 'onboarding.desktop3.text', button: 'onboarding.desktop3.button', permissionKey: null },
+  DONE_STEP,
+];
+
+// Setup asks only for what Link's core needs on a phone or TV: the persistent notification that keeps its
+// background connection alive. Every other sensitive permission (files, calls, contacts, location, microphone,
+// accessibility, overlay, battery) is asked for in context, with an explanation, the first time the user turns
+// on the feature that needs it (utils/permissionPrompt.ts), or from Settings → Permissions. The same steps
+// serve the TV, whose remote reaches every button.
+const MOBILE_STEPS: WizardStep[] = [
+  { text: 'onboarding.phone1.text', button: 'onboarding.phone1.button', permissionKey: null },
+  permissionStep('notificationsSend', 'onboarding.notificationsSend.heading', 'onboarding.notificationsSend.text', 'onboarding.notificationsSend.button'),
+  { heading: 'onboarding.inContext.heading', text: 'onboarding.inContext.text', button: 'onboarding.inContext.button', permissionKey: null },
+  DONE_STEP,
+];
+
+/**
+ * The first-run wizard: a modal dialog (focus kept inside it) whose text is a polite live region, so each
+ * new step is read out while focus stays on the main button.
+ */
 const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   isMobile,
   mobilePermissions: _mobilePermissions,
@@ -15,46 +57,12 @@ const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   onComplete,
 }) => {
   const [step, setStep] = useState(1);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  useDialogFocus(dialogRef);
 
-  // Desktop Steps (isMobile === false)
-  const desktopSteps = [
-    { text: "Link binds your devices into a secure, serverless local mesh. Let's authorize the core desktop integrations.", btn: "Get Started", permissionKey: null },
-    { text: "<strong>1. Notifications access:</strong> Authorize notification mirroring to let calls, text, and chat alerts propagate instantly between your systems.", btn: "Authorize Notifications", permissionKey: null },
-    { text: "<strong>2. Security:</strong> Every connection uses pinned certificates. Trust propagates cryptographically throughout the room.", btn: "Understand Security", permissionKey: null },
-    { text: "Setup Complete! Your room is now active. Start pairing nearby devices by toggling broadcast or connecting manually.", btn: "Launch App", permissionKey: null }
-  ];
-
-  // Mobile Steps (isMobile === true)
-  const mobileSteps = [
-    { text: "Link binds your systems into a secure, serverless local mesh. Let's set up your permissions to enable background synchronization.", btn: "Start Setup", permissionKey: null },
-    { text: "<strong>1. Persistent Notification:</strong> Android requires a persistent notification to allow Link to maintain network sockets in the background. Please authorize notification posting.", btn: "Authorize Notifications Send", permissionKey: "notificationsSend" },
-    { text: "<strong>2. Notification Mirroring & Media Detection:</strong> Mirror incoming alerts (texts, calls, chats) to your PC, and detect what music/audio is currently playing (Spotify, YouTube, etc.) so you can control playback from your PC.", btn: "Authorize Notification Access", permissionKey: "notifications" },
-    { text: "<strong>3. Phone State & Caller ID:</strong> Automatically pause PC music or video playback when you receive an incoming call, and let Link see the caller's number (required by Android for caller ID on non-dialer apps).", btn: "Authorize Phone State", permissionKey: "phoneState" },
-    { text: "<strong>4. Contacts Sync:</strong> Match incoming numbers with contact names so desktop alerts show who is calling/texting.", btn: "Authorize Contacts Sync", permissionKey: "contacts" },
-    { text: "<strong>5. File Sync:</strong> Share and transfer files bidirectionally between your phone and your PC.", btn: "Authorize File Sync", permissionKey: "allFiles" },
-    { text: "<strong>6. Microphone Access:</strong> Use your phone as a wireless microphone for your PC during Remote Mic sessions.", btn: "Authorize Microphone Access", permissionKey: "microphone" },
-    { text: "<strong>7. Location:</strong> Find this phone if it is lost: your paired devices can see where it is on a map, and keep its last known position for when it is offline. It goes only to your own devices.", btn: "Authorize Location", permissionKey: "location" },
-    { text: "<strong>8. Background Keep-Alive:</strong> Prevent Android from killing Link when your phone screen is off to maintain background sync.", btn: "Disable Battery Optimization", permissionKey: "batteryOpt" },
-    { text: "<strong>9. Display Over Other Apps (optional):</strong> Lets the Presenter pointer-dot appear on top of whatever app you're presenting from (slides, a PDF viewer, etc.) when a peer controls it, instead of only while Link is in the foreground. You can skip this and enable it later.", btn: "Authorize Display Over Apps", permissionKey: "overlay" },
-    { text: "<strong>10. Accessibility Service (optional):</strong> Allows Link to receive remote input (keystrokes) from paired devices and type them directly into focused text fields on your system. You can skip this and enable it later.", btn: "Authorize Accessibility", permissionKey: "accessibility" },
-    { text: "Setup Complete! Your room is now active. Start pairing nearby devices by toggling broadcast or connecting manually.", btn: "Launch App", permissionKey: null }
-
-  ];
-
-  // A TV has no battery to optimize and is never located, so those steps are dropped there and the rest renumbered.
-  const tvMobileSteps = mobileSteps
-    .filter((st) => st.permissionKey !== 'batteryOpt' && st.permissionKey !== 'location')
-    .map((st, i) => ({ ...st, text: st.text.replace(/^<strong>\d+\./,`<strong>${i}.`) }));
-  const steps = isMobile ? (IS_TV ? tvMobileSteps : mobileSteps) : desktopSteps;
+  const steps = isMobile ? MOBILE_STEPS : DESKTOP_STEPS;
   const currentStepInfo = steps[step - 1];
-
-  const handleNext = async () => {
-    if (currentStepInfo.permissionKey) {
-      // Trigger mobile permission request
-      await onRequestPermission(currentStepInfo.permissionKey);
-    }
-    advanceStep();
-  };
 
   const advanceStep = () => {
     if (step < steps.length) {
@@ -64,37 +72,59 @@ const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
     }
   };
 
+  const handleNext = async () => {
+    if (currentStepInfo.permissionKey) {
+      try {
+        await onRequestPermission(currentStepInfo.permissionKey);
+      } catch {
+        // The wizard still moves on; the permission can be granted later from Settings.
+        toast.error(t('onboarding.requestFailed'));
+      }
+    }
+    advanceStep();
+  };
+
   return (
     <div id="onboardingWizard" className="modal">
-      <div className="modal-content" style={{ width: '480px', padding: '36px' }}>
-        <h2 style={{ marginBottom: '16px', fontWeight: 700, fontSize: '19px', fontFamily: 'var(--font-display)' }}>Welcome to Link</h2>
-        
-        <div className="onboarding-step-indicator" style={{ display: 'flex', justifyContent: 'center', gap: '8px', marginBottom: '24px' }}>
+      <div
+        ref={dialogRef}
+        className="modal-content tab-onb-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby="onboarding-text"
+        tabIndex={-1}
+      >
+        <h2 id={titleId} className="tab-onb-title">{t('onboarding.title')}</h2>
+
+        <div className="onboarding-step-indicator tab-onb-steps">
+          <span className="sr-only">{t('onboarding.stepOf', { step, count: steps.length })}</span>
           {steps.map((_, idx) => (
             <div
               key={idx}
+              aria-hidden="true"
               className={`step-dot ${idx < step ? 'active' : ''}`}
             ></div>
           ))}
         </div>
-        
-        <div
-          id="onboarding-text"
-          style={{ fontSize: '14px', color: 'var(--text-muted)', lineHeight: '1.6', minHeight: '90px', marginBottom: '28px' }}
-          dangerouslySetInnerHTML={{ __html: currentStepInfo.text }}
-        />
-        
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-          <button className="onboarding-btn" id="onboarding-next-btn" onClick={handleNext}>
-            {currentStepInfo.btn}
+
+        <div id="onboarding-text" className="tab-onb-text" aria-live="polite">
+          {currentStepInfo.heading && <><strong>{t('onboarding.numbered', { number: step - 1, heading: t(currentStepInfo.heading) })}</strong>{' '}</>}
+          {t(currentStepInfo.text)}
+        </div>
+
+        <div className="tab-onb-actions">
+          <button type="button" className="onboarding-btn" id="onboarding-next-btn" onClick={handleNext}>
+            {t(currentStepInfo.button)}
           </button>
-          
+
           {currentStepInfo.permissionKey && (
-            <button 
-              className="onboarding-btn-skip" 
+            <button
+              type="button"
+              className="onboarding-btn-skip"
               onClick={advanceStep}
             >
-              Skip for now
+              {t('onboarding.skip')}
             </button>
           )}
         </div>

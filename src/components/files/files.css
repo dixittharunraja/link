@@ -1,0 +1,938 @@
+/* File explorer (FileExplorerTab.tsx and files/*). Class names start with fxf-.
+ *
+ * index.css styles every <button>, on hover too, and in the light theme with a selector that outweighs any class
+ * (its :not() list names ids). These rules used to be inline styles, which beat both, so a button's background,
+ * border and colour below are !important: that keeps the look the inline styles had, in either theme. Other
+ * properties only have to beat the plain `button` rule, which any class does.
+ *
+ * Row and tile heights must match LIST_HEADER_H, LIST_ROW_H and GRID_CELL_H in fileTypes.ts (the windowing math
+ * relies on them); filesCss.test.ts checks that they do. */
+
+/* ----- Layout ----- */
+
+.fxf-explorer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  color: var(--text-color);
+  font-family: var(--font-sans);
+}
+
+.fxf-tab {
+  height: 100%;
+}
+
+.fxf-location {
+  padding: 10px 14px;
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 18px;
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 16px;
+  direction: ltr;
+  box-shadow: var(--card-shadow);
+}
+
+.fxf-location-label {
+  color: var(--text-color);
+}
+
+.fxf-scroll {
+  flex: 1;
+  min-height: 420px;
+  overflow-y: auto;
+  background: var(--card-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 22px;
+  display: flex;
+  flex-direction: column;
+  box-shadow: var(--card-shadow);
+}
+
+.fxf-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The column header (folders and the storage roots), a fixed height so the windowing math can subtract it. */
+.fxf-list-header {
+  display: flex;
+  align-items: center;
+  padding: 0 16px;
+  height: 38px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.fxf-col-name {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Two classes: it is also .btn-reset, whose margin: 0 must not win. */
+.fxf-sort.fxf-col-size {
+  width: 60px;
+  justify-content: flex-end;
+  margin-right: 16px;
+  flex-shrink: 0;
+}
+
+/* The actions column; a phone shows one "more" button there (COMPACT_ACTIONS). */
+.fxf-col-actions {
+  width: 80px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.fxf-col-actions.fxf-compact {
+  width: 36px;
+}
+
+.fxf-sort {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: inherit;
+}
+
+.fxf-empty {
+  padding: 40px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.fxf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 16px;
+  padding: 20px;
+  align-content: start;
+}
+
+/* While windowing, the column count is fixed to the computed one so the row math matches the layout. */
+.fxf-grid.fxf-grid-fixed {
+  grid-template-columns: repeat(var(--fxf-cols), minmax(0, 1fr));
+}
+
+.fxf-full-row {
+  grid-column: 1 / -1;
+}
+
+/* The space taken by the rows windowed out above and below; its height is set from the scroll position. */
+.fxf-spacer {
+  flex-shrink: 0;
+}
+
+/* ----- List rows and grid tiles ----- */
+
+/* Two classes, so a root's row (also .btn-reset) keeps its padding whatever order the stylesheets load in. */
+.fx-row.fxf-row {
+  display: flex;
+  width: 100%;
+  padding: 0 16px;
+  height: 41px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  align-items: center;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04) !important;
+  font-size: 13.5px;
+  /* A long press selects; it must not start a text selection or the system callout. */
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Beats .fx-row:hover in both themes, as the inline background used to. */
+.fx-row.fxf-row-selected,
+[data-theme] .fx-row.fxf-row-selected:hover,
+.fx-row.fxf-row-selected:hover {
+  background: color-mix(in srgb, var(--accent-solid) 12%, transparent);
+}
+
+.fxf-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  color: inherit;
+  font-weight: normal;
+}
+
+.fxf-name.fxf-dir {
+  color: var(--accent-color, #3b82f6);
+  font-weight: 600;
+}
+
+.fxf-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fxf-size {
+  width: 60px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  text-align: right;
+  margin-right: 16px;
+  flex-shrink: 0;
+}
+
+.fxf-row-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.fxf-root-action {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.fxf-icon {
+  flex-shrink: 0;
+}
+
+.fxf-muted-icon {
+  color: var(--text-muted);
+}
+
+.fxf-accent-icon {
+  color: var(--accent-color, #3b82f6);
+}
+
+/* Tiles: two classes so the base background beats .fx-cell:hover, as the inline one used to. */
+.fx-cell.fxf-cell {
+  position: relative;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border-color);
+  background: var(--input-bg);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  height: 145px;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.fx-cell.fxf-cell.fxf-cell-selected {
+  border-color: var(--accent-color);
+  background: color-mix(in srgb, var(--accent-solid) 12%, transparent);
+}
+
+.fxf-cell-thumb {
+  width: 100%;
+  height: 70px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.1);
+  border-radius: 10px;
+}
+
+.fxf-cell-name {
+  font-size: 12.5px;
+  text-align: center;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 4px;
+  font-weight: normal;
+  color: inherit;
+}
+
+.fxf-cell-name.fxf-dir {
+  font-weight: 600;
+  color: var(--accent-color, #3b82f6);
+}
+
+.fxf-cell-size {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: -4px;
+}
+
+.fxf-cell-actions {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  background: rgba(0, 0, 0, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px 0;
+  z-index: 2;
+}
+
+.fxf-thumb {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+}
+
+.fxf-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+/* ----- Row and tile buttons ----- */
+
+.fxf-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 10px;
+  border: none !important;
+  cursor: pointer;
+}
+
+.fxf-icon-btn.fxf-btn-dl {
+  background: rgba(16, 185, 129, 0.12) !important;
+  color: var(--active-dot, #10b981) !important;
+}
+
+.fxf-icon-btn.fxf-btn-rename {
+  background: rgba(255, 255, 255, 0.06) !important;
+  color: var(--text-muted) !important;
+}
+
+.fxf-icon-btn.fxf-btn-delete {
+  background: rgba(239, 68, 68, 0.12) !important;
+  color: #ef4444 !important;
+}
+
+/* On a tile's dark action strip the buttons are a little stronger. */
+.fxf-cell-actions .fxf-icon-btn.fxf-btn-dl {
+  background: rgba(16, 185, 129, 0.2) !important;
+}
+
+.fxf-cell-actions .fxf-icon-btn.fxf-btn-rename {
+  background: rgba(255, 255, 255, 0.15) !important;
+  color: var(--text-color) !important;
+}
+
+.fxf-cell-actions .fxf-icon-btn.fxf-btn-delete {
+  background: rgba(239, 68, 68, 0.2) !important;
+}
+
+.fxf-icon-btn.fxf-btn-more {
+  width: 34px;
+  height: 34px;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+}
+
+.fxf-check-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  margin: 0 6px 0 -8px;
+  padding: 0;
+  background: transparent !important;
+  border: none !important;
+  cursor: pointer;
+}
+
+/* A tile's check box sits in its corner. */
+.fxf-check-btn.fxf-check-corner {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  margin: 0;
+  z-index: 3;
+}
+
+.fxf-check-box {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 5px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--text-muted);
+  background: transparent;
+  color: #000;
+}
+
+.fxf-check-box.fxf-checked {
+  border: none;
+  background: var(--accent-color);
+}
+
+/* ----- Storage roots ----- */
+
+.fxf-roots-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 16px;
+  padding: 20px;
+}
+
+/* Also .btn-reset and .fx-root: two classes so the padding wins whatever the load order; the background beats
+   .fx-root:hover, as the inline one used to. */
+.fx-root.fxf-root-tile {
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--border-color) !important;
+  background: var(--input-bg) !important;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.fxf-root-name {
+  font-weight: 600;
+  font-size: 13px;
+  text-align: center;
+  max-width: 100%;
+}
+
+/* ----- Toolbar ----- */
+
+.fxf-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-color);
+  margin-bottom: 16px;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fxf-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fxf-toolbar-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.fxf-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 260px;
+  min-width: 0;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.fxf-back-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-color) !important;
+  background: var(--input-bg) !important;
+  color: var(--text-color) !important;
+  cursor: pointer;
+  font-weight: 500;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.fxf-back-btn:hover:not(:disabled) {
+  background: var(--input-focus-bg) !important;
+}
+
+.fxf-back-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* The accent buttons (New Folder, Upload, Try again), dimmed while there is no folder open or one is loading. */
+.fxf-primary {
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: none !important;
+  background: var(--accent-gradient, #3b82f6) !important;
+  color: var(--btn-primary-text) !important;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  transition: opacity 0.15s ease;
+}
+
+.fxf-primary:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.fxf-chevron {
+  margin-left: 2px;
+}
+
+.fxf-menu-anchor {
+  position: relative;
+}
+
+/* Catches a click anywhere outside the open menu. */
+.fxf-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 999;
+}
+
+.fxf-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  background: var(--modal-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  box-shadow: 0 10px 25px rgba(0, 0, 0, 0.3);
+  padding: 4px 0;
+  display: flex;
+  flex-direction: column;
+  min-width: 130px;
+  z-index: 1000;
+}
+
+.fxf-menu-item {
+  padding: 8px 12px;
+  background: transparent !important;
+  border: none !important;
+  color: var(--text-color) !important;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.fxf-menu-item:hover {
+  background: rgba(255, 255, 255, 0.05) !important;
+}
+
+/* index.css styles text inputs (and their focus) with an attribute-heavy selector; the inline style this
+   replaced beat it, including the focused background and border colour. */
+.fxf-search {
+  padding: 8px 12px !important;
+  border-radius: 12px;
+  border: 1px solid var(--border-color) !important;
+  background: var(--input-bg) !important;
+  color: var(--text-color);
+  flex: 1 1 140px;
+  min-width: 0;
+  max-width: 300px;
+}
+
+.fxf-segmented {
+  display: flex;
+  gap: 4px;
+  background: var(--input-bg);
+  padding: 2px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  height: 36px;
+  box-sizing: border-box;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+/* A segmented-control button, highlighted while pressed. */
+.fxf-toggle {
+  padding: 6px 10px;
+  border: none !important;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+}
+
+.fxf-toggle[aria-pressed='true'] {
+  background: rgba(255, 255, 255, 0.08) !important;
+  color: var(--accent-color, #3b82f6) !important;
+}
+
+/* ----- Selection bar ----- */
+
+.fxf-selection {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 18px;
+  border: 1px solid var(--accent-color);
+  background: color-mix(in srgb, var(--accent-solid) 8%, transparent);
+}
+
+.fxf-selection-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-shrink: 0;
+  height: 34px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border-radius: 12px;
+}
+
+/* A phone shows the actions as icons only, so the bar stays on one line. */
+.fxf-selection-btn.fxf-compact {
+  padding: 0;
+  width: 38px;
+}
+
+.fxf-selection-btn.fxf-selection-cancel {
+  width: 34px;
+  padding: 0;
+}
+
+.fxf-selection-btn.fxf-selection-dl {
+  color: var(--active-dot, #10b981) !important;
+}
+
+.fxf-selection-btn.fxf-selection-delete {
+  color: var(--danger-text) !important;
+}
+
+.fxf-selection-count {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  font-size: 13.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ----- Transfer progress ----- */
+
+.fxf-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--input-bg);
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  margin-bottom: 16px;
+}
+
+.fxf-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.fxf-progress-name {
+  font-size: 12px;
+  font-weight: 600;
+  flex: 1;
+}
+
+.fxf-progress-cancel {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 4px;
+  border: 1px solid var(--danger-text) !important;
+  background: transparent !important;
+  color: var(--danger-text) !important;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* A progress bar (ProgressBar.tsx), shared with the file-transfer tool; the fill's width is set inline. */
+.fxf-bar {
+  width: 100%;
+  height: 6px;
+  background: var(--border-color);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+.fxf-bar-fill {
+  height: 100%;
+  background: var(--accent-color, #007acc);
+}
+
+.fxf-progress-detail {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ----- Phone action sheet ----- */
+
+.fxf-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9000;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: flex-end;
+}
+
+.fxf-sheet {
+  width: 100%;
+  background: var(--card-bg, #141418);
+  border-top: 1px solid var(--border-color);
+  border-radius: 16px 16px 0 0;
+  padding: 10px 8px calc(12px + var(--inset-bottom));
+}
+
+.fxf-sheet-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 18px 12px;
+  border-bottom: 1px solid var(--border-color);
+  margin-bottom: 6px;
+}
+
+.fxf-min0 {
+  min-width: 0;
+}
+
+.fxf-sheet-title {
+  font-weight: 600;
+  font-size: 14px;
+  margin: 0;
+}
+
+.fxf-sheet-sub {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.fxf-sheet-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 14px 18px;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 14px;
+  color: var(--text-color) !important;
+  font-size: 14.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fxf-sheet-row.fxf-danger {
+  color: var(--danger-text) !important;
+}
+
+.fxf-sheet-icon {
+  display: flex;
+}
+
+.fxf-sheet-icon.fxf-ok {
+  color: var(--active-dot, #10b981);
+}
+
+.fxf-sheet-icon.fxf-muted {
+  color: var(--text-muted);
+}
+
+/* ----- Image viewer ----- */
+
+.fxf-viewer {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.92);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  z-index: 20000;
+}
+
+/* Kept clear of the phone's status bar and cutout (--inset-*, set by the app shell). */
+.fxf-viewer-bar {
+  position: absolute;
+  top: calc(16px + var(--inset-top, 0px));
+  left: calc(20px + var(--inset-left, 0px));
+  right: calc(20px + var(--inset-right, 0px));
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fxf-viewer-title {
+  flex: 1;
+  min-width: 0;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 13px;
+  font-weight: 600;
+  margin: 0;
+}
+
+/* The viewer's buttons sit on a dark backdrop in either theme. */
+.fxf-viewer-btn {
+  border: none !important;
+  background: rgba(255, 255, 255, 0.1) !important;
+  color: #fff !important;
+  cursor: pointer;
+}
+
+.fxf-viewer-btn.fxf-viewer-action {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  font-size: 12px;
+}
+
+.fxf-viewer-btn.fxf-viewer-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border-radius: 10px;
+}
+
+.fxf-viewer-btn.fxf-viewer-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.fxf-viewer-nav.fxf-left {
+  left: 20px;
+}
+
+.fxf-viewer-nav.fxf-right {
+  right: 20px;
+}
+
+.fxf-viewer-nav {
+  z-index: 1;
+}
+
+/* Holds the picture. Zoomed in, it fills the screen and scrolls, so the picture pans by dragging
+   (touch) or scrolling (mouse), with no gesture code of its own. */
+.fxf-viewer-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.fxf-viewer-stage--zoomed {
+  position: absolute;
+  inset: 0;
+  display: block;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.fxf-viewer-stage--zoomed .fxf-viewer-img {
+  max-width: none;
+  max-height: none;
+  height: auto;
+  border-radius: 0;
+  box-shadow: none;
+  cursor: zoom-out;
+}
+
+.fxf-viewer-img {
+  cursor: zoom-in;
+  touch-action: pan-x pan-y;
+  user-select: none;
+}
+
+/* --viewer-top: the desktop title bar's height, which the viewer starts below (ImageViewer). */
+.fxf-viewer-img {
+  max-width: 90vw;
+  max-height: calc(85vh - var(--viewer-top, 0px));
+  object-fit: contain;
+  border-radius: 4px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+}
+
+/* The grid's thumbnail, blurred until the real image arrives. */
+.fxf-viewer-img.fxf-viewer-placeholder {
+  min-width: 40vmin;
+  box-shadow: none;
+  filter: blur(10px);
+  opacity: 0.8;
+}
+
+.fxf-viewer-status {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 13px;
+}
+
+/* The item's main button (name, or a tile's picture and name) looks like plain content; the row or tile around it
+   keeps the look. Its !important dates from a light-theme button rule that once outranked any class; the !important is harmless now. */
+.fxf-item-main {
+  appearance: none;
+  background: none !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.fxf-cell-main {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 0;
+  color: inherit;
+}

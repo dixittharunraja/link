@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+
 // MediaCodec Opus encoder used by LinkAudioSinkServer for Audio Relay and by LinkRemoteMicServer
 // for the microphone. MediaCodec Opus encoding exists from API 29, the app's minimum.
 //
@@ -62,7 +64,7 @@ public class LinkOpusEncoder {
     }
 
     public void release() {
-        try { codec.stop(); } catch (Exception ignored) {}
-        try { codec.release(); } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> codec.stop());
+        LinkQuiet.bestEffort(() -> codec.release());
     }
 }

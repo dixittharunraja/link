@@ -25,8 +25,11 @@ use tauri::Manager;
 /// changing it means rebuilding that DLL too.
 pub const CAMERA_NAME: &str = "Link Virtual Camera";
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
+/// 1080p, what the phone sends while an app reads the camera (camera_rx asks for it). The Windows 11
+/// camera (native/link-vcam, kWidth/kHeight in common.h) must be built for the same size: it refuses
+/// frames of any other.
+pub const WIDTH: u32 = 1920;
+pub const HEIGHT: u32 = 1080;
 
 /// Helpers both backends use: reading registrations and running a command with administrator rights.
 #[cfg(windows)]
@@ -61,7 +64,7 @@ mod win {
     }
 
     /// Runs a PowerShell snippet with administrator rights, behind a UAC prompt, and waits for it.
-    pub fn run_elevated(inner: &str) -> Result<(), String> {
+    pub fn run_elevated(inner: &str) -> Result<(), crate::error::LinkError> {
         // The elevated shell gets its script as an encoded command, which avoids every quoting problem.
         let utf16: Vec<u8> = inner.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, utf16);
@@ -162,7 +165,7 @@ mod imp {
     }
 
     /// Registers the filter for every user. Asks for administrator rights through a UAC prompt.
-    pub fn register(dll: &Path) -> Result<(), String> {
+    pub fn register(dll: &Path) -> Result<(), crate::error::LinkError> {
         let inner = format!("& regsvr32.exe /s '{}'", super::win::plain_path(dll));
         super::win::run_elevated(&inner)?;
         if !is_registered(dll) {
@@ -171,7 +174,7 @@ mod imp {
         Ok(())
     }
 
-    pub fn start(dll: &Path) -> Result<(), String> {
+    pub fn start(dll: &Path) -> Result<(), crate::error::LinkError> {
         let mut slot = CAMERA.lock().map_err(|_| "virtual camera state is poisoned".to_string())?;
         if slot.is_some() {
             return Ok(());
@@ -179,10 +182,10 @@ mod imp {
         // SAFETY: loading the bundled filter DLL and resolving its documented C entry points.
         unsafe {
             let lib = libloading::Library::new(dll).map_err(|e| format!("Could not load the virtual camera: {}", e))?;
-            let create: CreateFn = *lib.get::<CreateFn>(b"scCreateCamera\0").map_err(|e| e.to_string())?;
-            let delete: DeleteFn = *lib.get::<DeleteFn>(b"scDeleteCamera\0").map_err(|e| e.to_string())?;
-            let send: SendFn = *lib.get::<SendFn>(b"scSendFrame\0").map_err(|e| e.to_string())?;
-            let connected: ConnectedFn = *lib.get::<ConnectedFn>(b"scIsConnected\0").map_err(|e| e.to_string())?;
+            let create: CreateFn = *lib.get::<CreateFn>(b"scCreateCamera\0").map_err(crate::error::LinkError::other)?;
+            let delete: DeleteFn = *lib.get::<DeleteFn>(b"scDeleteCamera\0").map_err(crate::error::LinkError::other)?;
+            let send: SendFn = *lib.get::<SendFn>(b"scSendFrame\0").map_err(crate::error::LinkError::other)?;
+            let connected: ConnectedFn = *lib.get::<ConnectedFn>(b"scIsConnected\0").map_err(crate::error::LinkError::other)?;
             let handle = create(WIDTH as i32, HEIGHT as i32, FRAMERATE);
             if handle.is_null() {
                 return Err("The virtual camera is already in use by another program.".into());
@@ -203,12 +206,13 @@ mod imp {
     }
 
     pub fn is_connected() -> bool {
+        // SAFETY: the function pointer was resolved from the loaded library, which stays loaded for as long as CAMERA holds it, and handle is the one that library returned.
         CAMERA.lock().ok().and_then(|s| s.as_ref().map(|c| unsafe { (c.connected)(c.handle) })).unwrap_or(false)
     }
 
     /// Sends a frame the caller drew (WIDTH x HEIGHT 24-bit BGR, top row first). Blocks briefly: the
     /// filter paces frames.
-    pub fn send_bgr(bgr: &[u8]) -> Result<(), String> {
+    pub fn send_bgr(bgr: &[u8]) -> Result<(), crate::error::LinkError> {
         if bgr.len() < (WIDTH * HEIGHT * 3) as usize {
             return Err("A camera frame of the wrong size was refused.".into());
         }
@@ -259,7 +263,7 @@ mod mf {
 
     /// Registers the camera component for every user (UAC prompt) and, since Windows 11 would list
     /// the old DirectShow camera next to it under the same name, removes that one.
-    pub fn register(dll: &Path, directshow: Option<&Path>) -> Result<(), String> {
+    pub fn register(dll: &Path, directshow: Option<&Path>) -> Result<(), crate::error::LinkError> {
         let mut inner = format!("& regsvr32.exe /s '{}'", win::plain_path(dll));
         if let Some(old) = directshow {
             inner.push_str(&format!("; {}", super::imp::unregister(old)));
@@ -271,7 +275,7 @@ mod mf {
         Ok(())
     }
 
-    pub fn start(dll: &Path) -> Result<(), String> {
+    pub fn start(dll: &Path) -> Result<(), crate::error::LinkError> {
         let mut slot = CAMERA.lock().map_err(|_| "virtual camera state is poisoned".to_string())?;
         if slot.is_some() {
             return Ok(());
@@ -279,10 +283,10 @@ mod mf {
         // SAFETY: loading Link's own camera DLL and resolving its documented C entry points.
         unsafe {
             let lib = libloading::Library::new(dll).map_err(|e| format!("Could not load the virtual camera: {}", e))?;
-            let start: StartFn = *lib.get::<StartFn>(b"lvcStart\0").map_err(|e| e.to_string())?;
-            let stop: StopFn = *lib.get::<StopFn>(b"lvcStop\0").map_err(|e| e.to_string())?;
-            let connected: ConnectedFn = *lib.get::<ConnectedFn>(b"lvcIsConnected\0").map_err(|e| e.to_string())?;
-            let send: SendFn = *lib.get::<SendFn>(b"lvcSendFrameBgr\0").map_err(|e| e.to_string())?;
+            let start: StartFn = *lib.get::<StartFn>(b"lvcStart\0").map_err(crate::error::LinkError::other)?;
+            let stop: StopFn = *lib.get::<StopFn>(b"lvcStop\0").map_err(crate::error::LinkError::other)?;
+            let connected: ConnectedFn = *lib.get::<ConnectedFn>(b"lvcIsConnected\0").map_err(crate::error::LinkError::other)?;
+            let send: SendFn = *lib.get::<SendFn>(b"lvcSendFrameBgr\0").map_err(crate::error::LinkError::other)?;
             let hr = start();
             if hr < 0 {
                 let code = hr as u32;
@@ -290,7 +294,8 @@ mod mf {
                     // Also what a second copy of Link gets: the first one owns the frame pipe.
                     0x8007_0005 => "The virtual camera could not start. Another copy of Link may already be running it, or Windows' camera service cannot read Link's install folder.".to_string(),
                     _ => format!("The virtual camera could not start (error 0x{:08X}).", code),
-                });
+                }
+                .into());
             }
             *slot = Some(Camera { stop, connected, send, _lib: lib });
         }
@@ -314,7 +319,7 @@ mod mf {
 
     /// Sends a frame the caller drew (WIDTH x HEIGHT 24-bit BGR, top row first), unless nothing is
     /// looking at the camera.
-    pub fn send_bgr(bgr: &[u8]) -> Result<(), String> {
+    pub fn send_bgr(bgr: &[u8]) -> Result<(), crate::error::LinkError> {
         if bgr.len() < (WIDTH * HEIGHT * 3) as usize {
             return Err("A camera frame of the wrong size was refused.".into());
         }
@@ -327,7 +332,7 @@ mod mf {
         // SAFETY: `bgr` holds at least WIDTH * HEIGHT * 3 bytes, which is what the camera expects.
         let hr = unsafe { (camera.send)(bgr.as_ptr(), WIDTH as i32, HEIGHT as i32) };
         if hr < 0 {
-            return Err(format!("The virtual camera refused a frame (0x{:08X}).", hr as u32));
+            return Err(format!("The virtual camera refused a frame (0x{:08X}).", hr as u32).into());
         }
         Ok(())
     }
@@ -341,10 +346,10 @@ mod mf {
     pub fn is_registered(_: &Path) -> bool {
         false
     }
-    pub fn register(_: &Path, _: Option<&Path>) -> Result<(), String> {
+    pub fn register(_: &Path, _: Option<&Path>) -> Result<(), crate::error::LinkError> {
         Err(NOT_SUPPORTED.into())
     }
-    pub fn start(_: &Path) -> Result<(), String> {
+    pub fn start(_: &Path) -> Result<(), crate::error::LinkError> {
         Err(NOT_SUPPORTED.into())
     }
     pub fn stop() {}
@@ -354,7 +359,7 @@ mod mf {
     pub fn is_connected() -> bool {
         false
     }
-    pub fn send_bgr(_: &[u8]) -> Result<(), String> {
+    pub fn send_bgr(_: &[u8]) -> Result<(), crate::error::LinkError> {
         Err(NOT_SUPPORTED.into())
     }
 }
@@ -367,10 +372,10 @@ mod imp {
     pub fn is_registered(_: &Path) -> bool {
         false
     }
-    pub fn register(_: &Path) -> Result<(), String> {
+    pub fn register(_: &Path) -> Result<(), crate::error::LinkError> {
         Err(NOT_SUPPORTED.into())
     }
-    pub fn start(_: &Path) -> Result<(), String> {
+    pub fn start(_: &Path) -> Result<(), crate::error::LinkError> {
         Err(NOT_SUPPORTED.into())
     }
     pub fn stop() {}
@@ -380,7 +385,7 @@ mod imp {
     pub fn is_connected() -> bool {
         false
     }
-    pub fn send_bgr(_: &[u8]) -> Result<(), String> {
+    pub fn send_bgr(_: &[u8]) -> Result<(), crate::error::LinkError> {
         Err(NOT_SUPPORTED.into())
     }
 }
@@ -390,7 +395,9 @@ fn find_in_vendor(app: &tauri::AppHandle, folder: &str, file: &str) -> Option<Pa
     if let Ok(resources) = app.path().resource_dir() {
         candidates.push(resources.join("vendor").join(folder).join(file));
     }
-    // Development: run from the source tree.
+    // Development: run from the source tree. Never in a release build: the DLL found here is registered with
+    // administrator rights, and the build machine's source path may be creatable by any user elsewhere.
+    #[cfg(debug_assertions)]
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("vendor").join(folder).join(file));
     candidates.into_iter().find(|p| p.exists()).and_then(|p| p.canonicalize().ok())
 }
@@ -436,7 +443,7 @@ pub fn status(app: &tauri::AppHandle) -> Value {
 
 /// Makes the camera available to other programs: registers the filter if needed (one UAC prompt),
 /// then opens it.
-pub fn start(app: &tauri::AppHandle) -> Result<Value, String> {
+pub fn start(app: &tauri::AppHandle) -> Result<Value, crate::error::LinkError> {
     match backend(app).ok_or("The virtual camera component is missing from this install.")? {
         Backend::MediaFoundation(dll) => {
             if !mf::is_registered(&dll) {
@@ -456,17 +463,17 @@ pub fn start(app: &tauri::AppHandle) -> Result<Value, String> {
 
 /// Opens the camera only if it is already installed. Unlike `start` this never asks for
 /// administrator rights, so it is safe to call when the app launches.
-pub fn open(app: &tauri::AppHandle) -> Result<Value, String> {
+pub fn open(app: &tauri::AppHandle) -> Result<Value, crate::core::error::LinkError> {
     match backend(app).ok_or("The virtual camera component is missing from this install.")? {
         Backend::MediaFoundation(dll) => {
             if !mf::is_registered(&dll) {
-                return Err("The virtual camera is not installed yet.".into());
+                return Err(crate::core::error::LinkError::unsupported("The virtual camera is not installed yet."));
             }
             mf::start(&dll)?;
         }
         Backend::DirectShow(dll) => {
             if !imp::is_registered(&dll) {
-                return Err("The virtual camera is not installed yet.".into());
+                return Err(crate::core::error::LinkError::unsupported("The virtual camera is not installed yet."));
             }
             imp::start(&dll)?;
         }
@@ -512,7 +519,7 @@ pub fn want_native_frame() -> bool {
 
 /// Sends one picture that was decoded natively, already drawn as tightly packed 24-bit BGR, WIDTH x
 /// HEIGHT, top row first. The camera reads it in place, so no copy or JPEG step sits in between.
-pub fn send_bgr_frame(bgr: &[u8]) -> Result<(), String> {
+pub fn send_bgr_frame(bgr: &[u8]) -> Result<(), crate::error::LinkError> {
     NATIVE_FRAME_AT.store(now_ms(), Ordering::Relaxed);
     if mf::is_active() {
         mf::send_bgr(bgr)
@@ -545,7 +552,7 @@ mod tests {
         // The camera can be opened by one program at a time. When the installed Link (or anything else)
         // already has it, there is nothing to test here.
         if let Err(e) = imp::start(&dll) {
-            assert!(e.contains("already in use"), "unexpected failure: {e}");
+            assert!(e.message.contains("already in use"), "unexpected failure: {e}");
             eprintln!("skipped: {e}");
             return;
         }

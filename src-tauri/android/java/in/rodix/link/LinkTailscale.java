@@ -12,6 +12,11 @@ import java.util.Collections;
 public final class LinkTailscale {
     private LinkTailscale() {}
 
+    /** Whether a connection at this address leaves the LAN: through Tailscale or Link's internet tunnel. */
+    public static boolean isRemoteAddr(String ip) {
+        return isTailscaleAddr(ip) || LinkInternet.isTunnelAddr(ip);
+    }
+
     /** Whether an address is in Tailscale's range, so a connection to it is a remote one. */
     public static boolean isTailscaleAddr(String ip) {
         if (ip == null) return false;
@@ -39,6 +44,7 @@ public final class LinkTailscale {
                 }
             }
         } catch (Exception ignored) {
+            // An interface that cannot be read is skipped; others are still checked.
         }
         return null;
     }
@@ -65,6 +71,7 @@ public final class LinkTailscale {
                 }
             }
         } catch (Exception ignored) {
+            // An address that cannot be compared is treated as not on the same network.
         }
         return false;
     }

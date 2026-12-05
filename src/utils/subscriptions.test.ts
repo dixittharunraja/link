@@ -3,12 +3,12 @@ import { collectSubscriptions, createEventHub } from './subscriptions';
 
 // Stands in for the native plugin: records attached channels so tests can fire events into them.
 function fakeNative() {
-  const channels = new Map<string, (data: any) => void>();
-  const attach = vi.fn((eventName: string, dispatch: (data: any) => void) => {
+  const channels = new Map<string, (data: unknown) => void>();
+  const attach = vi.fn((eventName: string, dispatch: (data: unknown) => void) => {
     channels.set(eventName, dispatch);
     return () => { channels.delete(eventName); };
   });
-  const fire = (eventName: string, data: any) => channels.get(eventName)?.(data);
+  const fire = (eventName: string, data: unknown) => channels.get(eventName)?.(data);
   return { attach, channels, fire };
 }
 

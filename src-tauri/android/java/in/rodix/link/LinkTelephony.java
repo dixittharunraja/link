@@ -176,17 +176,8 @@ public class LinkTelephony {
             builder.setSound(ringtoneUri);
             builder.setVibrate(new long[]{0, 1000, 1000, 1000});
 
-            try {
-                android.content.Intent fullScreenIntent = new android.content.Intent(context, MainActivity.class);
-                fullScreenIntent.setFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK | android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                android.app.PendingIntent fullScreenPendingIntent = android.app.PendingIntent.getActivity(
-                    context,
-                    notifId,
-                    fullScreenIntent,
-                    android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE
-                );
-                builder.setFullScreenIntent(fullScreenPendingIntent, true);
-            } catch (Exception ignored) {}
+            // No full-screen intent: it needs USE_FULL_SCREEN_INTENT, which Play grants only to
+            // calling and alarm apps, and without it Android shows the heads-up notification anyway.
         }
 
         if (iconBase64 != null) {

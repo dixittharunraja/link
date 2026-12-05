@@ -1,0 +1,31 @@
+/* The always-mounted Walkie Talkie dialog (app/WalkieTalkieModal). Kept apart from walkie.css, which loads
+   with the lazily loaded tab. */
+
+.wt-modal-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background-color: rgba(0, 0, 0, 0.75);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  z-index: 1000;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.wt-modal-backdrop--open {
+  display: flex;
+}
+
+.wt-modal {
+  width: 100%;
+  max-width: 540px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background-color: var(--modal-bg);
+  border: 1px solid var(--border-color);
+  border-radius: 22px;
+  padding: 20px 24px;
+  box-shadow: 0 20px 50px var(--modal-shadow);
+}

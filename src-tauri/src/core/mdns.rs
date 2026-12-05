@@ -29,11 +29,13 @@ use crate::core::transport::{DeviceManager, LINK_PORT};
 pub const SERVICE_TYPE: &str = "_link._tcp.local.";
 const LABEL: &[u8] = b"link-mdns-v1";
 const EPOCH_SECS: u64 = 3600;
-// How often the state is reconciled (trust, visibility, epoch) and heard devices are re-published.
-const TICK: Duration = Duration::from_secs(5);
-// How long a device found here stays listed without being heard again; re-published every TICK while
-// its record lives, so it ends within this long of the device going away.
-const PEER_INTERVAL_MS: i64 = 15_000;
+// How often a heard paired device is re-listed in the discovery table, and how long its entry lasts
+// there without that (DiscoveryManager expires an entry after three intervals). A device that leaves
+// is dropped by its record's removal, or by expiry.
+const RELIST: Duration = Duration::from_secs(90);
+const PEER_INTERVAL_MS: i64 = 60_000;
+// Pause before a daemon that ended is started again.
+const DAEMON_RETRY: Duration = Duration::from_secs(5);
 
 /// The hour a rotating id belongs to.
 pub fn epoch_at(unix_secs: u64) -> u64 {
@@ -119,12 +121,15 @@ impl State {
 }
 
 /// Starts the mDNS task. It follows the trust store and the visibility setting: with nobody paired it
-/// does nothing at all, and while this device is not visible it listens but advertises nothing.
+/// does nothing at all, and while this device is not visible it listens but advertises nothing. It wakes
+/// only for a change of either, a record event, the hourly id rotation, and (while a paired device is
+/// heard) to keep that device listed.
 pub fn start(manager: Arc<DeviceManager>) {
     tauri::async_runtime::spawn(async move {
         let mut state = State { daemon: None, events: None, advertised: None, heard: HashMap::new() };
-        let mut tick = tokio::time::interval(TICK);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut trust = manager.stores.trust_store.read().await.subscribe();
+        let visibility = manager.discovery.visibility_signal();
+        reconcile(&manager, &mut state).await;
         loop {
             // The next record event, or never while nothing is being browsed.
             let event = async {
@@ -133,12 +138,30 @@ pub fn start(manager: Arc<DeviceManager>) {
                     None => std::future::pending().await,
                 }
             };
+            // Heard devices are re-listed before their discovery entry runs out; nothing to do otherwise.
+            let relist = async {
+                if state.heard.is_empty() { std::future::pending().await } else { tokio::time::sleep(RELIST).await }
+            };
+            let next_epoch = Duration::from_secs(EPOCH_SECS - unix_now() % EPOCH_SECS);
             tokio::select! {
-                _ = tick.tick() => reconcile(&manager, &mut state).await,
+                changed = trust.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    reconcile(&manager, &mut state).await;
+                }
+                _ = visibility.notified() => reconcile(&manager, &mut state).await,
+                _ = tokio::time::sleep(next_epoch) => reconcile(&manager, &mut state).await,
+                _ = relist => reconcile(&manager, &mut state).await,
                 event = event => match event {
                     Some(event) => handle_event(&manager, &mut state, event).await,
-                    // The daemon ended; the next tick starts a new one.
-                    None => state.stop_all(),
+                    // The daemon ended: start a new one after a pause, so a daemon that keeps failing
+                    // is not restarted in a loop.
+                    None => {
+                        state.stop_all();
+                        tokio::time::sleep(DAEMON_RETRY).await;
+                        reconcile(&manager, &mut state).await;
+                    }
                 },
             }
         }
@@ -146,7 +169,7 @@ pub fn start(manager: Arc<DeviceManager>) {
 }
 
 async fn trusted_ids(manager: &DeviceManager) -> Vec<String> {
-    manager.trust_store.read().await.list().into_iter().map(|d| d.device_id).collect()
+    manager.stores.trust_store.read().await.list().into_iter().map(|d| d.device_id).collect()
 }
 
 async fn reconcile(manager: &Arc<DeviceManager>, state: &mut State) {
@@ -176,11 +199,10 @@ async fn reconcile(manager: &Arc<DeviceManager>, state: &mut State) {
     let epoch = epoch_at(unix_now());
     let visible = manager.discovery.is_visible().await;
     let stale = state.advertised.as_ref().is_some_and(|a| !visible || a.epoch != epoch);
-    if stale {
-        if let Some(old) = state.advertised.take() {
+    if stale
+        && let Some(old) = state.advertised.take() {
             let _ = daemon.unregister(&old.fullname);
         }
-    }
     if visible && state.advertised.is_none() {
         let id = instance_id(&manager.identity.device_id, epoch);
         // Nothing here names the device: the host name is the opaque id too, and there is no TXT data.
@@ -199,7 +221,7 @@ async fn reconcile(manager: &Arc<DeviceManager>, state: &mut State) {
 
     // Keep devices still alive in the record cache listed; forget ones no longer paired.
     state.heard.retain(|id, _| trusted.contains(id));
-    let names: HashMap<String, String> = manager.trust_store.read().await.list().into_iter().map(|d| (d.device_id, d.device_name)).collect();
+    let names: HashMap<String, String> = manager.stores.trust_store.read().await.list().into_iter().map(|d| (d.device_id, d.device_name)).collect();
     for (id, (_, ip)) in &state.heard {
         let name = names.get(id).cloned().unwrap_or_default();
         manager.discovery.note_trusted_peer(id, &name, &ip.to_string(), PEER_INTERVAL_MS).await;
@@ -220,7 +242,7 @@ async fn handle_event(manager: &Arc<DeviceManager>, state: &mut State, event: Se
                 IpAddr::V6(_) => None,
             });
             let Some(ip) = pick_ipv4(addresses, &local_subnets()) else { return };
-            let name = manager.trust_store.read().await.get(&device_id).map(|d| d.device_name.clone()).unwrap_or_default();
+            let name = manager.stores.trust_store.read().await.get(&device_id).map(|d| d.device_name.clone()).unwrap_or_default();
             manager.discovery.note_trusted_peer(&device_id, &name, &ip.to_string(), PEER_INTERVAL_MS).await;
             state.heard.insert(device_id, (service.get_fullname().to_string(), ip));
         }

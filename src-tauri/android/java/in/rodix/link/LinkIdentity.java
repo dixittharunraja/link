@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.security.LinkPolicy;
+
 // Device identity: generated once per install and persisted. Java counterpart of
 // core/identity.rs; keep both in sync. This is the only place the identity is created or loaded;
 // transport, pairing and the plugin bridge read it from here.
@@ -22,7 +24,6 @@ import java.util.regex.Pattern;
 public class LinkIdentity {
     private static final Pattern NAME_INVALID_CHARS = Pattern.compile("[\"',;:.!?()\\[\\]<>]");
     private static final int MAX_NAME_LENGTH = 20;
-    private static final Pattern DEVICE_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{32,38}$");
 
     /** A device identity, either this device's own or a peer's. */
     public static class Identity {
@@ -87,7 +88,7 @@ public class LinkIdentity {
     }
 
     public static boolean isValidDeviceId(String id) {
-        return id != null && DEVICE_ID_PATTERN.matcher(id).matches();
+        return LinkPolicy.isValidDeviceId(id);
     }
 
     private static String generateDeviceId() {
@@ -102,17 +103,28 @@ public class LinkIdentity {
         return new File(context.getFilesDir(), "link-config/identity.json");
     }
 
-    // UiModeManager reports TV mode on Android TV and Google TV devices. The type drives
-    // TV-only features on peers, such as Remote Input's D-pad and Menu controls.
-    private static String detectDeviceType(Context context) {
+    /** Whether this is a TV. Android TV and Google TV report TV mode; some TVs and TV boxes do not, but still
+     *  declare the TV ("leanback") feature, so either counts. The one check used for the device type, the TV
+     *  layout and the battery, so they always agree. */
+    public static boolean isTv(Context context) {
         try {
             UiModeManager uiModeManager = (UiModeManager) context.getSystemService(Context.UI_MODE_SERVICE);
             if (uiModeManager != null && uiModeManager.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION) {
-                return "tv";
+                return true;
             }
+            android.content.pm.PackageManager pm = context.getPackageManager();
+            return pm != null && (pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+                    || pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TELEVISION));
         } catch (Exception ignored) {
+            // Without these services this is not a TV; the phone default stands.
+            return false;
         }
-        return "phone";
+    }
+
+    // The type drives TV-only features on peers, such as Remote Input's D-pad and Menu controls, and the icon
+    // the other devices show for this one.
+    private static String detectDeviceType(Context context) {
+        return isTv(context) ? "tv" : "phone";
     }
 
     public static Identity loadOrCreate(Context context, String[] incomingCapabilities, String[] outgoingCapabilities) {
@@ -133,7 +145,8 @@ public class LinkIdentity {
                 }
             }
         } catch (Exception e) {
-            // Corrupt file: regenerate below.
+            // Corrupt file: regenerate below. A new id means paired devices no longer recognise this one.
+            android.util.Log.e("LinkIdentity", "Could not read the identity file; creating a new one", e);
         }
 
         String deviceType = detectDeviceType(context);
@@ -183,6 +196,7 @@ public class LinkIdentity {
             }
         } catch (Exception e) {
             // Identity file should already exist by the time rename is possible.
+            android.util.Log.w("LinkIdentity", "Could not save the device name", e);
         }
         return filtered;
     }

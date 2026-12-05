@@ -37,6 +37,9 @@ pub struct DiscoveredPeer {
     pub last_seen: i64,
     // How often the peer says it announces, so it is not expired between two slow announcements.
     pub interval_ms: i64,
+    // Whether it is a paired device (heard by its anonymous token, or found by mDNS, which finds only those).
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 pub struct DiscoveryManager {
@@ -52,6 +55,9 @@ pub struct DiscoveryManager {
     wake: Arc<tokio::sync::Notify>,
     // Wakes the reconnect loop (core/reconnect.rs): a device was heard anew or moved, or a connection ended.
     redial: Arc<tokio::sync::Notify>,
+    // Wakes the expiry task: a peer was added, or announces faster than before.
+    expiry_wake: Arc<tokio::sync::Notify>,
+    visibility_changed: Arc<tokio::sync::Notify>,
     // Devices heard anew (first announcement after going quiet) or at a new address since the reconnect loop
     // last looked: alive right now, so they are dialled at once whatever backoff their silence built up.
     heard_anew: Arc<std::sync::Mutex<HashSet<String>>>,
@@ -67,6 +73,11 @@ pub struct DiscoveryManager {
 /// What a device with Device Visibility off announces instead of its name: a token only paired devices can
 /// recognise, the first 32 hex digits of SHA-256("<device id>:<certificate fingerprint>"). Matches
 /// LinkDiscovery.computePrivacyToken on Android.
+/// When a peer is dropped: three missed announcements at the pace it announced, at least 6 s, plus a second.
+fn expires_at(peer: &DiscoveredPeer) -> i64 {
+    peer.last_seen + (peer.interval_ms * 3).max(6000) + 1000
+}
+
 pub fn privacy_token(device_id: &str, fingerprint: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(format!("{}:{}", device_id, fingerprint).as_bytes());
@@ -179,6 +190,8 @@ impl DiscoveryManager {
             fast_since: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             wake: Arc::new(tokio::sync::Notify::new()),
             redial: Arc::new(tokio::sync::Notify::new()),
+            expiry_wake: Arc::new(tokio::sync::Notify::new()),
+            visibility_changed: Arc::new(tokio::sync::Notify::new()),
             heard_anew: Arc::new(std::sync::Mutex::new(HashSet::new())),
             remote: Arc::new(AtomicBool::new(false)),
             paired_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
@@ -228,7 +241,7 @@ impl DiscoveryManager {
     /// announcement has just been heard from keeps its entry, which carries the real name and type.
     pub async fn note_trusted_peer(&self, device_id: &str, device_name: &str, ip: &str, interval_ms: i64) {
         let now = chrono::Utc::now().timestamp_millis();
-        let (is_new, device_type) = {
+        let (is_new, announced) = {
             let mut map = self.discovered.write().await;
             if map.get(device_id).is_some_and(|p| now - p.last_seen < p.interval_ms) {
                 return;
@@ -237,24 +250,23 @@ impl DiscoveryManager {
             let peer = DiscoveredPeer {
                 device_id: device_id.to_string(),
                 device_name: device_name.to_string(),
-                device_type: device_type.clone(),
+                device_type,
                 ip: ip.to_string(),
                 ip_address: ip.to_string(),
                 last_seen: now,
                 interval_ms,
+                // Only paired devices are found this way.
+                trusted: true,
             };
-            (map.insert(device_id.to_string(), peer).is_none(), device_type)
+            let announced = serde_json::to_value(&peer).unwrap_or_default();
+            (map.insert(device_id.to_string(), peer).is_none(), announced)
         };
+        self.expiry_wake.notify_one();
         if is_new {
             self.heard_anew.lock().map(|mut set| set.insert(device_id.to_string())).ok();
             self.redial.notify_one();
             if let Some(app) = self.app_handle.read().await.as_ref() {
-                let _ = app.emit("device-discovered", serde_json::json!({
-                    "deviceId": device_id,
-                    "deviceName": device_name,
-                    "deviceType": device_type,
-                    "ipAddress": ip,
-                }));
+                let _ = app.emit("device-discovered", announced);
             }
         }
     }
@@ -289,11 +301,16 @@ impl DiscoveryManager {
     }
 
     pub fn set_visibility(&self, enabled: bool) {
-        let vis = self.visibility.clone();
+        let (vis, changed) = (self.visibility.clone(), self.visibility_changed.clone());
         tauri::async_runtime::spawn(async move {
-            let mut w = vis.write().await;
-            *w = enabled;
+            *vis.write().await = enabled;
+            changed.notify_one();
         });
+    }
+
+    /// Woken when Device Visibility is switched (core/mdns.rs advertises only while it is on).
+    pub(crate) fn visibility_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.visibility_changed.clone()
     }
 
     pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -315,6 +332,7 @@ impl DiscoveryManager {
         let app_handle_rx = self.app_handle.clone();
         let wake_rx = self.wake.clone();
         let redial_rx = self.redial.clone();
+        let expiry_rx = self.expiry_wake.clone();
         let heard_anew_rx = self.heard_anew.clone();
         let (identity_rx, name_rx, visibility_rx) = (self.identity.clone(), self.device_name.clone(), self.visibility.clone());
         let remote_rx = self.remote.clone();
@@ -326,8 +344,8 @@ impl DiscoveryManager {
             let mut last_reply = std::time::Instant::now() - Duration::from_secs(10);
             let mut tailnet_replied: HashMap<IpAddr, std::time::Instant> = HashMap::new();
             loop {
-                if let Ok((len, src)) = rx_socket.recv_from(&mut buf).await {
-                    if let Ok(packet) = serde_json::from_slice::<LinkPacket>(&buf[..len]) {
+                if let Ok((len, src)) = rx_socket.recv_from(&mut buf).await
+                    && let Ok(packet) = serde_json::from_slice::<LinkPacket>(&buf[..len]) {
                         // A visible device names itself. A hidden one sends only a token, which is recognised
                         // when it belongs to a paired device; its name then comes from the pairing.
                         let heard: Option<(String, String, Option<String>)> = match packet.packet_type.as_str() {
@@ -341,8 +359,8 @@ impl DiscoveryManager {
                                 .map(|(id, name)| (id, name, None)),
                             _ => None,
                         };
-                        if let Some((dev_id, dev_name, dev_type)) = heard {
-                                if dev_id != my_id {
+                        if let Some((dev_id, dev_name, dev_type)) = heard
+                                && dev_id != my_id {
                                     // A token says nothing about the device's type: keep what was heard before.
                                     let dev_type = match dev_type {
                                         Some(t) => t,
@@ -359,13 +377,22 @@ impl DiscoveryManager {
                                         ip_address: ip.clone(),
                                         last_seen: chrono::Utc::now().timestamp_millis(),
                                         interval_ms: interval_ms.clamp(1_000, 300_000),
+                                        trusted: paired_rx.read().ok().is_some_and(|m| m.values().any(|(id, _)| *id == dev_id)),
                                     };
 
+                                    let announced = serde_json::to_value(&peer).unwrap_or_default();
                                     let (is_new, changed) = {
                                         let mut map = peers_map.write().await;
+                                        let interval = peer.interval_ms;
                                         match map.insert(dev_id.clone(), peer) {
-                                            None => (true, true),
+                                            None => {
+                                                expiry_rx.notify_one();
+                                                (true, true)
+                                            }
                                             Some(before) => {
+                                                if interval < before.interval_ms {
+                                                    expiry_rx.notify_one();
+                                                }
                                                 if before.ip != ip {
                                                     heard_anew_rx.lock().map(|mut set| set.insert(dev_id.clone())).ok();
                                                 }
@@ -407,17 +434,11 @@ impl DiscoveryManager {
                                     // A paired device that turns up, or moves, is dialled now rather than on the next tick.
                                     redial_rx.notify_one();
                                     if let Some(app) = app_handle_rx.read().await.as_ref() {
-                                        let _ = app.emit("device-discovered", serde_json::json!({
-                                            "deviceId": dev_id,
-                                            "deviceName": dev_name,
-                                            "deviceType": dev_type,
-                                            "ipAddress": ip,
-                                        }));
+                                        // The whole entry: id, name, type, address, when it was heard and its pace.
+                                        let _ = app.emit("device-discovered", announced);
                                     }
                                 }
-                        }
                     }
-                }
             }
         });
 
@@ -497,23 +518,20 @@ impl DiscoveryManager {
             }
         });
 
-        // Expiry: a peer unheard for three of its announcement intervals (6 seconds at the fast pace) is dropped.
+        // Expiry: a peer unheard for three of its announcement intervals (6 seconds at the fast pace) is
+        // dropped. The task sleeps until the next peer is due and is woken when a peer is added or speeds
+        // up (expiry_wake), so with nobody heard it does not wake at all.
         let expiry_map = self.discovered.clone();
         let app_handle_exp = self.app_handle.clone();
+        let expiry_wake = self.expiry_wake.clone();
         tokio::spawn(async move {
             loop {
                 let now = chrono::Utc::now().timestamp_millis();
-                // A read lock is enough to see whether anything has expired; an empty map is checked rarely.
-                let (empty, any_expired) = {
-                    let map = expiry_map.read().await;
-                    (map.is_empty(), map.values().any(|peer| now - peer.last_seen >= (peer.interval_ms * 3).max(6000) + 1000))
-                };
+                let any_expired = expiry_map.read().await.values().any(|peer| expires_at(peer) <= now);
                 let mut expired_ids = Vec::new();
                 if any_expired {
-                    let mut map = expiry_map.write().await;
-                    map.retain(|id, peer| {
-                        // Three missed announcements, at the pace that peer announced.
-                        let keep = now - peer.last_seen < (peer.interval_ms * 3).max(6000) + 1000;
+                    expiry_map.write().await.retain(|id, peer| {
+                        let keep = expires_at(peer) > now;
                         if !keep {
                             expired_ids.push(id.clone());
                         }
@@ -525,7 +543,17 @@ impl DiscoveryManager {
                         let _ = app.emit("device-expired", serde_json::json!({ "deviceId": id }));
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(if empty { 10 } else { 2 })).await;
+                let next = expiry_map.read().await.values().map(expires_at).min();
+                match next {
+                    Some(at) => {
+                        let wait = Duration::from_millis((at - now).max(0) as u64);
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = expiry_wake.notified() => {}
+                        }
+                    }
+                    None => expiry_wake.notified().await,
+                }
             }
         });
 

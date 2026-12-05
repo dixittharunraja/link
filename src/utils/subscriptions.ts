@@ -1,4 +1,4 @@
-type Listener = (data: any) => void;
+type Listener<D> = (data: D) => void;
 
 /**
  * Fans one native listener per event name out to any number of independent subscribers. `attach`
@@ -6,13 +6,13 @@ type Listener = (data: any) => void;
  * that runs once the last subscriber is gone. Each subscribe() call returns its own unsubscribe,
  * so two subscribers to the same event (App.tsx and a tab, say) never replace each other.
  */
-export function createEventHub(attach: (eventName: string, dispatch: Listener) => () => void) {
-  const events = new Map<string, { listeners: Set<Listener>; detach: () => void }>();
+export function createEventHub<D = unknown>(attach: (eventName: string, dispatch: Listener<D>) => () => void) {
+  const events = new Map<string, { listeners: Set<Listener<D>>; detach: () => void }>();
 
-  return function subscribe(eventName: string, cb: Listener): () => void {
+  return function subscribe(eventName: string, cb: Listener<D>): () => void {
     let entry = events.get(eventName);
     if (!entry) {
-      const listeners = new Set<Listener>();
+      const listeners = new Set<Listener<D>>();
       // A snapshot, so a callback that unsubscribes (or subscribes) mid-dispatch is safe.
       const detach = attach(eventName, (data) => [...listeners].forEach((listener) => listener(data)));
       entry = { listeners, detach };
@@ -20,7 +20,7 @@ export function createEventHub(attach: (eventName: string, dispatch: Listener) =
     }
     // A fresh wrapper per call keeps subscriptions independent even when the same callback is
     // passed twice.
-    const listener: Listener = (data) => cb(data);
+    const listener: Listener<D> = (data) => cb(data);
     entry.listeners.add(listener);
 
     let active = true;
@@ -47,7 +47,7 @@ export function collectSubscriptions<T extends object>(api: T): [T, () => void] 
   const unsubscribers: (() => void)[] = [];
   const wrapped = new Proxy(api, {
     get(target, prop) {
-      const member = (target as any)[prop];
+      const member: unknown = Reflect.get(target, prop);
       if (typeof prop === 'string' && /^on[A-Z]/.test(prop) && typeof member === 'function') {
         return (...args: unknown[]) => {
           const unsubscribe = member.apply(target, args);

@@ -1,113 +1,139 @@
 package in.rodix.link;
 
-// Keeps the app process alive in the background so the device connections owned by LinkPlugin
-// survive the app being swiped away from Recents. Without a foreground service, Android (and
-// more aggressively, OEM battery managers) kills a backgrounded process with no visible
-// Activity, dropping every socket. This service has no networking logic; it only holds the
-// startForeground() notification and, while a paired device is connected, a Wi-Fi lock.
+import android.content.pm.ServiceInfo;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+// Runs Link without a screen: it starts LinkCore (the connections, discovery, file server and system
+// hooks) and keeps the process alive, so Link works after a reboot (LinkBootReceiver), after Android
+// recreates a killed service (START_STICKY), and with the app swiped away from Recents. Without a
+// foreground service, Android (and more aggressively, OEM battery managers) kills a backgrounded
+// process with no visible Activity, dropping every socket.
+//
+// It runs as connectedDevice only. A capture adds its own type for exactly as long as it runs
+// (beginUse/endUse): mediaProjection for screen or playback capture, microphone for Remote Mic,
+// camera for the camera stream, location for one Locate fix. When the last one ends the service
+// drops back to connectedDevice. The notification is an ordinary ongoing service notification; if
+// the user swipes it away (allowed since Android 13) it stays away until the service has to show
+// it again (a capture starting or ending re-posts it with startForeground, as the OS requires).
 public class LinkForegroundService extends android.app.Service {
+    private static final String TAG = "LinkForegroundService";
+    private static final int BASE_TYPE = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
 
-    // Since Android 13 the user can swipe away a foreground service's notification without
-    // stopping the service. That dismissal does not fire the notification's deleteIntent, so
-    // instead the notification is re-posted when it is found missing: checked on a slow timer, and
-    // at once when the screen turns on or the phone is unlocked, which is when the user would look.
-    private static final long REPIN_INTERVAL_MS = 30_000;
-    private final android.os.Handler repinHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable repinRunnable = new Runnable() {
-        @Override
-        public void run() {
-            repinIfMissing();
-            repinHandler.postDelayed(this, REPIN_INTERVAL_MS);
-        }
-    };
-    private final android.content.BroadcastReceiver screenReceiver = new android.content.BroadcastReceiver() {
-        @Override
-        public void onReceive(android.content.Context context, android.content.Intent intent) {
-            repinIfMissing();
-        }
-    };
-    private boolean screenReceiverRegistered = false;
+    // The capture types, as constants so callers need no API check: on Android 10 the camera and
+    // microphone types do not exist and are not needed (the while-in-use limits came with 11), so
+    // beginUse ignores them there.
+    @android.annotation.SuppressLint("InlinedApi")
+    static final int TYPE_CAMERA = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+    @android.annotation.SuppressLint("InlinedApi")
+    static final int TYPE_MICROPHONE = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+    static final int TYPE_MEDIA_PROJECTION = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+    static final int TYPE_LOCATION = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
 
-    // Built once: its content never changes, and building it creates the channel and two
-    // PendingIntents each time.
+    private static boolean applies(int type) {
+        return android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R
+                || (type != TYPE_CAMERA && type != TYPE_MICROPHONE);
+    }
+
+    private static volatile LinkForegroundService sInstance;
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+    // How many running captures hold each extra type, guarded by the class.
+    private static final java.util.Map<Integer, Integer> sUses = new java.util.HashMap<>();
+    private static volatile boolean sLowLatency;
+
     private android.app.Notification notification;
+    private android.net.wifi.WifiManager.WifiLock lowLatencyLock;
+    private int appliedTypes = -1;
 
     private android.app.Notification activeNotification() {
-        if (notification == null) {
-            notification = LinkPlugin.buildActiveNotification(getApplicationContext());
-        }
+        if (notification == null) notification = LinkActiveNotification.build(getApplicationContext());
         return notification;
     }
 
-    private void repinIfMissing() {
+    /** The types the service should run with now. */
+    private static synchronized int wantedTypes() {
+        int types = BASE_TYPE;
+        for (java.util.Map.Entry<Integer, Integer> e : sUses.entrySet()) {
+            if (e.getValue() > 0) types |= e.getKey();
+        }
+        return types;
+    }
+
+    /**
+     * Adds a foreground type for a capture that is starting, before the capture itself. From another
+     * thread it waits (up to two seconds) for the main thread to apply it (Android 14 checks the type when getMediaProjection() or AudioRecord starts).
+     * Returns false if the OS refused the type (for example the app is in the background and the
+     * type needs a while-in-use permission); the caller may still try, and must call endUse anyway.
+     */
+    static boolean beginUse(int type) {
+        if (!applies(type)) return true;
+        synchronized (LinkForegroundService.class) {
+            Integer n = sUses.get(type);
+            sUses.put(type, n == null ? 1 : n + 1);
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) return applyNow();
+        java.util.concurrent.FutureTask<Boolean> task = new java.util.concurrent.FutureTask<>(LinkForegroundService::applyNow);
+        sMainHandler.post(task);
         try {
-            android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(android.content.Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                for (android.service.notification.StatusBarNotification sbn : nm.getActiveNotifications()) {
-                    if (sbn.getId() == LinkPlugin.NOTIFICATION_ID) return;
+            return task.get(2, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Ends what beginUse started; the type is dropped when its last user ends. Any thread. */
+    static void endUse(int type) {
+        if (!applies(type)) return;
+        synchronized (LinkForegroundService.class) {
+            Integer n = sUses.get(type);
+            if (n == null) return;
+            if (n <= 1) sUses.remove(type); else sUses.put(type, n - 1);
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) applyNow(); else sMainHandler.post(LinkForegroundService::applyNow);
+    }
+
+    private static boolean applyNow() {
+        LinkForegroundService service = sInstance;
+        if (service == null) return false;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            sMainHandler.post(LinkForegroundService::applyNow);
+            return true;
+        }
+        return service.applyTypes();
+    }
+
+    /** Runs startForeground with the wanted types; on refusal falls back to the base type. */
+    private boolean applyTypes() {
+        int wanted = wantedTypes();
+        if (wanted == appliedTypes) return true;
+        try {
+            startForeground(LinkCore.NOTIFICATION_ID, activeNotification(), wanted);
+            appliedTypes = wanted;
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "Foreground types 0x" + Integer.toHexString(wanted) + " refused: " + e);
+            if (appliedTypes != BASE_TYPE) {
+                try {
+                    startForeground(LinkCore.NOTIFICATION_ID, activeNotification(), BASE_TYPE);
+                    appliedTypes = BASE_TYPE;
+                } catch (Exception again) {
+                    Log.e(TAG, "Could not run as a connected-device service", again);
                 }
             }
-            startForegroundCompat();
-        } catch (Exception e) {
-            android.util.Log.e("LinkForegroundService", "Failed to re-pin notification", e);
+            return false;
         }
     }
 
-    // Requests all service types at once. Because this service runs for the app's whole lifetime,
-    // the mediaProjection and microphone types are already declared before Audio Relay or Remote
-    // Mic capture starts, as API 34+ requires. The OS recording indicator only follows actual
-    // capture, not the declared type. The microphone type also keeps AudioRecord from being
-    // silenced while there is no visible Activity (e.g. screen off).
-    // The location type is added only once location access is granted (Locate, LinkLocation), so a
-    // paired device can still get a fix while Link is in the background.
-    private void startForegroundCompat() {
-        android.app.Notification n = activeNotification();
-        int connected = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
-        int location = LinkLocation.hasPermission(this) ? android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0;
-        // On API 34+, the mediaProjection and microphone types throw SecurityException without a
-        // projection token or microphone grant, so fewer types are tried until one is accepted.
-        int[] attempts = {
-            connected | location
-                | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                | android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
-            connected | location,
-            connected,
-        };
-        for (int types : attempts) {
-            try {
-                startForeground(LinkPlugin.NOTIFICATION_ID, n, types);
-                return;
-            } catch (Exception ignored) {
-            }
-        }
-        startForeground(LinkPlugin.NOTIFICATION_ID, n);
+    /** Whether the service is running (LinkCore starts it only if not). */
+    static boolean isRunning() {
+        return sInstance != null;
     }
 
-    /** Asks the running service to declare its types again, e.g. after location access was granted. */
-    public static void refreshTypes(android.content.Context context) {
-        try {
-            android.content.Intent intent = new android.content.Intent(context, LinkForegroundService.class);
-            intent.setAction(ACTION_REFRESH_TYPES);
-            androidx.core.content.ContextCompat.startForegroundService(context, intent);
-        } catch (Exception e) {
-            android.util.Log.w("LinkForegroundService", "Could not refresh service types", e);
-        }
-    }
-
-    private static final String ACTION_REFRESH_TYPES = "in.rodix.link.REFRESH_TYPES";
-
-    // Keeps Wi-Fi out of its power-saving mode while the screen is off, which otherwise delays or
-    // drops the packets of a live connection. Held only while a paired device is connected
-    // (LinkPlugin calls setPeerConnected): with nobody connected there is nothing to keep fast, and
-    // a high-performance lock held around the clock costs battery.
-    private android.net.wifi.WifiManager.WifiLock wifiLock;
-    private static volatile boolean sPeerConnected = false;
-    private static LinkForegroundService sInstance;
-    private static final android.os.Handler sMainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
-
-    /** Tells the service whether any paired device is connected; safe from any thread. */
-    static void setPeerConnected(boolean connected) {
-        sPeerConnected = connected;
+    /** Holds a low-latency Wi-Fi lock while a stream or input session runs (see LinkSessions), and
+     *  only then: with nothing streaming, Wi-Fi power saving costs nothing users can notice. */
+    static void setLowLatency(boolean on) {
+        sLowLatency = on;
         sMainHandler.post(() -> {
             LinkForegroundService service = sInstance;
             if (service != null) service.applyWifiLock();
@@ -116,19 +142,19 @@ public class LinkForegroundService extends android.app.Service {
 
     private void applyWifiLock() {
         try {
-            if (sPeerConnected) {
-                if (wifiLock == null) {
+            if (sLowLatency) {
+                if (lowLatencyLock == null) {
                     android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager) getApplicationContext().getSystemService(android.content.Context.WIFI_SERVICE);
                     if (wifi == null) return;
-                    wifiLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "link-connection");
-                    wifiLock.setReferenceCounted(false);
+                    lowLatencyLock = wifi.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "link-session");
+                    lowLatencyLock.setReferenceCounted(false);
                 }
-                if (!wifiLock.isHeld()) wifiLock.acquire();
-            } else if (wifiLock != null && wifiLock.isHeld()) {
-                wifiLock.release();
+                if (!lowLatencyLock.isHeld()) lowLatencyLock.acquire();
+            } else if (lowLatencyLock != null && lowLatencyLock.isHeld()) {
+                lowLatencyLock.release();
             }
         } catch (Exception e) {
-            android.util.Log.w("LinkForegroundService", "Could not update the Wi-Fi lock", e);
+            Log.w(TAG, "Could not update the Wi-Fi lock", e);
         }
     }
 
@@ -136,40 +162,31 @@ public class LinkForegroundService extends android.app.Service {
     public void onCreate() {
         super.onCreate();
         try {
-            // Uses LinkPlugin's NOTIFICATION_ID so this replaces the plugin's "Link is active"
+            // Uses LinkCore's NOTIFICATION_ID so this replaces the core's "Link is active"
             // notification rather than adding a second one.
-            startForegroundCompat();
+            startForeground(LinkCore.NOTIFICATION_ID, activeNotification(), BASE_TYPE);
+            appliedTypes = BASE_TYPE;
         } catch (Exception e) {
-            // A foreground-service type/permission mismatch (connectedDevice also needs e.g.
-            // CHANGE_WIFI_STATE) must not crash the app; run without background persistence.
-            android.util.Log.e("LinkForegroundService", "Failed to start foreground", e);
+            // connectedDevice also needs e.g. CHANGE_WIFI_STATE; a mismatch must not crash the app,
+            // which then runs without background persistence.
+            Log.e(TAG, "Failed to start foreground", e);
             stopSelf();
             return;
         }
-
         sInstance = this;
+        // A capture that began while the service was being created.
+        applyTypes();
         applyWifiLock();
-        repinHandler.postDelayed(repinRunnable, REPIN_INTERVAL_MS);
+        // Started by the boot receiver or recreated by Android: nothing else has started the core yet.
         try {
-            android.content.IntentFilter filter = new android.content.IntentFilter();
-            filter.addAction(android.content.Intent.ACTION_SCREEN_ON);
-            filter.addAction(android.content.Intent.ACTION_USER_PRESENT);
-            registerReceiver(screenReceiver, filter);
-            screenReceiverRegistered = true;
+            LinkCore.ensureStarted(this);
         } catch (Exception e) {
-            android.util.Log.w("LinkForegroundService", "Could not watch the screen state", e);
+            Log.e(TAG, "Could not start Link's core", e);
         }
     }
 
     @Override
     public int onStartCommand(android.content.Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_REFRESH_TYPES.equals(intent.getAction())) {
-            try {
-                startForegroundCompat();
-            } catch (Exception e) {
-                android.util.Log.w("LinkForegroundService", "Could not refresh service types", e);
-            }
-        }
         // If the process is killed under memory pressure, Android recreates the service later.
         return START_STICKY;
     }
@@ -186,13 +203,8 @@ public class LinkForegroundService extends android.app.Service {
 
     @Override
     public void onDestroy() {
-        repinHandler.removeCallbacks(repinRunnable);
-        if (screenReceiverRegistered) {
-            try { unregisterReceiver(screenReceiver); } catch (Exception ignored) {}
-            screenReceiverRegistered = false;
-        }
         if (sInstance == this) sInstance = null;
-        if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        if (lowLatencyLock != null && lowLatencyLock.isHeld()) lowLatencyLock.release();
         super.onDestroy();
     }
 }

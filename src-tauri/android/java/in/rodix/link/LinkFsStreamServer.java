@@ -1,4 +1,8 @@
 package in.rodix.link;
+import in.rodix.link.util.LinkQuiet;
+
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.security.LinkStreamTokens;
 
 // Loopback HTTP server for streaming media from a peer, the Android counterpart of
 // core/fs_stream.rs. It maps HTTP Range requests onto the FS protocol's read(path, offset,
@@ -6,8 +10,9 @@ package in.rodix.link;
 // Playback happens in another app (VLC, the gallery, ...), and an http://127.0.0.1 URL is the
 // one handle every player understands, with seeking supported through Range.
 //
-// Security: on Android, loopback is reachable by every installed app, so every request must
-// carry the random token generated in start(). Desktop uses a token for the same reason.
+// Security: on Android, loopback is reachable by every installed app, so every URL carries its own
+// token (LinkStreamTokens) that opens one file of one device and expires; the URL names neither.
+// Desktop does the same (core/fs_stream.rs).
 //
 // HTTP support is deliberately minimal (GET and HEAD, one request per connection) to keep the
 // surface exposed to other local apps small.
@@ -22,13 +27,10 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.URLDecoder;
-import java.security.SecureRandom;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 public class LinkFsStreamServer {
     private static final String TAG = "LinkFsStreamServer";
@@ -49,7 +51,8 @@ public class LinkFsStreamServer {
     }
 
     private final Map<String, CachedSize> sizes = new java.util.concurrent.ConcurrentHashMap<>();
-    private final ExecutorService readers = Executors.newCachedThreadPool();
+    // Read-ahead for every open stream; bounded, as a player can hold several connections at once.
+    private final ExecutorService readers = LinkExecutors.newServerPool("link-fs-stream-read", 8);
 
     private long cachedSize(String deviceId, String path) throws Exception {
         String key = deviceId + "\n" + path;
@@ -62,7 +65,7 @@ public class LinkFsStreamServer {
         return size;
     }
 
-    /** Supplies the bytes. Implemented by LinkPlugin over the FS protocol; this class knows
+    /** Supplies the bytes. Implemented by LinkCore over the FS protocol; this class knows
      *  nothing about packets, devices or permissions. */
     public interface Source {
         long size(String deviceId, String path) throws Exception;
@@ -72,67 +75,67 @@ public class LinkFsStreamServer {
     private final Source source;
     private ServerSocket serverSocket;
     private ExecutorService pool;
-    private Thread acceptThread;
     private volatile boolean running = false;
     private int port = 0;
-    private String token;
+    private final LinkStreamTokens tokens = new LinkStreamTokens();
 
     public LinkFsStreamServer(Source source) {
         this.source = source;
     }
 
     public int getPort() { return port; }
-    public String getToken() { return token; }
     public boolean isRunning() { return running; }
 
     public synchronized void start() throws IOException {
         if (running) return;
-        byte[] rnd = new byte[24];
-        new SecureRandom().nextBytes(rnd);
-        StringBuilder sb = new StringBuilder();
-        for (byte b : rnd) sb.append(String.format("%02x", b));
-        token = sb.toString();
 
         serverSocket = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
         port = serverSocket.getLocalPort();
         running = true;
         // A seeking player opens several overlapping connections, some of which linger
         // half-closed, so a few threads are needed.
-        pool = Executors.newFixedThreadPool(8);
+        pool = LinkExecutors.newServerPool("link-fs-stream-conn", 8);
 
-        acceptThread = new Thread(() -> {
+        final ServerSocket listening = serverSocket;
+        LinkExecutors.startLoop("link-fs-stream-accept", () -> {
             while (running) {
                 try {
-                    Socket client = serverSocket.accept();
+                    Socket client = listening.accept();
                     pool.submit(() -> handleConnection(client));
                 } catch (IOException e) {
                     if (running) Log.w(TAG, "accept failed", e);
                 }
             }
-        }, "link-fs-stream-accept");
-        acceptThread.start();
+        });
         Log.i(TAG, "Media stream server listening on http://127.0.0.1:" + port);
     }
 
     public synchronized void stop() {
         running = false;
-        try { if (serverSocket != null) serverSocket.close(); } catch (Exception ignored) {}
+        LinkQuiet.close(serverSocket);
         serverSocket = null;
         if (pool != null) { pool.shutdownNow(); pool = null; }
-        acceptThread = null;
         port = 0;
-        token = null;
+        tokens.clear();
     }
 
-    /** Builds the player URL. The filename goes in the path because players infer the container
-     *  from the extension; the full remote path travels as an encoded query parameter. */
+    /** Builds the player URL for one file: http://127.0.0.1:port/<token>/<name>. The file name is
+     *  there only because players infer the container from the extension; the token alone decides
+     *  which device and file are served. */
     public String buildUrl(String deviceId, String remotePath) {
         String name = remotePath.substring(Math.max(remotePath.lastIndexOf('/'), remotePath.lastIndexOf('\\')) + 1);
         if (name.isEmpty()) name = "media";
-        return "http://127.0.0.1:" + port + "/media/" + urlEncode(name)
-            + "?token=" + token
-            + "&device=" + urlEncode(deviceId)
-            + "&path=" + urlEncode(remotePath);
+        String token = tokens.issue(deviceId, remotePath, android.os.SystemClock.elapsedRealtime());
+        return "http://127.0.0.1:" + port + "/" + token + "/" + urlEncode(name);
+    }
+
+    /** The token in a request target "/<token>/<name>[?...]", or null. */
+    static String tokenOf(String target) {
+        if (target == null || !target.startsWith("/")) return null;
+        int end = target.indexOf('/', 1);
+        if (end < 0) end = target.indexOf('?');
+        if (end < 0) end = target.length();
+        return target.substring(1, end);
     }
 
     private static String urlEncode(String s) {
@@ -173,15 +176,13 @@ public class LinkFsStreamServer {
                 return;
             }
 
-            Map<String, String> q = parseQuery(target);
-            String reqToken = q.get("token");
-            if (token == null || reqToken == null || !constantTimeEquals(token, reqToken)) {
+            LinkStreamTokens.Grant grant = tokens.redeem(tokenOf(target), android.os.SystemClock.elapsedRealtime());
+            if (grant == null) {
                 sendSimple(out, 403, "Forbidden");
                 return;
             }
-            String deviceId = q.get("device");
-            String path = q.get("path");
-            if (deviceId == null || path == null) { sendSimple(out, 400, "Bad Request"); return; }
+            final String deviceId = grant.deviceId;
+            final String path = grant.path;
 
             long total;
             try {
@@ -282,13 +283,6 @@ public class LinkFsStreamServer {
         }
     }
 
-    private static boolean constantTimeEquals(String a, String b) {
-        if (a.length() != b.length()) return false;
-        int diff = 0;
-        for (int i = 0; i < a.length(); i++) diff |= a.charAt(i) ^ b.charAt(i);
-        return diff == 0;
-    }
-
     private static void sendSimple(OutputStream out, int code, String reason) throws IOException {
         String body = reason;
         String resp = "HTTP/1.1 " + code + " " + reason + "\r\n"
@@ -310,21 +304,6 @@ public class LinkFsStreamServer {
         }
         if (c == -1 && buf.size() == 0) return null;
         return new String(buf.toByteArray(), "UTF-8");
-    }
-
-    private static Map<String, String> parseQuery(String target) {
-        Map<String, String> map = new HashMap<>();
-        int q = target.indexOf('?');
-        if (q < 0) return map;
-        for (String pair : target.substring(q + 1).split("&")) {
-            int eq = pair.indexOf('=');
-            if (eq <= 0) continue;
-            try {
-                map.put(URLDecoder.decode(pair.substring(0, eq), "UTF-8"),
-                        URLDecoder.decode(pair.substring(eq + 1), "UTF-8"));
-            } catch (Exception ignored) {}
-        }
-        return map;
     }
 
     // Keep in sync with mime_for() in core/fs_stream.rs; an extension missing on one side falls

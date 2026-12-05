@@ -21,9 +21,14 @@ android {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "in.rodix.link"
         minSdk = 29
-        targetSdk = 35
+        targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        // Instrumented tests (app/src/androidTest), run from Android Studio on a phone or the emulator; see TESTING.md.
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // The rendezvous service for "Connect over the internet" (cloud/rendezvous); empty hides the feature.
+        val rendezvous = (System.getenv("LINK_RENDEZVOUS_URL") ?: "").replace("\"", "")
+        buildConfigField("String", "RENDEZVOUS_URL", "\"$rendezvous\"")
     }
     signingConfigs {
         create("release") {
@@ -42,6 +47,8 @@ android {
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".debug"
+            // Coverage of the local tests: createArmDebugUnitTestCoverageReport writes it, and CI checks a floor.
+            enableUnitTestCoverage = true
             manifestPlaceholders["usesCleartextTraffic"] = "true"
             isDebuggable = true
             isJniDebuggable = true
@@ -79,6 +86,24 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    testOptions {
+        // Android framework calls made while a feature is built in a local test (a Handler, a
+        // HandlerThread) return defaults instead of throwing; the effects under test go through
+        // LinkEffects, which the tests replace.
+        unitTests.isReturnDefaultValues = true
+        // Robolectric (a simulated Android for local tests) reads the merged resources and manifest.
+        unitTests.isIncludeAndroidResources = true
+        // Coverage of code run inside Robolectric's sandbox, which loads classes without a source location.
+        unitTests.all {
+            // Robolectric would otherwise install Conscrypt as the TLS provider for the whole test JVM, and the plain
+            // TLS tests (LinkPinningTest) would then run on it whenever a Robolectric test happened to run first.
+            it.systemProperty("robolectric.conscryptMode", "OFF")
+            it.extensions.configure(org.gradle.testing.jacoco.plugins.JacocoTaskExtension::class.java) {
+                isIncludeNoLocationClasses = true
+                excludes = listOf("jdk.internal.*")
+            }
+        }
+    }
 }
 
 kotlin {
@@ -99,14 +124,22 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     // Generates the self-signed certificate for the TLS identity; Android's java.security has no
     // certificate builder.
-    implementation("org.bouncycastle:bcpkix-jdk15on:1.70")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
     implementation("org.java-websocket:Java-WebSocket:1.5.7")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("io.getstream:stream-webrtc-android:1.3.8")
+    // Local tests (app/src/test): plain JVM, plus Robolectric where real Android behaviour is needed.
     testImplementation("junit:junit:4.13.2")
-    androidTestImplementation("androidx.test.ext:junit:1.1.4")
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+    testImplementation("androidx.test:core:1.5.0")
+    // The real org.json for local tests: android.jar only has stubs, and the dispatch tests send
+    // real packets.
+    testImplementation("org.json:json:20240303")
+    // Instrumented tests (app/src/androidTest), on a real phone or the emulator.
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    androidTestImplementation("androidx.test:core:1.5.0")
 }
 
 apply(from = file("tauri.build.gradle.kts"))

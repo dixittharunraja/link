@@ -58,6 +58,7 @@ mod brightness {
     }
 
     fn on_battery() -> bool {
+        // SAFETY: SYSTEM_POWER_STATUS is plain data, for which all-zero bytes are a valid value.
         let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
         // SAFETY: `status` is a valid out-pointer.
         unsafe { GetSystemPowerStatus(&mut status) != 0 && status.ACLineStatus == 0 }

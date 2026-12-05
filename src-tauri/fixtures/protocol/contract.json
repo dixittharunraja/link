@@ -1,0 +1,49 @@
+{
+  "about": "Messages both apps must read the same way. The Rust tests (src/core/tests/protocol_contract.rs) and the Android tests (LinkProtocolContractTest.java) run every case through each app's real parser. Add a case here when a message's format changes, and both sides must agree.",
+  "framing": [
+    { "name": "an ordinary packet", "line": "{\"id\":1700000000123,\"type\":\"link.clipboard\",\"body\":{\"content\":\"hi\"}}", "valid": true, "type": "link.clipboard", "id": 1700000000123 },
+    { "name": "a packet announcing a payload", "line": "{\"id\":5,\"type\":\"link.share.offer\",\"body\":{},\"payloadSize\":2048}", "valid": true, "type": "link.share.offer", "id": 5, "payloadSize": 2048 },
+    { "name": "unknown fields are ignored", "line": "{\"id\":6,\"type\":\"link.heartbeat\",\"body\":{},\"future\":true}", "valid": true, "type": "link.heartbeat", "id": 6 },
+    { "name": "a missing id is tolerated", "line": "{\"type\":\"link.heartbeat\",\"body\":{}}", "valid": true, "type": "link.heartbeat" },
+    { "name": "no type", "line": "{\"id\":7,\"body\":{}}", "valid": false },
+    { "name": "no body", "line": "{\"id\":8,\"type\":\"link.heartbeat\"}", "valid": false },
+    { "name": "a body that is not an object", "line": "{\"id\":9,\"type\":\"link.heartbeat\",\"body\":\"x\"}", "valid": false },
+    { "name": "not JSON", "line": "hello", "valid": false }
+  ],
+  "pairRequests": [
+    { "name": "a v2 request", "body": { "pair": true, "timestamp": 1700000000, "v": 2, "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "speaksV2": true, "outcome": "ok" },
+    { "name": "a v2 request carrying a QR token", "body": { "pair": true, "timestamp": 1700000000, "v": 2, "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "token": "abc" }, "speaksV2": true, "outcome": "ok" },
+    { "name": "an old (v1) request", "body": { "pair": true, "timestamp": 1700000000 }, "speaksV2": false, "outcome": "version" },
+    { "name": "a version sent as text", "body": { "pair": true, "timestamp": 1700000000, "v": "2", "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "speaksV2": false, "outcome": "version" },
+    { "name": "a version sent as a decimal", "body": { "pair": true, "timestamp": 1700000000, "v": 2.0, "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, "speaksV2": false, "outcome": "version" },
+    { "name": "a commitment that is too short", "body": { "pair": true, "timestamp": 1700000000, "v": 2, "commit": "abcd" }, "speaksV2": true, "outcome": "malformed" },
+    { "name": "a commitment that is not hex", "body": { "pair": true, "timestamp": 1700000000, "v": 2, "commit": "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" }, "speaksV2": true, "outcome": "malformed" },
+    { "name": "no commitment", "body": { "pair": true, "timestamp": 1700000000, "v": 2 }, "speaksV2": true, "outcome": "malformed" }
+  ],
+  "deviceTypes": [
+    { "name": "a phone", "type": "phone", "valid": true },
+    { "name": "a TV", "type": "tv", "valid": true },
+    { "name": "a PC", "type": "desktop", "valid": true },
+    { "name": "empty", "type": "", "valid": false },
+    { "name": "markup", "type": "<script>", "valid": false },
+    { "name": "a space", "type": "smart tv", "valid": false },
+    { "name": "too long", "type": "abcdefghijklmnopq", "valid": false }
+  ],
+  "rendezvous": {
+    "about": "Connect over the internet: a device's address on the rendezvous service is the SHA-256 of its certificate in lower-case hex, and it signs this message for the service's challenge.",
+    "certHex": "616263",
+    "address": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "nonce": "00ff",
+    "signed": "link-rendezvous-v1:00ff"
+  },
+  "rendezvousSignals": [
+    { "name": "an offer", "data": { "kind": "offer", "session": "a1b2c3", "sdp": "v=0" }, "valid": true, "kind": "offer", "session": "a1b2c3", "sdp": "v=0" },
+    { "name": "an answer", "data": { "kind": "answer", "session": "Z9", "sdp": "v=0" }, "valid": true, "kind": "answer", "session": "Z9", "sdp": "v=0" },
+    { "name": "an unknown kind", "data": { "kind": "candidate", "session": "a1", "sdp": "v=0" }, "valid": false },
+    { "name": "no session", "data": { "kind": "offer", "sdp": "v=0" }, "valid": false },
+    { "name": "a session with other characters", "data": { "kind": "offer", "session": "a-1", "sdp": "v=0" }, "valid": false },
+    { "name": "a session too long", "data": { "kind": "offer", "session": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "sdp": "v=0" }, "valid": false },
+    { "name": "an empty description", "data": { "kind": "offer", "session": "a1", "sdp": "" }, "valid": false },
+    { "name": "a description that is not text", "data": { "kind": "offer", "session": "a1", "sdp": 5 }, "valid": false }
+  ]
+}

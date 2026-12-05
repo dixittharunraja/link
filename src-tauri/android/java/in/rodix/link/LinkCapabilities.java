@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+
 import android.content.Context;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -31,9 +33,7 @@ public class LinkCapabilities {
 
     public static LinkPacket createCapabilitiesPacket(Context context, String deviceId) {
         JSONObject body = new JSONObject();
-        try {
-            body.put("capabilities", computeEffectiveCapabilities(context, deviceId));
-        } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> body.put("capabilities", computeEffectiveCapabilities(context, deviceId)));
         return new LinkPacket(PACKET_TYPE_CAPABILITIES, body);
     }
 }

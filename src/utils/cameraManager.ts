@@ -1,8 +1,9 @@
 import { useSyncExternalStore } from 'react';
-import { LinkApi } from '../vite-env';
+import { errorMessage } from './errors';
+import { CAMERA_UNAVAILABLE_REASON, type RemoteControlSignal } from '../types/link';
 import { CameraInfo, desiredCameraId, parseLenses, residualZoom, zoomRange } from './cameraLens';
+import { link as linkApi } from '../bridge/link';
 
-const linkApi = (window as any).link as LinkApi;
 
 // One place that owns the connection to a paired phone's camera, so the Camera preview and the
 // virtual webcam share a single stream instead of each opening their own.
@@ -18,7 +19,9 @@ const linkApi = (window as any).link as LinkApi;
 // sharing uses. The Camera panel shares that same native session and draws a preview Rust encodes for
 // it (camera_preview_frame), so the virtual camera keeps its picture while the panel is open.
 
-type CameraPhase = 'idle' | 'connecting' | 'live' | 'denied' | 'ended';
+// 'unavailable': the phone allowed the camera but could not start it (Android refuses a camera service started
+// while Link is in the background).
+type CameraPhase = 'idle' | 'connecting' | 'live' | 'denied' | 'unavailable' | 'ended';
 
 /** What the virtual camera shows. Applied to the live output and to the preview alike. */
 interface CameraConfig {
@@ -93,7 +96,7 @@ function writeStorage(key: string, value: string | null) {
 
 function vlog(message: string) {
   console.log('[VCam]', message);
-  linkApi?.vcamLog?.(message)?.catch?.(() => {});
+  linkApi.vcamLog(message).catch(() => {});
 }
 
 /** One connection to one phone's camera. */
@@ -142,15 +145,15 @@ class Session {
     }
   }
 
-  private send(body: any) {
-    linkApi?.sendRemoteControlSignal?.(this.deviceId, body)?.catch?.(() => {});
+  private send(body: RemoteControlSignal) {
+    linkApi.sendRemoteControlSignal(this.deviceId, body).catch(() => {});
   }
 
   private set(phase: CameraPhase) {
     if (this.phase === phase) return;
     vlog(`session ${this.deviceId.slice(0, 6)} phase ${this.phase} -> ${phase}`);
     this.phase = phase;
-    if (phase === 'ended' || phase === 'denied') this.endedAt = Date.now();
+    if (phase === 'ended' || phase === 'denied' || phase === 'unavailable') this.endedAt = Date.now();
     this.notify();
   }
 
@@ -163,7 +166,7 @@ class Session {
 
     // Rust answers the phone's offer itself; this only listens for the phone's other notices.
     this.unsubscribe =
-      linkApi?.onRemoteControlSignal?.((srcId: string, signal: any) => {
+      linkApi.onRemoteControlSignal((srcId: string, signal) => {
         if (srcId !== this.deviceId || !signal || this.closed) return;
         switch (signal.type) {
           case 'webrtc_offer':
@@ -175,7 +178,7 @@ class Session {
             this.notify();
             break;
           case 'denied':
-            this.set('denied');
+            this.set(signal.reason === CAMERA_UNAVAILABLE_REASON ? 'unavailable' : 'denied');
             break;
           case 'stopped': {
             // The old session's notice can arrive after a new one has already started; only believe it
@@ -204,18 +207,18 @@ class Session {
       }, 4000);
     };
     // Rust must be ready for the offer before the phone is asked to make it.
-    const started = linkApi?.vcamNativeStart?.(this.deviceId) ?? Promise.reject(new Error('native camera receiving is not available'));
+    const started = linkApi.vcamNativeStart(this.deviceId) ?? Promise.reject(new Error('native camera receiving is not available'));
     started
       .then(() => {
         // Stopped while Rust was still starting: make sure nothing is left running there.
-        if (this.closed) linkApi?.vcamNativeStop?.(this.deviceId)?.catch?.(() => {});
+        if (this.closed) linkApi.vcamNativeStop(this.deviceId).catch(() => {});
         else begin();
       })
-      .catch((err: any) => {
+      .catch((err: unknown) => {
         if (this.closed) return;
         // Ended, so the monitor tries again a little later while a program still wants the camera.
         this.set('ended');
-        this.onNativeFailure(typeof err === 'string' ? err : err?.message || 'native camera receiving failed');
+        this.onNativeFailure(errorMessage(err, 'native camera receiving failed'));
       });
   }
 
@@ -226,7 +229,7 @@ class Session {
     this.retryTimer = null;
     this.unsubscribe?.();
     this.unsubscribe = null;
-    linkApi?.vcamNativeStop?.(this.deviceId)?.catch?.(() => {});
+    linkApi.vcamNativeStop(this.deviceId).catch(() => {});
     if (tellPhone) this.send({ type: 'stop' });
   }
 
@@ -343,14 +346,14 @@ class CameraManager {
     const key = `${this.config.mirror}|${this.config.fill}|${zoom}`;
     if (key === this.nativeConfigKey) return;
     this.nativeConfigKey = key;
-    linkApi?.vcamNativeConfig?.(this.config.mirror, this.config.fill, zoom)?.catch?.(() => {});
+    linkApi.vcamNativeConfig(this.config.mirror, this.config.fill, zoom).catch(() => {});
   }
 
   /** Native receiving could not start; shown in the panel. A missing H.264 component also brings up
    *  the download prompt, once per run. */
   private nativeFailed(reason: string) {
     vlog(`native camera receiving failed: ${reason}`);
-    void Promise.resolve(linkApi?.h264Status?.())
+    void Promise.resolve(linkApi.h264Status())
       .then((st) => {
         if (!st || st.installed) {
           this.virtualError = `The phone's camera could not be received: ${reason}`;
@@ -366,7 +369,7 @@ class CameraManager {
   private promptH264() {
     if (this.h264Prompted) return;
     this.h264Prompted = true;
-    linkApi?.requestH264Component?.('camera')?.catch?.(() => {});
+    linkApi.requestH264Component('camera').catch(() => {});
   }
 
   // ---- what the virtual camera shows ----
@@ -529,7 +532,7 @@ class CameraManager {
 
   async init() {
     try {
-      const st: any = await linkApi?.vcamStatus?.();
+      const st = await linkApi.vcamStatus();
       this.supported = !!st?.supported && !!st?.available;
       if (st?.cameraName) this.cameraName = String(st.cameraName);
     } catch {
@@ -553,18 +556,18 @@ class CameraManager {
       try {
         if (want) {
           // Does not ask for administrator rights; if the camera is not installed it stays off.
-          await linkApi?.vcamOpen?.();
+          await linkApi.vcamOpen();
           this.deviceOpen = true;
           this.startMonitor();
         } else {
-          await linkApi?.vcamStop?.();
+          await linkApi.vcamStop();
           this.deviceOpen = false;
           this.appConnected = false;
         }
-      } catch (err: any) {
+      } catch (err) {
         if (want) {
           this.virtualEnabled = false;
-          this.virtualError = typeof err === 'string' ? err : err?.message || null;
+          this.virtualError = errorMessage(err, '') || null;
           this.stopMonitor();
         }
       }
@@ -580,23 +583,24 @@ class CameraManager {
       this.emit();
       try {
         // The phone's video is decoded natively, which needs the H.264 component.
-        const h264 = await linkApi?.h264Status?.();
+        const h264 = await linkApi.h264Status();
+        // Not an early return: the snapshot below must still pick up the error and the cleared busy flag.
         if (h264?.supported && !h264.installed) {
           this.virtualError = 'The virtual webcam needs the H.264 video component. Download it, then turn this on again.';
           this.h264Prompted = false;
           this.promptH264();
-          return;
+        } else {
+          // The first time this installs the camera, which Windows asks administrator permission for.
+          await linkApi.vcamStart();
+          this.virtualEnabled = true;
+          this.deviceOpen = true;
+          writeStorage(AUTO_KEY, '1');
+          this.startMonitor();
+          // With no phone connected the camera is taken down again right away.
+          this.syncDevice();
         }
-        // The first time this installs the camera, which Windows asks administrator permission for.
-        await linkApi?.vcamStart?.();
-        this.virtualEnabled = true;
-        this.deviceOpen = true;
-        writeStorage(AUTO_KEY, '1');
-        this.startMonitor();
-        // With no phone connected the camera is taken down again right away.
-        this.syncDevice();
-      } catch (err: any) {
-        this.virtualError = typeof err === 'string' ? err : err?.message || 'Could not start the virtual webcam.';
+      } catch (err) {
+        this.virtualError = errorMessage(err, 'Could not start the virtual webcam.');
       } finally {
         this.virtualBusy = false;
       }
@@ -605,7 +609,7 @@ class CameraManager {
       writeStorage(AUTO_KEY, '0');
       this.stopMonitor();
       this.release('virtual');
-      linkApi?.vcamStop?.().catch(() => {});
+      linkApi.vcamStop().catch(() => {});
       this.deviceOpen = false;
       this.appConnected = false;
     }
@@ -632,7 +636,7 @@ class CameraManager {
     }
     this.polling = true;
     try {
-      const connected = this.virtualEnabled && !!(await linkApi?.vcamConnected?.());
+      const connected = this.virtualEnabled && !!(await linkApi.vcamConnected());
       const changed = connected !== this.appConnected;
       if (changed) vlog(`program connected = ${connected}`);
       this.appConnected = connected;
@@ -662,7 +666,7 @@ class CameraManager {
   private async pollNative(now: number) {
     const session = this.session;
     if (!session) return;
-    const st = await linkApi?.vcamNativeStatus?.(session.deviceId);
+    const st = await linkApi.vcamNativeStatus(session.deviceId);
     if (!st || this.session !== session) return;
     session.applyNativeStatus(st);
     if (st.live && this.virtualError) {

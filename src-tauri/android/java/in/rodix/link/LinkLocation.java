@@ -5,7 +5,7 @@ package in.rodix.link;
 // fix goes out at once, then each fresh fix as it arrives, then a "done" status. Every fix carries
 // its accuracy radius in metres, so the asking device can show how far to trust it.
 //
-// Per device, the "location" permission (on by default) decides who may ask, and the OS location
+// Per device, the "location" permission (part of the Recommended set) decides who may ask, and the OS location
 // permission must be granted on this device; neither can be prompted for remotely.
 
 import android.content.Context;
@@ -48,6 +48,11 @@ public final class LinkLocation {
         return context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
     }
 
+    /** "Allow all the time": a fix may be taken while the phone is locked and Link is not in use. */
+    public static boolean hasBackground(Context context) {
+        return context.checkSelfPermission(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
     public static LinkPacket createRequestPacket() {
         return new LinkPacket(PACKET_TYPE_REQUEST, new JSONObject());
     }
@@ -58,6 +63,7 @@ public final class LinkLocation {
         try {
             body.put("status", status);
         } catch (Exception ignored) {
+            // Putting a string into a fresh JSONObject cannot fail in practice.
         }
         return new LinkPacket(PACKET_TYPE_LOCATION, body);
     }
@@ -75,6 +81,7 @@ public final class LinkLocation {
             body.put("time", location.getTime());
             body.put("fresh", fresh);
         } catch (Exception ignored) {
+            // Optional fields only; the fix is sent with whatever went in.
         }
         return new LinkPacket(PACKET_TYPE_LOCATION, body);
     }
@@ -84,8 +91,7 @@ public final class LinkLocation {
     }
 
     private static boolean locationEnabled(LocationManager lm) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) return lm.isLocationEnabled();
-        return lm.isProviderEnabled(LocationManager.GPS_PROVIDER) || lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+        return lm.isLocationEnabled(); // API 28+, below minSdk 29
     }
 
     /** The most recent fix any provider still remembers, or null. Never switches GPS on. */
@@ -100,6 +106,7 @@ public final class LinkLocation {
                 Location l = lm.getLastKnownLocation(provider);
                 if (l != null && (best == null || l.getTime() > best.getTime())) best = l;
             } catch (Exception ignored) {
+                // A provider that is off or not allowed simply has no last known fix.
             }
         }
         return best;
@@ -139,6 +146,10 @@ public final class LinkLocation {
             return;
         }
 
+        // The location foreground type, only for this fix (so a fix can be taken while Link is in the
+        // background); dropped again in finish.
+        final int fgsType = LinkForegroundService.TYPE_LOCATION;
+        LinkForegroundService.beginUse(fgsType);
         Handler main = new Handler(Looper.getMainLooper());
         AtomicBoolean finished = new AtomicBoolean(false);
         AtomicInteger pending = new AtomicInteger(providers.size());
@@ -151,9 +162,11 @@ public final class LinkLocation {
                 try {
                     lm.removeUpdates(l);
                 } catch (Exception ignored) {
+                    // The listener was never registered or is already gone.
                 }
             }
             sink.send(statusPacket("done"));
+            LinkForegroundService.endUse(fgsType);
         };
         main.postDelayed(finish, FRESH_TIMEOUT_MS);
 

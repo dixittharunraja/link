@@ -23,6 +23,8 @@ import java.util.HashMap;
 import java.util.Map;
 
 public class LinkTrustStore {
+    private static final String TAG = "LinkTrustStore";
+
     public static class TrustedDevice {
         public final String deviceId;
         public final String deviceName;
@@ -57,6 +59,8 @@ public class LinkTrustStore {
     private long loadedLength = -1;
     // computePoolHash() runs on every heartbeat; it only changes with the device list.
     private String cachedPoolHash;
+    // The "id:fingerprint" of this device that cachedPoolHash was computed with.
+    private String cachedPoolHashSelf;
 
     private static LinkTrustStore instance;
 
@@ -66,7 +70,16 @@ public class LinkTrustStore {
         return instance;
     }
 
+    // Kept for what lives beside the list in app storage (the remembered device types).
+    private final Context appContext;
+
+    /** The app context this store reads and writes in. */
+    public Context context() {
+        return appContext;
+    }
+
     public LinkTrustStore(Context context) {
+        appContext = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         file = new File(context.getFilesDir(), "link-config/trusted-devices.json");
         load();
     }
@@ -99,6 +112,7 @@ public class LinkTrustStore {
             }
         } catch (Exception e) {
             // Corrupt file: keep what this instance already had (empty on first load).
+            android.util.Log.e(TAG, "Could not read the trust store", e);
         }
         loadedModified = modified;
         loadedLength = length;
@@ -156,14 +170,18 @@ public class LinkTrustStore {
 
     public synchronized void pair(TrustedDevice device) {
         refreshIfChanged();
-        // Pairing it again lifts the removal, and is newer than it even when the clocks disagree.
-        java.util.Map<String, Long> removals = loadRemovals();
-        Long removedAt = removals.remove(device.deviceId);
-        if (removedAt != null) {
+        // Pairing it again lifts both kinds of removal, and is newer than them even when the clocks disagree.
+        Removals removals = loadRemovals();
+        Long removedAt = removals.pool.remove(device.deviceId);
+        Long localAt = removals.local.remove(device.deviceId);
+        if (removedAt != null || localAt != null) {
             saveRemovals(removals);
-            if (device.pairedAt <= removedAt) {
+            long newest = Math.max(removedAt != null ? removedAt : Long.MIN_VALUE, localAt != null ? localAt : Long.MIN_VALUE);
+            // Saturating: a removal time can come from a peer and be as large as Long.MAX_VALUE.
+            long after = newest == Long.MAX_VALUE ? Long.MAX_VALUE : newest + 1;
+            if (device.pairedAt < after) {
                 TrustedDevice bumped = new TrustedDevice(device.deviceId, device.deviceName, device.certDer,
-                        removedAt + 1, device.lastKnownIp);
+                        after, device.lastKnownIp);
                 bumped.tailscaleIp = device.tailscaleIp;
                 device = bumped;
             }
@@ -172,52 +190,77 @@ public class LinkTrustStore {
         persist();
     }
 
-    // Removals, as device id -> when (ms). Pool membership is a last-writer-wins set: a device is in the
-    // pool when its pairing is newer than its removal. A removal is kept (and passed on in pool lists)
-    // so a member that was offline when it happened cannot bring the device back (core/trust.rs).
+    // Removals, as device id -> when (ms), in removed-devices.json (same file and layout as
+    // core/trust.rs). Pool removals: membership is a last-writer-wins set, a device is in the pool
+    // when its pairing is newer than its removal; they are kept and passed on in pool lists so a
+    // member that was offline cannot bring the device back. Local removals ("local": true): devices
+    // this one let go of on its own account (the device said it unpaired this one, or it was unpaired
+    // here). They are never passed on and never make this device tell others to drop the device; they
+    // only stop a pool list from bringing it back here unless the list carries a newer pairing.
+    private static final class Removals {
+        final java.util.Map<String, Long> pool = new HashMap<>();
+        final java.util.Map<String, Long> local = new HashMap<>();
+    }
+
     private File removedFile() {
         return new File(file.getParentFile(), "removed-devices.json");
     }
 
-    private java.util.Map<String, Long> loadRemovals() {
-        java.util.Map<String, Long> out = new HashMap<>();
+    private Removals loadRemovals() {
+        Removals out = new Removals();
         try {
             File f = removedFile();
             if (f.exists()) {
                 JSONArray arr = new JSONArray(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8));
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.getJSONObject(i);
-                    out.put(o.getString("deviceId"), o.getLong("removedAt"));
+                    (o.optBoolean("local", false) ? out.local : out.pool).put(o.getString("deviceId"), o.getLong("removedAt"));
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception e) {
+            android.util.Log.e(TAG, "Could not read the removed-devices list", e);
+        }
         return out;
     }
 
-    private void saveRemovals(java.util.Map<String, Long> removals) {
+    private void saveRemovals(Removals removals) {
         try {
             file.getParentFile().mkdirs();
             JSONArray arr = new JSONArray();
-            for (java.util.Map.Entry<String, Long> e : removals.entrySet()) {
+            for (java.util.Map.Entry<String, Long> e : removals.pool.entrySet()) {
                 arr.put(new JSONObject().put("deviceId", e.getKey()).put("removedAt", e.getValue()));
+            }
+            for (java.util.Map.Entry<String, Long> e : removals.local.entrySet()) {
+                arr.put(new JSONObject().put("deviceId", e.getKey()).put("removedAt", e.getValue()).put("local", true));
             }
             File tmp = new File(file.getParentFile(), "removed-devices.json.tmp");
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
                 out.getFD().sync();
             }
-            if (!tmp.renameTo(removedFile())) tmp.delete();
-        } catch (Exception ignored) {}
+            if (!tmp.renameTo(removedFile())) {
+                tmp.delete();
+                throw new java.io.IOException("rename failed");
+            }
+        } catch (Exception e) {
+            // An unsaved removal lets a member that was offline bring the device back after a restart.
+            android.util.Log.e(TAG, "Could not save the removed-devices list", e);
+        }
     }
 
     /** When this device was removed from the pool, or null. */
     public synchronized Long removedAt(String deviceId) {
-        return loadRemovals().get(deviceId);
+        return loadRemovals().pool.get(deviceId);
     }
 
-    /** Every removal this device knows of, for pool lists. */
+    /** When this device let go of deviceId on its own account (see Removals), or null. */
+    public synchronized Long locallyRemovedAt(String deviceId) {
+        return loadRemovals().local.get(deviceId);
+    }
+
+    /** Every pool removal this device knows of, for pool lists. Local removals are not included. */
     public synchronized java.util.Map<String, Long> removals() {
-        return loadRemovals();
+        return loadRemovals().pool;
     }
 
     /** Records that deviceId was removed at `at` and drops it if its pairing is not newer. Returns whether
@@ -225,10 +268,10 @@ public class LinkTrustStore {
     public synchronized boolean removeDevice(String deviceId, long at) {
         refreshIfChanged();
         boolean changed = false;
-        java.util.Map<String, Long> removals = loadRemovals();
-        Long known = removals.get(deviceId);
+        Removals removals = loadRemovals();
+        Long known = removals.pool.get(deviceId);
         if (known == null || known < at) {
-            removals.put(deviceId, at);
+            removals.pool.put(deviceId, at);
             saveRemovals(removals);
             changed = true;
         }
@@ -241,11 +284,26 @@ public class LinkTrustStore {
         return changed;
     }
 
-    /** Removes trust for a device. Both sides of an unpair call this. */
+    /** Lets go of a device and remembers when (a local removal), so a pool list that still names it
+     *  with the pairing dropped here cannot bring it straight back. Both sides of an unpair call this. */
     public synchronized void unpair(String deviceId) {
         refreshIfChanged();
-        devices.remove(deviceId);
+        TrustedDevice removed = devices.remove(deviceId);
+        if (removed == null) return;
         persist();
+        long at = Math.max(System.currentTimeMillis(), removed.pairedAt);
+        Removals removals = loadRemovals();
+        Long known = removals.local.get(deviceId);
+        if (known == null || known < at) {
+            removals.local.put(deviceId, at);
+            saveRemovals(removals);
+        }
+    }
+
+    /** Lets go of a device without remembering it: leaving the pool, so joining again brings everyone back. */
+    public synchronized void forget(String deviceId) {
+        refreshIfChanged();
+        if (devices.remove(deviceId) != null) persist();
     }
 
     /** The paired device whose certificate carries this public key (SubjectPublicKeyInfo), or null.
@@ -255,9 +313,24 @@ public class LinkTrustStore {
         for (TrustedDevice device : list()) {
             try {
                 if (java.util.Arrays.equals(device.certificate().getPublicKey().getEncoded(), publicKeyDer)) return device;
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // An unparsable stored certificate simply does not match.
+            }
         }
         return null;
+    }
+
+    /** The pinned fingerprints of every paired device, for a server only they may use (LinkPinning.trusted). */
+    public java.util.List<String> fingerprints() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        for (TrustedDevice device : list()) {
+            try {
+                out.add(LinkTls.fingerprint(device.certificate()));
+            } catch (Exception ignored) {
+                // An unreadable stored certificate cannot match anything.
+            }
+        }
+        return out;
     }
 
     /** A snapshot of the paired devices, safe to iterate while the store changes. */
@@ -294,6 +367,8 @@ public class LinkTrustStore {
     }
 
     public synchronized void updateLastKnownIp(String deviceId, String ip) {
+        // A tunnel's loopback address would make the next dial reach this device itself.
+        if (LinkInternet.isTunnelAddr(ip)) return;
         // The LAN address is what is remembered here; an address through Tailscale is kept apart.
         if (LinkTailscale.isTailscaleAddr(ip)) {
             updateTailscaleIp(deviceId, ip);
@@ -307,21 +382,30 @@ public class LinkTrustStore {
         }
     }
 
-    public synchronized String computePoolHash() {
+    /**
+     * Hash of the whole pool: every paired device plus this one. This device is included so that
+     * two members of the same pool compute the same value; a hash of the peers alone differs on
+     * every device and made each heartbeat trigger a full list exchange.
+     */
+    public synchronized String computePoolHash(String selfId, String selfFingerprint) {
         refreshIfChanged();
-        if (cachedPoolHash != null) return cachedPoolHash;
-        java.util.List<TrustedDevice> list = new java.util.ArrayList<>(devices.values());
-        list.sort((a, b) -> a.deviceId.compareTo(b.deviceId));
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < list.size(); i++) {
-            TrustedDevice d = list.get(i);
-            if (i > 0) sb.append("|");
-            sb.append(d.deviceId).append(":");
+        String selfKey = selfId + ":" + selfFingerprint;
+        if (cachedPoolHash != null && selfKey.equals(cachedPoolHashSelf)) return cachedPoolHash;
+        java.util.TreeMap<String, String> entries = new java.util.TreeMap<>();
+        for (TrustedDevice d : devices.values()) {
+            String fp;
             try {
-                sb.append(LinkTls.fingerprint(d.certificate()));
+                fp = LinkTls.fingerprint(d.certificate());
             } catch (Exception e) {
-                sb.append("unknown");
+                fp = "unknown";
             }
+            entries.put(d.deviceId, fp);
+        }
+        if (selfId != null) entries.put(selfId, selfFingerprint != null ? selfFingerprint : "unknown");
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : entries.entrySet()) {
+            if (sb.length() > 0) sb.append("|");
+            sb.append(e.getKey()).append(":").append(e.getValue());
         }
         try {
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
@@ -333,6 +417,7 @@ public class LinkTrustStore {
                 hexString.append(hex);
             }
             cachedPoolHash = hexString.substring(0, Math.min(16, hexString.length()));
+            cachedPoolHashSelf = selfKey;
             return cachedPoolHash;
         } catch (Exception e) {
             return "";

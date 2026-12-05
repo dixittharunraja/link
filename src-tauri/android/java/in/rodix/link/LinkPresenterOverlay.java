@@ -23,28 +23,30 @@ import android.widget.FrameLayout;
 // Moves arrive on the network thread many times a second. They only update the position; one
 // pending update on the main thread draws whatever the latest position is, so moves that come
 // faster than the screen refreshes are folded together instead of each queueing its own redraw.
-public class LinkPresenterOverlay {
+// One per plugin (LinkInputRelay owns it), holding the application context: the dot is drawn
+// over other apps, so it must not keep an Activity alive.
+public final class LinkPresenterOverlay {
     private static final int DOT_SIZE_DP = 14;
     private static final long HIDE_DELAY_MS = 500; // matches desktop's HIDE_AFTER in core/presenter.rs
     /** How long the screen size is trusted before it is read again (it changes when the phone turns). */
     private static final long METRICS_MAX_AGE_MS = 1000;
 
-    private static WindowManager windowManager;
-    private static View dotView;
-    private static WindowManager.LayoutParams layoutParams;
-    private static volatile float posX = 0.5f;
-    private static volatile float posY = 0.5f;
-    private static final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private static final Runnable hideRunnable = LinkPresenterOverlay::hide;
+    private WindowManager windowManager;
+    private View dotView;
+    private WindowManager.LayoutParams layoutParams;
+    private volatile float posX = 0.5f;
+    private volatile float posY = 0.5f;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hideRunnable = this::hide;
     // Only touched on the main thread.
-    private static int sizePx;
-    private static int screenWidth;
-    private static int screenHeight;
-    private static long metricsReadAt;
+    private int sizePx;
+    private int screenWidth;
+    private int screenHeight;
+    private long metricsReadAt;
     // A redraw is queued on the main thread; set from the network thread, cleared by the redraw.
-    private static final java.util.concurrent.atomic.AtomicBoolean applyPending = new java.util.concurrent.atomic.AtomicBoolean();
-    private static volatile Context applyContext;
-    private static final Runnable applyRunnable = () -> {
+    private final java.util.concurrent.atomic.AtomicBoolean applyPending = new java.util.concurrent.atomic.AtomicBoolean();
+    private volatile Context applyContext;
+    private final Runnable applyRunnable = () -> {
         applyPending.set(false);
         Context context = applyContext;
         if (context == null) return;
@@ -65,8 +67,8 @@ public class LinkPresenterOverlay {
     }
 
     /** dx/dy are normalized deltas, applied as in Presenter::move_dot() in core/presenter.rs. */
-    public static void updatePosition(Context context, double dx, double dy, double aspectRatio) {
-        synchronized (LinkPresenterOverlay.class) {
+    public void updatePosition(Context context, double dx, double dy, double aspectRatio) {
+        synchronized (this) {
             posX = clamp01((float) (posX + dx));
             posY = clamp01((float) (posY + dy * aspectRatio));
         }
@@ -78,11 +80,11 @@ public class LinkPresenterOverlay {
         mainHandler.postDelayed(hideRunnable, HIDE_DELAY_MS);
     }
 
-    public static void hide() {
+    public void hide() {
         hide(false);
     }
 
-    public static void hide(boolean resetPos) {
+    public void hide(boolean resetPos) {
         mainHandler.post(() -> {
             mainHandler.removeCallbacks(hideRunnable);
             mainHandler.removeCallbacks(applyRunnable);
@@ -96,7 +98,7 @@ public class LinkPresenterOverlay {
             }
             dotView = null;
             if (resetPos) {
-                synchronized (LinkPresenterOverlay.class) {
+                synchronized (this) {
                     posX = 0.5f;
                     posY = 0.5f;
                 }
@@ -105,7 +107,7 @@ public class LinkPresenterOverlay {
     }
 
     /** Reads the screen and dot sizes again when they are older than METRICS_MAX_AGE_MS. */
-    private static void refreshMetrics(Context context) {
+    private void refreshMetrics(Context context) {
         long now = SystemClock.uptimeMillis();
         if (screenWidth > 0 && now - metricsReadAt < METRICS_MAX_AGE_MS) return;
         android.util.DisplayMetrics dm = context.getResources().getDisplayMetrics();
@@ -115,7 +117,7 @@ public class LinkPresenterOverlay {
         metricsReadAt = now;
     }
 
-    private static void ensureShown(Context context) {
+    private void ensureShown(Context context) {
         if (dotView != null) return;
 
         windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
@@ -149,7 +151,7 @@ public class LinkPresenterOverlay {
         }
     }
 
-    private static void applyPosition(Context context) {
+    private void applyPosition(Context context) {
         if (dotView == null || windowManager == null || layoutParams == null) return;
         refreshMetrics(context);
         layoutParams.x = (int) (posX * screenWidth) - sizePx / 2;

@@ -1,5 +1,6 @@
 // Desktop runs the protocol in Rust (core/); Android runs it in the Java layer under
 // src-tauri/android and reaches the renderer through the `link` mobile plugin (mobile.rs).
+mod error;
 #[cfg(not(target_os = "android"))]
 mod commands;
 #[cfg(not(target_os = "android"))]

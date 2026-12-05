@@ -36,6 +36,9 @@ pub enum Admission {
 pub struct PairingWindow {
     open_until: Option<Instant>,
     token: Option<(String, Instant)>,
+    // The token the last refresh replaced, until it expires: a guest that scanned the code just before it
+    // redrew is still on its way. Only admit_reusable honours it.
+    previous: Option<(String, Instant)>,
     last_used: Option<String>,
 }
 
@@ -58,6 +61,7 @@ impl PairingWindow {
     pub fn close(&mut self) {
         self.open_until = None;
         self.token = None;
+        self.previous = None;
     }
 
     pub fn is_open(&self, now: Instant) -> bool {
@@ -66,12 +70,33 @@ impl PairingWindow {
 
     fn mint(&mut self, now: Instant) -> String {
         let token = new_token();
-        self.token = Some((token.clone(), now + TOKEN_LIFETIME));
+        self.previous = self.token.replace((token.clone(), now + TOKEN_LIFETIME));
         token
     }
 
+    /// Judges a guest of a tool's QR. Unlike pairing, one code on screen serves every device that scans
+    /// it (several phones joining one session), so a valid token is not used up; the token the code showed
+    /// before its last redraw still works until it expires. The host's Accept button stays the gate.
+    pub fn admit_reusable(&self, presented: Option<&str>, now: Instant) -> Admission {
+        let Some(presented) = presented else { return Admission::Manual };
+        if !self.is_open(now) {
+            return Admission::Closed;
+        }
+        let valid = |slot: &Option<(String, Instant)>| slot.as_ref().is_some_and(|(token, expires)| token == presented && now < *expires);
+        if valid(&self.token) || valid(&self.previous) { Admission::Qr } else { Admission::BadToken }
+    }
+
+    /// The token the QR should show now, if the window is open.
+    pub fn current_token(&self, now: Instant) -> Option<String> {
+        if !self.is_open(now) {
+            return None;
+        }
+        self.token.as_ref().filter(|(_, expires)| now < *expires).map(|(token, _)| token.clone())
+    }
+
     /// Judges a pair request; `visible` is this device's Device Visibility setting. A valid token is used
-    /// up by this call.
+    /// up by this call and a new one takes its place at once, so the next device can scan the redrawn QR
+    /// straight away (current_token).
     pub fn admit(&mut self, presented: Option<&str>, visible: bool, now: Instant) -> Admission {
         let Some(presented) = presented else {
             return if visible { Admission::Manual } else { Admission::Closed };
@@ -80,12 +105,12 @@ impl PairingWindow {
         if !self.is_open(now) {
             return Admission::Closed;
         }
-        if let Some((token, expires)) = &self.token {
-            if token == presented && now < *expires {
+        if let Some((token, expires)) = &self.token
+            && token == presented && now < *expires {
                 self.last_used = self.token.take().map(|(token, _)| token);
+                self.mint(now);
                 return Admission::Qr;
             }
-        }
         if self.last_used.as_deref() == Some(presented) { Admission::Conflict } else { Admission::BadToken }
     }
 }

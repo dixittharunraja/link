@@ -200,19 +200,19 @@ pub(crate) mod imp {
         }
     }
 
-    pub fn run(device_id: Option<String>, ready: std_mpsc::Sender<std::result::Result<Format, String>>, chunks: mpsc::UnboundedSender<Vec<u8>>, stop: Arc<AtomicBool>) {
+    pub fn run(device_id: Option<String>, ready: std_mpsc::Sender<std::result::Result<Format, crate::error::LinkError>>, chunks: mpsc::UnboundedSender<Vec<u8>>, stop: Arc<AtomicBool>) {
         // Not having it is only a scheduling hint lost, never a reason to fail capture.
         let _pro_audio = ProAudioThread::register();
         let session = match open_session(device_id.as_deref()) {
             Ok(session) => session,
             Err(e) => {
-                let _ = ready.send(Err(format!("Audio capture could not start: {}", e)));
+                let _ = ready.send(Err(format!("Audio capture could not start: {}", e).into()));
                 return;
             }
         };
         // SAFETY: starts the initialised capture stream.
         if let Err(e) = unsafe { session.client.Start() } {
-            let _ = ready.send(Err(format!("Audio capture could not start: {}", e)));
+            let _ = ready.send(Err(format!("Audio capture could not start: {}", e).into()));
             return;
         }
         let _ = ready.send(Ok(CAPTURE_FORMAT));
@@ -259,7 +259,7 @@ pub async fn list_devices() -> Vec<Device> {
 /// Starts capturing `device_id` (the system default when empty). The PCM arrives as interleaved
 /// chunks in CAPTURE_FORMAT, which is also returned for callers that check it.
 #[cfg(windows)]
-pub async fn start(device_id: Option<String>) -> Result<(Capture, Format, Chunks), String> {
+pub async fn start(device_id: Option<String>) -> Result<(Capture, Format, Chunks), crate::error::LinkError> {
     let (chunks_tx, chunks_rx) = mpsc::unbounded_channel();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -267,7 +267,7 @@ pub async fn start(device_id: Option<String>) -> Result<(Capture, Format, Chunks
     std::thread::spawn(move || imp::run(device_id, ready_tx, chunks_tx, thread_stop));
     let format = tokio::task::spawn_blocking(move || ready_rx.recv().map_err(|_| "Audio capture thread ended unexpectedly".to_string())?)
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(crate::error::LinkError::other)??;
     Ok((Capture { stop }, format, chunks_rx))
 }
 
@@ -277,8 +277,8 @@ pub async fn list_devices() -> Vec<Device> {
 }
 
 #[cfg(not(windows))]
-pub async fn start(_device_id: Option<String>) -> Result<(Capture, Format, Chunks), String> {
-    Err("Audio sink hosting is only available on Windows".to_string())
+pub async fn start(_device_id: Option<String>) -> Result<(Capture, Format, Chunks), crate::error::LinkError> {
+    Err("Audio sink hosting is only available on Windows".into())
 }
 
 #[cfg(all(test, windows))]

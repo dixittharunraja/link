@@ -1,13 +1,20 @@
-import React from 'react';
+import type { PermissionKey } from '../types/link';
+import React, { useRef } from 'react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
+import { t } from '../i18n';
+import '../i18n/en/control';
 import ToggleRow from './ToggleRow';
+import { ensureAndroidPermission } from '../utils/permissionPrompt';
 import { useEscapeAndBack } from '../hooks/useEscapeAndBack';
 import { ModalCloseButton } from './DialogCard';
+import { link } from '../bridge/link';
+import './dialogs/dialogs.css';
 
 interface DevicePermissionsModalProps {
   deviceName: string;
   localDeviceType?: string;
-  getPermission: (permKey: string) => boolean;
-  setPermission: (permKey: string, allowed: boolean) => void;
+  getPermission: (permKey: PermissionKey) => boolean;
+  setPermission: (permKey: PermissionKey, allowed: boolean) => void;
   onClose: () => void;
 }
 
@@ -20,6 +27,8 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
   onClose,
 }) => {
   useEscapeAndBack(onClose);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(dialogRef);
   // The toggles control what the peer may do to, or receive from, this device, so they follow
   // the local device type rather than the peer's: input and commands run on a desktop, while
   // calls, notifications and the camera belong to a phone.
@@ -27,61 +36,64 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
   const isLocalMobile = localDeviceType === 'phone';
 
   // Android's own location grant, needed for "Allow Location" to work at all.
-  const [locationAccess, setLocationAccess] = React.useState<{ granted: boolean; precise: boolean } | null>(null);
-  const linkApi = (window as any).link;
+  const [locationAccess, setLocationAccess] = React.useState<{ granted: boolean; precise: boolean; background: boolean } | null>(null);
+  const linkApi = link;
   const readLocationAccess = React.useCallback(async () => {
     try {
-      if (linkApi?.getLocationAccess) setLocationAccess(await linkApi.getLocationAccess());
+      if (linkApi.supports('locationAccess')) setLocationAccess(await linkApi.getLocationAccess());
     } catch {
       // Unknown: no hint is shown.
     }
   }, [linkApi]);
   React.useEffect(() => {
-    if (isLocalMobile) readLocationAccess();
+    if (isLocalMobile) void readLocationAccess();
   }, [isLocalMobile, readLocationAccess]);
 
   const onLocationToggle = async (allowed: boolean) => {
     setPermission('location', allowed);
-    if (!allowed || !linkApi?.requestMobilePermission) return;
-    try {
-      await linkApi.requestMobilePermission('location');
-      // Once granted, the background service declares the location type so fixes work with Link closed.
-      await linkApi.refreshLocationAccess?.();
-    } catch {
-      // Refused: the hint below offers to ask again.
+    if (!allowed || !linkApi.isMobile) return;
+    // Asked here, with an explanation first, rather than during setup. Declining leaves the toggle on; the
+    // hint below offers to ask again.
+    // Then "all the time", asked on its own because Android only offers it once location is granted, so a
+    // lost phone can be found while it is locked.
+    if (await ensureAndroidPermission('location')) await ensureAndroidPermission('backgroundLocation');
+    await readLocationAccess();
+  };
+
+  // Turning on a feature that needs an Android permission this phone has not granted explains it and then
+  // asks (prominent disclosure). If the user declines, the feature stays off. Off Android nothing is asked.
+  const toggleWithPermission = async (permKey: PermissionKey, allowed: boolean, androidKeys: string[]) => {
+    if (allowed) {
+      for (const key of androidKeys) {
+        if (!(await ensureAndroidPermission(key))) return;
+      }
     }
-    readLocationAccess();
+    setPermission(permKey, allowed);
   };
 
   return (
     <div className="modal">
       <div
-        className="modal-content"
-        style={{
-          width: '90%',
-          maxWidth: '440px',
-          background: 'var(--modal-bg)',
-          border: '1px solid var(--border-color)',
-          boxShadow: '0 25px 60px var(--modal-shadow)',
-          padding: '28px',
-          maxHeight: '90vh',
-          overflowY: 'auto',
-          textAlign: 'left'
-        }}
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="device-permissions-title"
+        tabIndex={-1}
+        className="modal-content dlg-sheet dlg-perms"
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', borderBottom: '1px solid var(--border-color)', paddingBottom: '12px' }}>
-          <div style={{ fontFamily: 'var(--font-display)', fontSize: '18px', fontWeight: 700 }}>
-            {deviceName} Permissions
-          </div>
+        <div className="dlg-sheet-head dlg-perms-head">
+          <h2 id="device-permissions-title" className="dlg-sheet-title dlg-perms-title">
+            {t('devices.perm.title', { name: deviceName })}
+          </h2>
           <ModalCloseButton onClose={onClose} />
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+        <div className="dlg-perms-list">
           {/* Clipboard only controls sending this device's clipboard; receiving is decided by the
               peer's own setting. */}
           <ToggleRow
-            title="Clipboard Sync"
-            description="Send this device your clipboard content."
+            title={t('devices.perm.clipboard')}
+            description={t('devices.perm.clipboardDesc')}
             checked={getPermission('clipboard')}
             onChange={(v) => setPermission('clipboard', v)}
           />
@@ -90,28 +102,28 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
               always allowed for a paired device (UNGATED_KEYS in core/permissions.rs and
               LinkDevicePermissions.java), so they have no toggle. */}
           <ToggleRow
-            title="Allow File Access"
-            description="Allow mounting device folder storage."
+            title={t('devices.perm.files')}
+            description={t('devices.perm.filesDesc')}
             checked={getPermission('fileaccess')}
-            onChange={(v) => setPermission('fileaccess', v)}
+            onChange={(v) => void toggleWithPermission('fileaccess', v, ['allFiles'])}
           />
 
           {/* Calls and notifications come from a phone, so only a phone shows these. */}
           {isLocalMobile && (
             <ToggleRow
-              title="Allow Telephony"
-              description="Send this device your incoming call notifications."
+              title={t('devices.perm.telephony')}
+              description={t('devices.perm.telephonyDesc')}
               checked={getPermission('telephony')}
-              onChange={(v) => setPermission('telephony', v)}
+              onChange={(v) => void toggleWithPermission('telephony', v, ['phoneState', 'contacts'])}
             />
           )}
 
           {isLocalMobile && (
             <ToggleRow
-              title="Allow Notification Mirroring"
-              description="Send this device your app notifications."
+              title={t('devices.perm.notifications')}
+              description={t('devices.perm.notificationsDesc')}
               checked={getPermission('notification')}
-              onChange={(v) => setPermission('notification', v)}
+              onChange={(v) => void toggleWithPermission('notification', v, ['notifications'])}
             />
           )}
 
@@ -119,55 +131,61 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
               DeviceControlPanel.tsx); isLocalDesktop means "not a phone". */}
           {isLocalDesktop && (
             <ToggleRow
-              title="Allow Remote Input"
-              description="Let this device send mouse clicks, touchpad movements, stylus/digitizer input, keyboard typing, and D-pad commands to this system."
+              title={t('devices.perm.input')}
+              description={t('devices.perm.inputDesc')}
               checked={getPermission('remoteinput')}
-              onChange={(v) => setPermission('remoteinput', v)}
+              onChange={(v) => void toggleWithPermission('remoteinput', v, ['accessibility'])}
             />
           )}
 
-          {/* Camera sharing is phone-only. On by default; the camera itself only runs while the
+          {/* Camera sharing is phone-only. Off until turned on (Full control or here); the camera itself only runs while the
               paired device is using it. */}
           {isLocalMobile && (
             <ToggleRow
-              title="Allow Camera as Webcam"
-              description="Let this device use your camera as its webcam. Your camera only turns on when it asks."
+              title={t('devices.perm.camera')}
+              description={t('devices.perm.cameraDesc')}
               checked={getPermission('camera')}
               onChange={(v) => setPermission('camera', v)}
             />
           )}
 
-          {/* On by default per device, like the others. A phone also needs Android's location
+          {/* Part of the Recommended set. A phone also needs Android's location
               permission (asked during setup); turning this on asks for it if it is missing. */}
           {localDeviceType !== 'tv' && (
             <>
               <ToggleRow
-                title="Allow Location"
-                description={isLocalMobile
-                  ? 'Let this device see where your phone is, to find it if it is lost. It also keeps your last known position.'
-                  : 'Let this device see where this PC is, to find it if it is lost. Needs Location services and "Let desktop apps access your location" on in Windows Settings.'}
+                title={t('devices.perm.location')}
+                description={isLocalMobile ? t('devices.perm.locationPhoneDesc') : t('devices.perm.locationPcDesc')}
                 checked={getPermission('location')}
-                onChange={(v) => onLocationToggle(v)}
+                onChange={(v) => void onLocationToggle(v)}
               />
               {getPermission('location') && locationAccess && !locationAccess.granted && (
-                <div style={{ fontSize: '12.5px', color: 'var(--text-muted)', lineHeight: 1.45, marginTop: '-8px' }}>
-                  Link has no location access, so this device cannot locate your phone yet.{' '}
-                  <button className="link-button" onClick={() => onLocationToggle(true)} style={{ padding: 0, background: 'none', border: 'none', color: 'var(--accent-color)', cursor: 'pointer', fontSize: 'inherit' }}>
-                    Allow location
+                <div className="dlg-perms-hint">
+                  {t('devices.perm.noLocationAccess')}{' '}
+                  <button type="button" className="dlg-text-link" onClick={() => void onLocationToggle(true)}>
+                    {t('devices.perm.allowLocation')}
+                  </button>
+                </div>
+              )}
+              {getPermission('location') && locationAccess?.granted && !locationAccess.background && (
+                <div className="dlg-perms-hint">
+                  {t('devices.perm.foregroundOnly')}{' '}
+                  <button type="button" className="dlg-text-link" onClick={() => void onLocationToggle(true)}>
+                    {t('devices.perm.allowAllTheTime')}
                   </button>
                 </div>
               )}
               {getPermission('location') && locationAccess?.granted && !locationAccess.precise && (
-                <div style={{ fontSize: '12.5px', color: 'var(--text-muted)', lineHeight: 1.45, marginTop: '-8px' }}>
-                  Only approximate location is allowed, so positions are off by up to a few kilometres. Allow precise location for Link in Android settings for GPS accuracy.
+                <div className="dlg-perms-hint">
+                  {t('devices.perm.approximateOnly')}
                 </div>
               )}
             </>
           )}
 
           <ToggleRow
-            title="Allow Remote Control & Extend Screen"
-            description="Let this device view your screen, use it as an extra display, and interact with touch, mouse, and keyboard input."
+            title={t('devices.perm.remoteControl')}
+            description={t('devices.perm.remoteControlDesc')}
             checked={getPermission('remotecontrol')}
             onChange={(v) => setPermission('remotecontrol', v)}
           />
@@ -175,8 +193,8 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
           {/* The virtual gamepad runs on a desktop; phones only send to it. */}
           {isLocalDesktop && (
             <ToggleRow
-              title="Allow Joystick"
-              description="Let this device act as a game controller on this system."
+              title={t('devices.perm.joystick')}
+              description={t('devices.perm.joystickDesc')}
               checked={getPermission('joystick')}
               onChange={(v) => setPermission('joystick', v)}
             />
@@ -185,8 +203,8 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
           {/* Only a desktop runs whitelisted commands; Android can only trigger a peer's. */}
           {isLocalDesktop && (
             <ToggleRow
-              title="Allow Run Command"
-              description="Let this device see and trigger your whitelisted commands."
+              title={t('devices.perm.commands')}
+              description={t('devices.perm.commandsDesc')}
               checked={getPermission('runcommand')}
               onChange={(v) => setPermission('runcommand', v)}
             />

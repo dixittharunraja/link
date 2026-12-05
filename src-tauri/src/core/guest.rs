@@ -1,3 +1,4 @@
+use crate::error::LinkError;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
@@ -19,10 +20,34 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::core::identity::compute_cert_fingerprint;
-use crate::core::pairing::compute_verification_code;
 use crate::core::pairing_window::{Admission, PairingWindow};
 use crate::core::settings::BlockEntry;
-use crate::core::transport::{public_key_der, DeviceManager};
+use crate::core::transport::DeviceManager;
+
+/// One guest prompt: `pin` goes to the guest, `shown` is the code the user's screen shows (empty when
+/// there is nothing to compare), `event` is the UI event that shows it, with `extra` after the usual
+/// arguments.
+pub(crate) struct Prompt<'a> {
+    pub remote_ip: &'a str,
+    pub pin: String,
+    pub shown: String,
+    pub conn_id: &'a str,
+    pub name: Option<String>,
+    pub event: &'a str,
+    pub extra: Vec<Value>,
+}
+
+/// Keeps the one-time token a QR-scanning guest presents on the address it dialled (/?t=<token>).
+struct TokenCapture(Arc<Mutex<Option<String>>>);
+
+impl tokio_tungstenite::tungstenite::handshake::server::Callback for TokenCapture {
+    fn on_request(self, request: &Request, response: Response) -> Result<Response, ErrorResponse> {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = query_token(request.uri().query());
+        }
+        Ok(response)
+    }
+}
 
 // Shared plumbing for the tools that accept unpaired devices (audio sink, file transfer,
 // joystick, walkie-talkie, input guests): a TLS WebSocket server per tool, a PIN both screens show
@@ -33,8 +58,9 @@ use crate::core::transport::{public_key_der, DeviceManager};
 // A QR code shown by a tool carries the host's key fingerprint and a one-time token (the same idea as
 // the pairing QR, see pairing_window.rs). The guest checks the fingerprint before saying anything, so
 // there is no PIN to compare, and presents the token in the address it dials (wss://host:port/?t=...).
-// The host takes each token once. The host's Accept button is still the gate: a token only proves the
-// guest scanned the code on this screen. A guest that typed the address instead has no token and goes
+// Every device that scans the code on screen may use its token (several phones join one session), and
+// the token from before the code's last redraw stays good until it expires. The host's Accept button is
+// still the gate: a token only proves the guest scanned the code on this screen. A guest that typed the address instead has no token and goes
 // through the PIN as before. Android implements the same protocol (LinkGuestAccess.java).
 
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -57,6 +83,8 @@ pub struct GuestSocket {
     pub ws: GuestWs,
     pub remote_ip: String,
     pub peer_cert: Vec<u8>,
+    /// The code both screens show for this TLS session (see session_guest_code).
+    pub code: String,
     /// The port this guest dialled, which names the tool.
     pub port: u16,
     /// The one-time token from the QR it scanned, if any.
@@ -126,17 +154,16 @@ impl GuestHub {
     }
 
     pub fn close_qr(&self, port: u16) {
-        if let Ok(mut m) = self.qr.lock() {
-            if let Some(window) = m.get_mut(&port) {
+        if let Ok(mut m) = self.qr.lock()
+            && let Some(window) = m.get_mut(&port) {
                 window.close();
             }
-        }
     }
 
     /// Judges a guest by the token it presented. A guest without one is an ordinary guest: the host is
     /// running the tool on purpose, so it is asked about via the PIN.
     pub(crate) fn admit(&self, port: u16, token: Option<&str>) -> Admission {
-        self.qr.lock().map(|mut m| m.entry(port).or_default().admit(token, true, Instant::now())).unwrap_or(Admission::Closed)
+        self.qr.lock().map(|mut m| m.entry(port).or_default().admit_reusable(token, Instant::now())).unwrap_or(Admission::Closed)
     }
 
     /// Remembers a scanned QR for the addresses it names; the next dial to one of them uses it.
@@ -198,6 +225,24 @@ pub async fn send_json<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStre
 
 pub type ClientWs = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
+/// Label of the TLS keying-material exporter (RFC 5705, RFC 8446 section 7.5) the guest code comes from.
+/// LinkGuestCode.java must use the same label, no context and the same length.
+pub const GUEST_CODE_LABEL: &[u8] = b"EXPORTER-link-guest-code-v1";
+pub const GUEST_CODE_EXPORT_LEN: usize = 16;
+
+/// The 8 uppercase hex characters both screens show: the first 4 exported bytes.
+pub fn format_guest_code(exported: &[u8; GUEST_CODE_EXPORT_LEN]) -> String {
+    hex::encode_upper(&exported[..4])
+}
+
+/// The guest code of one TLS session. Both ends of a session export the same bytes; a device in the middle
+/// runs two sessions with different secrets, so it cannot make the two screens agree (it could when the code
+/// came from the two public keys alone, by grinding keys offline). None before the handshake has finished.
+pub fn session_guest_code<D>(conn: &rustls::ConnectionCommon<D>) -> Option<String> {
+    let exported = conn.export_keying_material([0u8; GUEST_CODE_EXPORT_LEN], GUEST_CODE_LABEL, None).ok()?;
+    Some(format_guest_code(&exported))
+}
+
 /// "https://10.0.0.5:1747", "::ffff:10.0.0.5" or "10.0.0.5:80" all become "10.0.0.5".
 pub fn normalize_host(raw: &str) -> String {
     let host = raw.trim().trim_start_matches("::ffff:");
@@ -208,24 +253,24 @@ pub fn normalize_host(raw: &str) -> String {
 
 /// Dials a guest-session server on another device, presenting this device's certificate. Returns the
 /// socket and the server's certificate (for computing the PIN locally).
-pub async fn connect_guest_client(manager: &DeviceManager, host: &str, port: u16) -> Result<(ClientWs, Vec<u8>), String> {
+pub async fn connect_guest_client(manager: &DeviceManager, host: &str, port: u16) -> Result<(ClientWs, Vec<u8>), LinkError> {
     let host = normalize_host(host);
     let stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect((host.as_str(), port)))
         .await
         .map_err(|_| "Connection timed out".to_string())?
         .map_err(|e| format!("Connect error: {}", e))?;
     let _ = stream.set_nodelay(true);
-    let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(|e| e.to_string())?;
+    let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(LinkError::other)?;
     let tls = manager.tls_connector().connect(server_name, stream).await.map_err(|e| format!("TLS handshake error: {}", e))?;
     let cert = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()).ok_or("The device presented no certificate")?;
     // A scanned QR names the host's key. Whoever answered must hold it, or something sits between this
     // device and the host.
-    let scan = manager.guests.take_scan(&host);
+    let scan = manager.features.guests.take_scan(&host);
     if let Some(scan) = &scan {
         if hex::encode(Sha256::digest(&cert)) != scan.fingerprint {
-            return Err("That is not the device in the QR code. Connection stopped.".to_string());
+            return Err("That is not the device in the QR code. Connection stopped.".into());
         }
-        manager.guests.mark_verified(&scan.fingerprint);
+        manager.features.guests.mark_verified(&scan.fingerprint);
     }
     let url = match &scan {
         Some(scan) => format!("wss://{}:{}/?t={}", host, port, scan.token),
@@ -245,24 +290,26 @@ pub fn clean_ip(addr: SocketAddr) -> String {
 }
 
 impl DeviceManager {
-    /// PIN shown on both screens, derived from both public keys (see compute_verification_code).
-    pub(crate) fn guest_pin(&self, peer_cert: &[u8]) -> String {
-        compute_verification_code(&public_key_der(&self.own_cert_der()), &public_key_der(peer_cert), "")
-    }
-
-    /// The PIN this device shows while it waits to be admitted to a host it dialled. Empty when a scanned QR
-    /// already verified the host: there is nothing to compare.
-    pub(crate) fn client_pin(&self, server_cert: &[u8]) -> String {
-        if self.guests.take_verified(&hex::encode(Sha256::digest(server_cert))) {
+    /// The PIN this device shows while it waits to be admitted to a host it dialled, from the TLS session
+    /// (see session_guest_code). Empty when a scanned QR already verified the host: there is nothing to compare.
+    pub(crate) fn client_pin(&self, ws: &ClientWs, server_cert: &[u8]) -> String {
+        if self.features.guests.take_verified(&hex::encode(Sha256::digest(server_cert))) {
             return String::new();
         }
-        self.guest_pin(server_cert)
+        // connect_guest_client finished the handshake, so the export cannot fail; were it to, show a code that
+        // matches nothing rather than an empty one (which would mean "verified").
+        session_guest_code(ws.get_ref().get_ref().1).unwrap_or_else(|| "--------".to_string())
+    }
+
+    /// The paired device holding this certificate, as (id, name).
+    pub(crate) async fn paired_device_for_cert(&self, peer_cert: &[u8]) -> Option<(String, String)> {
+        let fingerprint = hex::encode(Sha256::digest(peer_cert));
+        self.stores.trust_store.read().await.list().into_iter().find(|d| compute_cert_fingerprint(&d.cert_pem) == fingerprint).map(|d| (d.device_id, d.device_name))
     }
 
     /// Name of the paired device that owns this certificate, if any.
     pub(crate) async fn paired_name_for_cert(&self, peer_cert: &[u8]) -> Option<String> {
-        let fingerprint = hex::encode(Sha256::digest(peer_cert));
-        self.trust_store.read().await.list().into_iter().find(|d| compute_cert_fingerprint(&d.cert_pem) == fingerprint).map(|d| d.device_name)
+        self.paired_device_for_cert(peer_cert).await.map(|(_, name)| name)
     }
 
     /// Blocks a guest by device id when a connected peer has its address, otherwise by IP.
@@ -286,7 +333,7 @@ impl DeviceManager {
                 ip: None,
             },
         };
-        if let Ok(mut blocklist) = self.blocklist.lock() {
+        if let Ok(mut blocklist) = self.stores.blocklist.lock() {
             blocklist.add(entry);
         }
     }
@@ -294,7 +341,7 @@ impl DeviceManager {
     /// Blocks a paired device by id (and its current address, so it can't come back as a guest).
     pub async fn block_guest_device(&self, device_id: &str, label: &str) {
         let ip = self.connected_peers().await.into_iter().find(|p| p["deviceId"].as_str() == Some(device_id)).and_then(|p| p["ipAddress"].as_str().map(str::to_string));
-        if let Ok(mut blocklist) = self.blocklist.lock() {
+        if let Ok(mut blocklist) = self.stores.blocklist.lock() {
             blocklist.add(BlockEntry {
                 id: device_id.to_string(),
                 label: label.to_string(),
@@ -308,7 +355,7 @@ impl DeviceManager {
 
     /// A tool's QR is on screen: what it carries.
     pub fn open_guest_qr(&self, port: u16) -> Value {
-        json!({ "fingerprint": self.fingerprint(), "token": self.guests.open_qr(port) })
+        json!({ "fingerprint": self.fingerprint(), "token": self.features.guests.open_qr(port) })
     }
 
     pub(crate) async fn emit_event(&self, event: &str, payload: Value) {
@@ -321,7 +368,7 @@ impl DeviceManager {
     /// is refused (the socket is closed and None comes back). One without a token is an ordinary guest and is
     /// asked about via the PIN.
     pub(crate) async fn admit_guest(&self, guest: &mut GuestSocket, name: &Option<String>) -> Option<Admission> {
-        let admission = self.guests.admit(guest.port, guest.token.as_deref());
+        let admission = self.features.guests.admit(guest.port, guest.token.as_deref());
         if matches!(admission, Admission::Closed | Admission::BadToken | Admission::Conflict) {
             log::warn!("Refused a guest on port {}: {:?}", guest.port, admission);
             if admission == Admission::Conflict {
@@ -348,26 +395,22 @@ impl DeviceManager {
             return Decision::Accept;
         }
         let Some(admission) = self.admit_guest(guest, &name).await else { return Decision::Reject };
-        let pin = self.guest_pin(&guest.peer_cert);
+        let pin = guest.code.clone();
         // The guest scanned the QR and verified this device, so there is no code for the user to compare.
         let shown = if admission == Admission::Qr { String::new() } else { pin.clone() };
-        self.confirm_with(&mut guest.ws, &guest.remote_ip, pin, shown, conn_id, name, event, extra).await
+        self.confirm_with(&mut guest.ws, Prompt { remote_ip: &guest.remote_ip, pin, shown, conn_id, name, event, extra }).await
     }
 
-    /// The confirmation flow: `pin` goes to the guest, `shown` is the code the user's screen shows (empty when there
-    /// is nothing to compare). The web portal uses a random PIN for both.
-    pub(crate) async fn confirm_with<S: AsyncRead + AsyncWrite + Unpin>(
-        &self,
-        ws: &mut WebSocketStream<S>,
-        remote_ip: &str,
-        pin: String,
-        shown: String,
-        conn_id: &str,
-        name: Option<String>,
-        event: &str,
-        extra: Vec<Value>,
-    ) -> Decision {
-        let mut answer = self.guests.register(conn_id);
+    /// The confirmation flow (see Prompt). The web portal uses a random PIN for both codes.
+    pub(crate) async fn confirm_with<S: AsyncRead + AsyncWrite + Unpin>(&self, ws: &mut WebSocketStream<S>, prompt: Prompt<'_>) -> Decision {
+        let Prompt { remote_ip, pin, shown, conn_id, name, event, extra } = prompt;
+        // Every prompt interrupts the user; a stream of them from one address is refused unseen.
+        if !self.features.prompt_limiter.allow(remote_ip, std::time::Instant::now()) {
+            log::warn!("Refused a guest prompt for {}: too many from this address", remote_ip);
+            close_with(ws, CLOSE_REJECTED, "too many requests, try again in a minute").await;
+            return Decision::Reject;
+        }
+        let mut answer = self.features.guests.register(conn_id);
         send_json(ws, json!({ "type": "pin", "code": pin })).await;
 
         let mut args = vec![json!(conn_id), json!(shown), json!(remote_ip), json!(name)];
@@ -377,9 +420,9 @@ impl DeviceManager {
         let decision = match tokio::time::timeout(CONFIRM_TIMEOUT, &mut answer).await {
             Ok(Ok(decision)) => decision,
             Ok(Err(_)) => Decision::Reject,
-            Err(_) if self.guests.is_held(conn_id) => answer.await.unwrap_or(Decision::Reject),
+            Err(_) if self.features.guests.is_held(conn_id) => answer.await.unwrap_or(Decision::Reject),
             Err(_) => {
-                self.guests.forget(conn_id);
+                self.features.guests.forget(conn_id);
                 close_with(ws, CLOSE_TIMED_OUT, "confirmation timed out").await;
                 return Decision::Reject;
             }
@@ -397,7 +440,7 @@ impl DeviceManager {
 
     /// Listens on `port` for TLS WebSocket guests and hands each upgraded socket to `handler`.
     /// Blocked addresses are refused before any data is read.
-    pub(crate) async fn serve_guests<H, Fut>(self: &Arc<Self>, port: u16, label: &'static str, handler: H) -> Result<tokio::task::AbortHandle, String>
+    pub(crate) async fn serve_guests<H, Fut>(self: &Arc<Self>, port: u16, label: &'static str, handler: H) -> Result<tokio::task::AbortHandle, LinkError>
     where
         H: Fn(Arc<DeviceManager>, GuestSocket) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
@@ -425,21 +468,17 @@ impl DeviceManager {
                     let _ = stream.set_nodelay(true);
                     let Ok(Ok(tls)) = tokio::time::timeout(GUEST_HANDSHAKE_TIMEOUT, manager.tls_acceptor().accept(stream)).await else { return };
                     let peer_cert = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec());
+                    // The handshake is done, so the session's guest code can be exported now.
+                    let code = session_guest_code(tls.get_ref().1);
                     // The token a QR-scanning guest presents rides on the address it dialled: /?t=<token>.
                     let presented = Arc::new(Mutex::new(None::<String>));
-                    let capture = presented.clone();
-                    let callback = move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
-                        if let Ok(mut slot) = capture.lock() {
-                            *slot = query_token(request.uri().query());
-                        }
-                        Ok(response)
-                    };
+                    let callback = TokenCapture(presented.clone());
                     let Ok(Ok(mut ws)) = tokio::time::timeout(GUEST_HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_hdr_async(tls, callback)).await else { return };
                     drop(permit);
                     let token = presented.lock().ok().and_then(|mut slot| slot.take());
-                    match peer_cert {
-                        Some(cert) => handler(manager, GuestSocket { ws, remote_ip: ip, peer_cert: cert, port, token }).await,
-                        None => close_with(&mut ws, CLOSE_NO_CERT, "no client certificate presented").await,
+                    match (peer_cert, code) {
+                        (Some(cert), Some(code)) => handler(manager, GuestSocket { ws, remote_ip: ip, peer_cert: cert, code, port, token }).await,
+                        _ => close_with(&mut ws, CLOSE_NO_CERT, "no client certificate presented").await,
                     }
                 });
             }

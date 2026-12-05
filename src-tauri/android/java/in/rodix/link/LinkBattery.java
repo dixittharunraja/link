@@ -113,6 +113,7 @@ public class LinkBattery {
             try {
                 context.unregisterReceiver(receiver);
             } catch (Exception ignored) {
+                // Never registered, or already unregistered: either way nothing is listening any more.
             }
         }
 

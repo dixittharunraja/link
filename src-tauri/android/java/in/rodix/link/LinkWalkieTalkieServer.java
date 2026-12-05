@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 // Walkie Talkie guest signaling server (TLS WebSocket). Carries no media: the audio is WebRTC
 // in the WebView. It lets an unpaired guest reach the same membership/SDP/ICE signaling that
 // paired devices exchange as link.walkietalkie.* packets over the main connection. Guests are
@@ -26,7 +30,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -61,31 +64,17 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
     }
 
     private final Listener listener;
-    private final byte[] myPublicKeyDer;
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService scheduler = LinkExecutors.newScheduler("link-walkie-talkie-server-timer");
 
     private final Map<String, PendingGuest> pendingGuests = new ConcurrentHashMap<>();
     private final Map<String, WebSocket> admittedGuests = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> connIds = new ConcurrentHashMap<>();
     private final Map<WebSocket, byte[]> peerKeysByConn = new ConcurrentHashMap<>();
+    // The guest code of each connection's TLS session, exported once the handshake is done (see LinkGuestCode).
+    private final Map<WebSocket, String> guestCodesByConn = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> remoteAddrByConn = new ConcurrentHashMap<>();
     private final Map<String, SSLEngine> pendingEngines = new ConcurrentHashMap<>();
 
-    private class ClientAuthSSLFactory extends DefaultSSLWebSocketServerFactory {
-        ClientAuthSSLFactory(SSLContext sslContext) {
-            super(sslContext);
-        }
-
-        @Override
-        public ByteChannel wrapChannel(SocketChannel channel, SelectionKey key) throws java.io.IOException {
-            SSLEngine engine = sslcontext.createSSLEngine();
-            engine.setUseClientMode(false);
-            engine.setWantClientAuth(true);
-            String k = channel.socket().getRemoteSocketAddress().toString();
-            pendingEngines.put(k, engine);
-            return new org.java_websocket.SSLSocketChannel2(channel, engine, exec, key);
-        }
-    }
 
     public interface BlockChecker {
         boolean isBlocked(String idOrIp);
@@ -95,13 +84,13 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
 
     public LinkWalkieTalkieServer(Context context, X509Certificate cert, PrivateKey key, int port, Listener listener, BlockChecker blockChecker) throws Exception {
         super(new InetSocketAddress(port));
-        this.context = context;
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.listener = listener;
         this.blockChecker = blockChecker;
-        this.myPublicKeyDer = cert.getPublicKey().getEncoded();
 
-        SSLContext sslContext = LinkTransport.buildSslContext(cert, key);
-        setWebSocketFactory(new ClientAuthSSLFactory(sslContext));
+        SSLContext sslContext = LinkPinning.context(cert, key, LinkPinning.presented());
+        setWebSocketFactory(new LinkTlsWsFactory(sslContext, pendingEngines, false));
         setConnectionLostTimeout(20);
     }
 
@@ -110,20 +99,20 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
         if (pending == null) return;
         pending.timeoutFuture.cancel(false);
         admittedGuests.put(connId, pending.conn);
-        try { pending.conn.send(new JSONObject().put("type", "admitted").toString()); } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> pending.conn.send(new JSONObject().put("type", "admitted").toString()));
     }
 
     public void rejectGuest(String connId) {
         PendingGuest pending = pendingGuests.remove(connId);
         if (pending == null) return;
         pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4007, "rejected by host"); } catch (Exception ignored) {}
+        LinkQuiet.close(pending.conn, 4007, "rejected by host");
     }
 
     public void kickGuest(String connId) {
         WebSocket conn = admittedGuests.get(connId);
         if (conn == null) return;
-        try { conn.close(1000, "removed by host"); } catch (Exception ignored) {}
+        LinkQuiet.close(conn, 1000, "removed by host");
     }
 
     public String getPendingGuestRemoteAddress(String connId) {
@@ -143,7 +132,9 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
             wrapped.put("type", type);
             wrapped.put("body", new JSONObject(bodyJson));
             conn.send(wrapped.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The guest may already have disconnected; onClose clears it.
+        }
     }
 
     private final java.util.Map<WebSocket, String> guestTokens = new java.util.concurrent.ConcurrentHashMap<>();
@@ -156,16 +147,16 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
             java.lang.reflect.Method getSocketMethod = conn.getClass().getMethod("getSocket");
             java.net.Socket socket = (java.net.Socket) getSocketMethod.invoke(conn);
             if (socket != null) socket.setTcpNoDelay(true);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // Not a plain socket (or no such method): Nagle stays on, which only adds latency.
+        }
 
         SocketAddress addr = conn.getRemoteSocketAddress();
         SSLEngine engine = addr != null ? pendingEngines.remove(addr.toString()) : null;
         byte[] peerPublicKeyDer;
         try {
             if (engine == null) throw new SSLPeerUnverifiedException("no engine for connection");
-            Certificate[] chain = engine.getSession().getPeerCertificates();
-            if (chain.length == 0) throw new SSLPeerUnverifiedException("empty chain");
-            peerPublicKeyDer = chain[0].getPublicKey().getEncoded();
+            peerPublicKeyDer = LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded();
         } catch (SSLPeerUnverifiedException e) {
             conn.close(4001, "no client certificate presented");
             return;
@@ -183,6 +174,8 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
         String connId = UUID.randomUUID().toString();
         connIds.put(conn, connId);
         peerKeysByConn.put(conn, peerPublicKeyDer);
+        String guestCode = LinkGuestCode.of(engine);
+        if (guestCode != null) guestCodesByConn.put(conn, guestCode);
         remoteAddrByConn.put(conn, remoteAddress);
     }
 
@@ -223,37 +216,46 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
         LinkTrustStore.TrustedDevice trusted = LinkTrustStore.getInstance(context).findByPublicKey(peerPublicKeyDer);
         if (trusted != null) {
             admittedGuests.put(connId, conn);
-            try {
-                conn.send(new JSONObject().put("type", "admitted").toString());
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "admitted").toString()));
             listener.onTrustedGuestJoined(connId, remoteAddress != null ? remoteAddress : "unknown", deviceName);
             return;
         }
 
-        String pin = LinkVerification.computeCode(myPublicKeyDer, peerPublicKeyDer, "");
+        String pin = guestCodesByConn.get(conn);
+        if (pin == null) {
+            conn.close(4002, "invalid certificate");
+            return;
+        }
         LinkPairingWindow.Admission admission = LinkGuestAccess.admit(getPort(), guestTokens.remove(conn));
         if (LinkGuestAccess.refuses(admission)) {
             if (admission == LinkPairingWindow.Admission.CONFLICT) LinkGuestAccess.reportConflict(deviceName);
-            try { conn.close(4007, "refused"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4007, "refused");
             return;
         }
         String uiPin = admission == LinkPairingWindow.Admission.QR ? "" : pin;
         ScheduledFuture<?> timeoutFuture = scheduler.schedule(() -> {
             pendingGuests.remove(connId);
-            try { conn.close(4006, "confirmation timed out"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4006, "confirmation timed out");
         }, GUEST_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         pendingGuests.put(connId, new PendingGuest(conn, timeoutFuture, remoteAddress != null ? remoteAddress : "unknown", deviceName));
-        try {
-            conn.send(new JSONObject().put("type", "pin").put("code", pin).toString());
-        } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "pin").put("code", pin).toString()));
         listener.onGuestPinPending(connId, uiPin, remoteAddress != null ? remoteAddress : "unknown", deviceName);
+    }
+
+    // wrapChannel() keeps an engine per accepted socket until onOpen() claims it. A socket that fails
+    // the TLS or WebSocket handshake never opens, so its entry is dropped here instead of piling up.
+    private void forgetEngine(WebSocket conn) {
+        SocketAddress addr = conn != null ? conn.getRemoteSocketAddress() : null;
+        if (addr != null) pendingEngines.remove(addr.toString());
     }
 
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        forgetEngine(conn);
         guestTokens.remove(conn);
         String connId = connIds.remove(conn);
         peerKeysByConn.remove(conn);
+        guestCodesByConn.remove(conn);
         remoteAddrByConn.remove(conn);
         if (connId != null) {
             PendingGuest pending = pendingGuests.remove(connId);
@@ -266,6 +268,7 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
 
     @Override
     public void onError(WebSocket conn, Exception ex) {
+        forgetEngine(conn);
         listener.onError(ex != null ? ex.getMessage() : "Unknown server error");
     }
 
@@ -277,11 +280,11 @@ public class LinkWalkieTalkieServer extends WebSocketServer {
     public void stop() throws InterruptedException {
         for (PendingGuest p : pendingGuests.values()) {
             p.timeoutFuture.cancel(false);
-            try { p.conn.close(1000, "session ended"); } catch (Exception ignored) {}
+            LinkQuiet.close(p.conn, 1000, "session ended");
         }
         pendingGuests.clear();
         for (WebSocket conn : admittedGuests.values()) {
-            try { conn.close(1000, "session ended"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 1000, "session ended");
         }
         admittedGuests.clear();
         scheduler.shutdown();

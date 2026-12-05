@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 // Audio Relay host (Android side). Implements the same wire protocol as the desktop host in
 // core/audio_sink.rs (see its header for the full design) on a TLS WebSocketServer.
 // A one-time token join, or a guest join from an already-paired device, is admitted immediately;
@@ -11,7 +15,7 @@ package in.rodix.link;
 // AES-256-GCM session key inside "admitted", announces its UDP address with a hello datagram, and
 // receives [seq][timestamp][nonce][ciphertext+tag] frames.
 //
-// This class owns the LinkAudioCapture and its MediaProjection so LinkPlugin only has to track
+// This class owns the LinkAudioCapture and its MediaProjection so LinkCore only has to track
 // one static reference for cleanup.
 
 import android.content.Context;
@@ -44,7 +48,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -57,7 +60,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
-public class LinkAudioSinkServer extends WebSocketServer {
+public class LinkAudioSinkServer extends LinkAudioRelayServer {
     private static final String TAG = "LinkAudioSinkServer";
     private static final byte CODEC_TAG_OPUS = 0x01;
     // Opus requires a fixed frame duration. 10ms is the lowest that phones sustain: at 5ms the
@@ -78,96 +81,25 @@ public class LinkAudioSinkServer extends WebSocketServer {
         void onError(String message);
     }
 
-    private static class PendingGuest {
-        final WebSocket conn;
-        final String pin;
-        final ScheduledFuture<?> timeoutFuture;
-        final String remoteAddress;
-        final String deviceName;
-        PendingGuest(WebSocket conn, String pin, ScheduledFuture<?> timeoutFuture, String remoteAddress, String deviceName) {
-            this.conn = conn;
-            this.pin = pin;
-            this.timeoutFuture = timeoutFuture;
-            this.remoteAddress = remoteAddress;
-            this.deviceName = deviceName;
-        }
-    }
 
-    public static class ListenerInfo {
-        public final String id;
-        public final String label;
-        ListenerInfo(String id, String label) {
-            this.id = id;
-            this.label = label;
-        }
-    }
 
-    private static class RelayAudioFormat {
-        final int sampleRate;
-        final int channels;
-        final int bitsPerSample;
-        final boolean isFloat;
-        RelayAudioFormat(int sampleRate, int channels, int bitsPerSample, boolean isFloat) {
-            this.sampleRate = sampleRate;
-            this.channels = channels;
-            this.bitsPerSample = bitsPerSample;
-            this.isFloat = isFloat;
-        }
-    }
 
-    private static class AdmittedListener {
-        final WebSocket conn;
-        final String deviceId; // nullable — unset for guests
-        final String label;
-        final String remoteAddress; // needed so a guest (no deviceId) can still be blocked, by IP
-        final byte[] sessionKey; // AES-256-GCM key for this listener's UDP audio frames
-        // Built once: a key spec per packet is a needless allocation at 100 packets a second.
-        final SecretKeySpec keySpec;
-        final AtomicInteger seq = new AtomicInteger(0);
-        volatile InetAddress udpAddress; // set once this listener's UDP hello arrives
-        volatile int udpPort = -1;
-        AdmittedListener(WebSocket conn, String deviceId, String label, String remoteAddress, byte[] sessionKey) {
-            this.conn = conn;
-            this.deviceId = deviceId;
-            this.label = label;
-            this.remoteAddress = remoteAddress;
-            this.sessionKey = sessionKey;
-            this.keySpec = new SecretKeySpec(sessionKey, "AES");
-        }
-    }
 
     private final Context context;
     private final Listener listener;
-    private final ExecutorService executor = Executors.newCachedThreadPool();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
-    private final byte[] myPublicKeyDer;
+    private final ExecutorService executor = LinkExecutors.newServerPool("link-audio-sink-server", 16);
+    private final ScheduledExecutorService scheduler = LinkExecutors.newScheduler("link-audio-sink-server-timer");
 
-    private final Map<String, AdmittedListener> admittedListeners = new ConcurrentHashMap<>();
-    private final Map<String, PendingGuest> pendingGuests = new ConcurrentHashMap<>();
 
-    // Token -> the device it was issued for, so admit() can label the listener by its name.
-    private static class TokenEntry {
-        final String deviceId;
-        final String deviceName;
-        TokenEntry(String deviceId, String deviceName) {
-            this.deviceId = deviceId;
-            this.deviceName = deviceName;
-        }
-    }
-    private final Map<String, TokenEntry> validTokens = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> connIds = new ConcurrentHashMap<>();
-    // SSLEngine per remote socket address, stashed in wrapChannel() so onOpen() can read the peer
-    // certificate; Java-WebSocket offers no other way to reach the engine from a connection.
-    private final Map<String, SSLEngine> pendingEngines = new ConcurrentHashMap<>();
 
     private volatile RelayAudioFormat format = null;
-    private volatile boolean muted = false;
 
     private LinkAudioCapture capture;
     private MediaProjection projection;
 
     private DatagramSocket udpSocket;
-    private Thread udpReceiveThread;
+    private LinkExecutors.Loop udpReceiveThread;
     private volatile boolean udpRunning = false;
     // Shared instance; one nonce is drawn per frame per listener.
     private final SecureRandom udpNonceRandom = new SecureRandom();
@@ -184,26 +116,18 @@ public class LinkAudioSinkServer extends WebSocketServer {
     private byte[] opusAccumulator = new byte[0]; // captured PCM not yet forming a full frame
     private int opusFrameBytes = 0; // byte size of one OPUS_FRAME_MS frame of captured PCM
 
-    private android.net.wifi.WifiManager.WifiLock wifiLock;
+    // Registered with LinkSessions while capturing (which holds the low-latency Wi-Fi lock), and the
+    // mediaProjection foreground type its host began, both let go in stop().
+    private static final String SESSION_KEY = "audio-relay-host";
+    private volatile boolean sessionOpen;
+    private int heldForegroundType;
+
+    /** Hands this server a foreground type its caller began, so stop() ends it. */
+    void holdForegroundType(int type) {
+        heldForegroundType = type;
+    }
     private android.os.PowerManager.WakeLock wakeLock;
 
-    private class ClientAuthSSLFactory extends DefaultSSLWebSocketServerFactory {
-        ClientAuthSSLFactory(SSLContext sslContext) {
-            super(sslContext);
-        }
-
-        @Override
-        public ByteChannel wrapChannel(SocketChannel channel, SelectionKey key) throws java.io.IOException {
-            SSLEngine engine = sslcontext.createSSLEngine();
-            engine.setUseClientMode(false);
-            // "Want" rather than "need": the handshake must complete without a client certificate
-            // so onOpen() can close with the protocol's 4001 code instead of a raw TLS failure.
-            engine.setWantClientAuth(true);
-            String key2 = channel.socket().getRemoteSocketAddress().toString();
-            pendingEngines.put(key2, engine);
-            return new org.java_websocket.SSLSocketChannel2(channel, engine, exec, key);
-        }
-    }
 
     // Checked against the connecting IP and, once known, the peer's deviceId, so the app-wide
     // blocklist also applies to this server.
@@ -218,24 +142,17 @@ public class LinkAudioSinkServer extends WebSocketServer {
 
     public LinkAudioSinkServer(Context context, X509Certificate cert, PrivateKey key, int port, Listener listener, BlockChecker blockChecker) throws Exception {
         super(new InetSocketAddress(port));
-        this.context = context;
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.listener = listener;
         this.blockChecker = blockChecker;
-        this.myPublicKeyDer = cert.getPublicKey().getEncoded();
 
-        SSLContext sslContext = LinkTransport.buildSslContext(cert, key);
-        setWebSocketFactory(new ClientAuthSSLFactory(sslContext));
+        SSLContext sslContext = LinkPinning.context(cert, key, LinkPinning.presented());
+        setWebSocketFactory(new LinkTlsWsFactory(sslContext, pendingEngines, false));
         setConnectionLostTimeout(20);
         encryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
 
         try {
-            android.net.wifi.WifiManager wifiManager =
-                (android.net.wifi.WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            if (wifiManager != null) {
-                wifiLock = wifiManager.createWifiLock(
-                    android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Link:audiosink-host-wifi");
-                wifiLock.setReferenceCounted(false);
-            }
             android.os.PowerManager pm = (android.os.PowerManager) context.getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
                 wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Link:audiosink-host-cpu");
@@ -248,6 +165,9 @@ public class LinkAudioSinkServer extends WebSocketServer {
 
     /** Starts capture. The Wi-Fi and wake locks follow the capture session rather than the
      *  listener count, since capture runs whether or not anyone has joined. */
+    // No wake-lock timeout: a relay session lasts as long as the user listens (often hours with the
+    // screen off) and stop() releases both locks; a timeout would cut the audio mid-session.
+    @android.annotation.SuppressLint("WakelockTimeout")
     public void startCapture(MediaProjection projection) {
         this.projection = projection;
         capture = new LinkAudioCapture(context, projection, new LinkAudioCapture.Listener() {
@@ -264,81 +184,23 @@ public class LinkAudioSinkServer extends WebSocketServer {
                 listener.onError(message);
             }
         });
-        try { if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire(); } catch (Exception ignored) {}
-        try { if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(); } catch (Exception ignored) {}
+        if (!sessionOpen) {
+            sessionOpen = true;
+            LinkSessions.begin(SESSION_KEY, LinkSessions.Kind.AUDIO);
+        }
+        LinkQuiet.bestEffort(() -> { if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(); });
         capture.start();
     }
 
-    /** Issues a one-time join token. deviceName is only used as the listener's display label. */
-    public String issueToken(String deviceId, String deviceName) {
-        byte[] randomBytes = new byte[16];
-        new SecureRandom().nextBytes(randomBytes);
-        StringBuilder sb = new StringBuilder();
-        for (byte b : randomBytes) sb.append(String.format("%02x", b));
-        String token = sb.toString();
-        validTokens.put(token, new TokenEntry(deviceId, deviceName));
-        return token;
-    }
 
-    /** What the UI's Block button (AudioListenerRow.tsx) needs; deviceId is null for guests. */
-    public static class ListenerBlockInfo {
-        public final String deviceId;
-        public final String remoteAddress;
-        ListenerBlockInfo(String deviceId, String remoteAddress) {
-            this.deviceId = deviceId;
-            this.remoteAddress = remoteAddress;
-        }
-    }
 
-    public ListenerBlockInfo getListenerBlockInfo(String connId) {
-        AdmittedListener l = admittedListeners.get(connId);
-        return l != null ? new ListenerBlockInfo(l.deviceId, l.remoteAddress) : null;
-    }
 
-    public void setMuted(boolean muted) {
-        this.muted = muted;
-        try {
-            broadcastJson(new JSONObject().put("type", "hostMuted").put("muted", muted));
-        } catch (Exception ignored) {}
-    }
 
-    public boolean isMuted() {
-        return muted;
-    }
 
-    public void acceptGuest(String connId) {
-        PendingGuest pending = pendingGuests.remove(connId);
-        if (pending == null) return;
-        pending.timeoutFuture.cancel(false);
-        admit(connId, pending.conn, pending.deviceName, null, pending.remoteAddress);
-    }
 
-    public void rejectGuest(String connId) {
-        PendingGuest pending = pendingGuests.remove(connId);
-        if (pending == null) return;
-        pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4007, "rejected by host"); } catch (Exception ignored) {}
-    }
 
-    public String getPendingGuestRemoteAddress(String connId) {
-        PendingGuest pending = pendingGuests.get(connId);
-        return pending != null ? pending.remoteAddress : null;
-    }
 
-    public List<ListenerInfo> listenersSnapshot() {
-        List<ListenerInfo> out = new ArrayList<>();
-        for (Map.Entry<String, AdmittedListener> e : admittedListeners.entrySet()) {
-            out.add(new ListenerInfo(e.getKey(), e.getValue().label));
-        }
-        return out;
-    }
 
-    /** Disconnects one listener; it is removed from admittedListeners in onClose(). */
-    public void kickListener(String connId) {
-        AdmittedListener l = admittedListeners.get(connId);
-        if (l == null) return;
-        try { l.conn.close(1000, "removed by host"); } catch (Exception ignored) {}
-    }
 
     private void onFormatKnown(RelayAudioFormat fmt) {
         this.format = fmt;
@@ -503,14 +365,16 @@ public class LinkAudioSinkServer extends WebSocketServer {
             return;
         }
         udpRunning = true;
-        udpReceiveThread = new Thread(() -> {
+        udpReceiveThread = LinkExecutors.startLoop("LinkAudioSinkServer-udp", () -> {
             byte[] buf = new byte[UDP_MAX_PACKET_BYTES];
             while (udpRunning) {
                 DatagramPacket packet = new DatagramPacket(buf, buf.length);
                 try {
                     udpSocket.receive(packet);
                 } catch (Exception e) {
-                    if (udpRunning) Log.w(TAG, "UDP receive error", e);
+                    // A closed socket fails every receive at once; stop instead of spinning on it.
+                    if (!udpRunning || udpSocket.isClosed()) break;
+                    Log.w(TAG, "UDP receive error", e);
                     continue;
                 }
                 String connId = new String(packet.getData(), 0, packet.getLength(), java.nio.charset.StandardCharsets.UTF_8);
@@ -520,8 +384,7 @@ public class LinkAudioSinkServer extends WebSocketServer {
                     l.udpPort = packet.getPort();
                 }
             }
-        }, "LinkAudioSinkServer-udp");
-        udpReceiveThread.start();
+        });
     }
 
     @Override
@@ -539,9 +402,7 @@ public class LinkAudioSinkServer extends WebSocketServer {
         byte[] peerPublicKeyDer;
         try {
             if (engine == null) throw new SSLPeerUnverifiedException("no engine for connection");
-            Certificate[] chain = engine.getSession().getPeerCertificates();
-            if (chain.length == 0) throw new SSLPeerUnverifiedException("empty chain");
-            peerPublicKeyDer = chain[0].getPublicKey().getEncoded();
+            peerPublicKeyDer = LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded();
         } catch (SSLPeerUnverifiedException e) {
             conn.close(4001, "no client certificate presented");
             return;
@@ -559,6 +420,8 @@ public class LinkAudioSinkServer extends WebSocketServer {
         String connId = UUID.randomUUID().toString();
         connIds.put(conn, connId);
         peerKeysByConn.put(conn, peerPublicKeyDer);
+        String guestCode = LinkGuestCode.of(engine);
+        if (guestCode != null) guestCodesByConn.put(conn, guestCode);
         remoteAddrByConn.put(conn, remoteAddress);
         String presentedToken = LinkGuestAccess.tokenFromDescriptor(handshake.getResourceDescriptor());
         if (presentedToken != null) guestTokens.put(conn, presentedToken);
@@ -567,6 +430,8 @@ public class LinkAudioSinkServer extends WebSocketServer {
     private final java.util.Map<WebSocket, String> guestTokens = new java.util.concurrent.ConcurrentHashMap<>();
     // Per-connection context needed to resolve the join message, before admission.
     private final Map<WebSocket, byte[]> peerKeysByConn = new ConcurrentHashMap<>();
+    // The guest code of each connection's TLS session, exported once the handshake is done (see LinkGuestCode).
+    private final Map<WebSocket, String> guestCodesByConn = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> remoteAddrByConn = new ConcurrentHashMap<>();
     // Ensures only one join message per connection is handled. Checked on the WebSocket I/O
     // thread, before handing off to the executor, so back-to-back messages cannot both get in.
@@ -585,7 +450,9 @@ public class LinkAudioSinkServer extends WebSocketServer {
                 conn.send(pong.toString());
                 return;
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // A malformed control message is dropped; the session carries on with the next one.
+        }
 
         if (!firstMessageHandled.add(conn)) return; // already handled join message — ignore subsequent non-ping messages
         executor.execute(() -> handleFirstMessage(conn, message));
@@ -634,29 +501,34 @@ public class LinkAudioSinkServer extends WebSocketServer {
             LinkPairingWindow.Admission admission = LinkGuestAccess.admit(getPort(), guestTokens.remove(conn));
             if (LinkGuestAccess.refuses(admission)) {
                 if (admission == LinkPairingWindow.Admission.CONFLICT) LinkGuestAccess.reportConflict(deviceName);
-                try { conn.close(4007, "refused"); } catch (Exception ignored) {}
+                LinkQuiet.close(conn, 4007, "refused");
                 return;
             }
-            String pin = LinkVerification.computeCode(myPublicKeyDer, peerPublicKeyDer, "");
+            String pin = guestCodesByConn.get(conn);
+            if (pin == null) {
+                conn.close(4002, "invalid certificate");
+                return;
+            }
             String uiPin = admission == LinkPairingWindow.Admission.QR ? "" : pin;
             ScheduledFuture<?> timeoutFuture = scheduler.schedule(() -> {
                 pendingGuests.remove(connId);
-                try { conn.close(4006, "confirmation timed out"); } catch (Exception ignored) {}
+                LinkQuiet.close(conn, 4006, "confirmation timed out");
             }, 30000, TimeUnit.MILLISECONDS);
             pendingGuests.put(connId, new PendingGuest(conn, uiPin, timeoutFuture, remoteAddress != null ? remoteAddress : "unknown", deviceName));
-            try {
-                conn.send(new JSONObject().put("type", "pin").put("code", pin).toString());
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "pin").put("code", pin).toString()));
             listener.onGuestPinPending(connId, uiPin, remoteAddress != null ? remoteAddress : "unknown", deviceName);
         } else {
             conn.close(4004, "unknown join type");
         }
     }
 
+
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        forgetEngine(conn);
         String connId = connIds.remove(conn);
         peerKeysByConn.remove(conn);
+        guestCodesByConn.remove(conn);
         remoteAddrByConn.remove(conn);
         guestTokens.remove(conn);
         firstMessageHandled.remove(conn);
@@ -672,11 +544,6 @@ public class LinkAudioSinkServer extends WebSocketServer {
         }
     }
 
-    @Override
-    public void onError(WebSocket conn, Exception ex) {
-        Log.e(TAG, "Audio Relay host server error", ex);
-        listener.onError(ex != null ? ex.getMessage() : "Unknown server error");
-    }
 
     @Override
     public void onStart() {
@@ -684,7 +551,8 @@ public class LinkAudioSinkServer extends WebSocketServer {
         startUdp();
     }
 
-    private void admit(String connId, WebSocket conn, String label, String deviceId, String remoteAddress) {
+    @Override
+    void admit(String connId, WebSocket conn, String label, String deviceId, String remoteAddress) {
         byte[] sessionKey = new byte[32];
         udpNonceRandom.nextBytes(sessionKey);
         admittedListeners.put(connId, new AdmittedListener(conn, deviceId, label, remoteAddress != null ? remoteAddress : "unknown", sessionKey));
@@ -705,27 +573,24 @@ public class LinkAudioSinkServer extends WebSocketServer {
         listener.onListenerJoined(connId, label);
     }
 
-    private void broadcastJson(JSONObject obj) {
+    @Override
+    void broadcastJson(JSONObject obj) {
         String msg = obj.toString();
         for (AdmittedListener l : admittedListeners.values()) {
-            try {
-                if (l.conn.isOpen()) l.conn.send(msg);
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> { if (l.conn.isOpen()) l.conn.send(msg); });
         }
     }
 
     @Override
     public void stop() throws InterruptedException {
-        try {
-            broadcastJson(new JSONObject().put("type", "ended"));
-        } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> broadcastJson(new JSONObject().put("type", "ended")));
 
         for (AdmittedListener l : admittedListeners.values()) {
-            try { l.conn.close(1000, "session ended"); } catch (Exception ignored) {}
+            LinkQuiet.close(l.conn, 1000, "session ended");
         }
         for (PendingGuest p : pendingGuests.values()) {
             p.timeoutFuture.cancel(false);
-            try { p.conn.close(1000, "receiver stopped"); } catch (Exception ignored) {}
+            LinkQuiet.close(p.conn, 1000, "receiver stopped");
         }
         pendingGuests.clear();
         admittedListeners.clear();
@@ -736,7 +601,7 @@ public class LinkAudioSinkServer extends WebSocketServer {
             capture = null;
         }
         if (projection != null) {
-            try { projection.stop(); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> projection.stop());
             projection = null;
         }
         nextSendAtMs = -1;
@@ -752,7 +617,7 @@ public class LinkAudioSinkServer extends WebSocketServer {
             udpSocket = null;
         }
         if (udpReceiveThread != null) {
-            try { udpReceiveThread.join(2000); } catch (InterruptedException ignored) {}
+            try { udpReceiveThread.join(2000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             udpReceiveThread = null;
         }
 
@@ -760,7 +625,20 @@ public class LinkAudioSinkServer extends WebSocketServer {
         executor.shutdown();
         scheduler.shutdownNow();
 
-        try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
-        try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+        if (sessionOpen) {
+            sessionOpen = false;
+            LinkSessions.end(SESSION_KEY, LinkSessions.Kind.AUDIO);
+        }
+        int type = heldForegroundType;
+        heldForegroundType = 0;
+        if (type != 0) LinkForegroundService.endUse(type);
+        LinkQuiet.release(wakeLock);
+    }
+
+    @Override
+    public void onError(WebSocket conn, Exception ex) {
+        forgetEngine(conn);
+        Log.e(TAG, "Audio Relay host server error", ex);
+        listener.onError(ex != null ? ex.getMessage() : "Unknown server error");
     }
 }

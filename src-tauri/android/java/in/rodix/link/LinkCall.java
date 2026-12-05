@@ -12,7 +12,7 @@ final class LinkCall {
 
     LinkCall(Invoke invoke) {
         this.invoke = invoke;
-        JSObject callArgs = invoke.getArgs().getJSObject(LinkPlugin.ARGS_KEY);
+        JSObject callArgs = invoke.getArgs().getJSObject(LinkCore.ARGS_KEY);
         this.args = callArgs != null ? callArgs : new JSObject();
     }
 
@@ -75,5 +75,10 @@ final class LinkCall {
 
     void reject(String message) {
         invoke.reject(message);
+    }
+
+    /** Rejects with a LinkErrorCode the UI acts on (it never matches the message text). */
+    void reject(String code, String message) {
+        invoke.reject(message, code);
     }
 }

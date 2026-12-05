@@ -1,13 +1,17 @@
 
 # Link
 
-Your devices, connected. No cloud. No accounts. No compromise.
+Your devices, connected. No accounts. Your data never goes through a cloud. No compromise.
 
 Link is a local-network device integration layer that connects your Android phone and Windows PC into a single seamless mesh — sharing clipboards, streaming files at full LAN speed, mirroring notifications, using your phone as a webcam, and giving you real-time remote control over each device from any other.
 
-Everything runs peer-to-peer over TLS on your home or office network. Nothing leaves your LAN unless you turn on **Use Tailscale when away** (off by default; see below). The other exception is optional: on a PC without a hardware video encoder, or the first time you use a phone as this PC's webcam, Link asks before downloading Cisco's small H.264 video component (see below).
+Everything runs peer-to-peer over TLS on your home or office network. Nothing leaves your LAN unless you turn on **Connect over the internet** or **Use Tailscale when away** (both off by default; see below). The other exception is optional: on a PC without a hardware video encoder, or the first time you use a phone as this PC's webcam, Link asks before downloading Cisco's small H.264 video component (see below).
 
-**Away from home.** Devices on the same network always connect directly and never need the internet. If you turn on **Use Tailscale when away** in Settings, Link reconnects through [Tailscale](https://tailscale.com) when a paired device is not on your network, and moves back to the LAN by itself when you return. It needs the Tailscale app installed and signed in on both devices, and it uses internet data while away. Link adds no server or account of its own, and the connection is still pinned to the device's certificate.
+**Away from home.** Devices on the same network always connect directly and never need the internet. Away from it there are two optional ways.
+
+**Connect over the internet** (Settings, off by default) needs no other app or account. A small introduction server helps your paired devices find each other, then they connect straight to each other, end to end encrypted with the certificates they paired with; nothing you send passes through the server. It sees each device's internet address while the setting is on. Link's server is built in, and you can run your own instead: the code is in [`cloud/rendezvous`](cloud/rendezvous) and its address goes in the same setting. There is no relay, so on networks that block direct connections (some offices, colleges and mobile networks) it does not connect. See [`cloud/README.md`](cloud/README.md).
+
+If you turn on **Use Tailscale when away** in Settings, Link reconnects through [Tailscale](https://tailscale.com) when a paired device is not on your network, and moves back to the LAN by itself when you return. It needs the Tailscale app installed and signed in on both devices, and it uses internet data while away. The connection is still pinned to the device's certificate.
 
 ---
 
@@ -42,13 +46,13 @@ with the fingerprint under **Signing** below.
 
 ### Permissions
 
-Every paired device has its own permission switches. Simple controls (lock, volume, media, flashlight, DND, presenter and touchpad) are always allowed between your own devices. Sensitive features — clipboard sync, file access, remote input and control, run command, telephony and notification mirroring — can be switched off per device. Using a phone's **camera** is the one permission that is off until you turn it on, because nothing on the phone asks first.
+Every paired device has its own permission switches. Simple controls (lock, volume, media, flashlight, DND, presenter and touchpad) are always allowed between your own devices. Sensitive features — clipboard sync, file access, remote input and control, run command, telephony and notification mirroring — can be switched off per device. Right after pairing, Link asks what the new device may do: **Recommended** (calls, notifications, clipboard, location and the joystick), **Full control** (everything, including files, remote input and control, run command and a phone's **camera**), or each switch on its own. Closing the question keeps Recommended. A device that joined through another of your devices gets nothing sensitive until you answer the same question on each device it reaches. You can change any switch later.
 
 ---
 
 ## Architecture
 
-Link forms a **decentralized N-to-N mesh**. There is no hub, no relay server, no coordinator. Every device is equal.
+Link forms a **decentralized N-to-N mesh**. There is no hub and no relay server: every device is equal, and data always goes straight between devices. The only coordinator is optional: the introduction server for Connect over the internet, which only passes connection offers and can be self-hosted.
 
 **Pairing is done once.** Your devices form a **Trusted Pool** — a set of your own devices that all trust each other. Trust is established by transitive introduction. When a new device joins by pairing with _any_ existing member (one PIN — the human gate), that member automatically syncs its trust list to the newcomer, enrolling it. The rest of the pool automatically learns the new member's cert and trusts it — no second pairing. Removing a device propagates a pool-wide unpair request that instructs all active members to drop the device and purge its configuration, returning it to a stranger state.
 
@@ -58,7 +62,7 @@ Link forms a **decentralized N-to-N mesh**. There is no hub, no relay server, no
 
 **Input events go over UDP.** Mouse movement, presenter pointer, and digitizer coordinates are sent over UDP instead of the TCP control channel. The result is frame-accurate, zero-jitter control with no head-of-line blocking.
 
-**Screen and camera video go over WebRTC.** The offer, answer and ICE candidates travel inside the existing TLS control channel, and the video itself is H.264 sent peer-to-peer over the LAN. No STUN or TURN server is involved.
+**Screen and camera video go over WebRTC.** The offer, answer and ICE candidates travel inside the existing TLS control channel, and the video itself is H.264 sent peer-to-peer over the LAN. No STUN or TURN server is involved on the LAN; Connect over the internet uses a public STUN server only to learn each device's public address.
 
 **The H.264 encoder is downloaded, not bundled.** H.264 is covered by patents. Cisco pays the licence fees for its OpenH264 binaries on the condition that they are downloaded onto the user's own machine, so Link does not ship or compile its own copy. Screen sharing encodes on the PC's GPU (NVIDIA, AMD or Intel, through Media Foundation), so most PCs never need it. Link asks for it only when the PC has no working hardware encoder (a VM, for example) or when a phone's camera is used as this PC's webcam (the PC decodes that stream). It then downloads Cisco's library over HTTPS, checks it against a pinned SHA-256, and stores it in the app's data folder. Viewing a phone's screen never needs it. It is also available under Settings.
 
@@ -120,7 +124,6 @@ npm run doctor             # checks this machine and tells you exactly what is m
 npm run dev                # desktop app with hot reload (Tauri dev)
 npm run build:windows      # Windows installer (also rebuilds the drive driver when its code changed)
 npm run build:android      # signed Android APK
-npm run build:all          # both
 npm run clean              # delete build output (add --deep to drop the Rust cache too)
 ```
 
@@ -138,7 +141,7 @@ The Android release APK must be signed, and a phone only accepts an update signe
 app. Create your key once:
 
 ```bash
-npm run signing:create -- --name Link --org <your org> --country <two-letter code>
+node scripts/signing-key.mjs --name Link --org <your org> --country <two-letter code>
 ```
 
 This makes a 4096-bit RSA key valid for 30 years in `~/.link-signing/` (outside the repository), with a random password in

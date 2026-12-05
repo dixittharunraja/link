@@ -19,6 +19,21 @@ fn a_hidden_device_refuses_requests_without_a_token() {
 }
 
 #[test]
+fn a_used_token_is_replaced_at_once_so_the_next_device_can_scan() {
+    let mut window = PairingWindow::default();
+    let now = Instant::now();
+    let first = window.open(now);
+    assert_eq!(window.current_token(now).as_deref(), Some(first.as_str()));
+    assert_eq!(window.admit(Some(&first), false, now), Admission::Qr);
+    let second = window.current_token(now).expect("a new token right away");
+    assert_ne!(first, second);
+    assert_eq!(window.admit(Some(&second), false, now), Admission::Qr, "a second device pairs straight after the first");
+    assert_eq!(window.admit(Some(&first), false, now), Admission::BadToken, "the used one stays used");
+    window.close();
+    assert!(window.current_token(now).is_none());
+}
+
+#[test]
 fn a_token_needs_the_qr_to_be_on_screen() {
     let mut window = PairingWindow::default();
     let now = Instant::now();

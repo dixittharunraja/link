@@ -34,6 +34,7 @@ for anything that is shipped as a binary.
 | OpenH264 | The source is BSD-2-Clause. Link does not include it: it downloads Cisco's own binary (version 2.7.0) on first use, under Cisco's terms (<https://www.openh264.org>). The `openh264` crate is only the loader. |
 | Opus (through `audiopus`) | BSD-3-Clause |
 | React and Vite | MIT |
+| Outfit typeface (the UI font, also in the Android app). Bundled as the variable `woff2` files from `@fontsource-variable/outfit` 5.3.0, so the app never fetches fonts online. | SIL OFL 1.1 (licence text in `src/assets/fonts/OFL.txt`) |
 
 **H.264 and patents:** H.264 is covered by patents in many countries. Cisco covers the licence fees for the OpenH264
 binaries it builds and hosts, provided a product downloads them onto the user's device instead of shipping or compiling
@@ -41,6 +42,12 @@ its own. Link follows that: it downloads Cisco's file on first use (after asking
 SHA-256, and never bundles it. That cover is limited to Cisco's binary and does not guarantee every possible claim
 (see Cisco's FAQ). A phone's own hardware encoder and Windows' WebView decoder are covered by their vendors. This is
 not legal advice; get your own if you distribute commercially.
+
+## Online services
+
+"Connect over the internet" (off by default) uses two Cloudflare services, run by whoever builds Link:
+a Cloudflare Worker (the rendezvous service in `cloud/rendezvous`) and Cloudflare's public STUN server
+(`stun.cloudflare.com`), which tells a device its own public address. Neither carries any content.
 
 ## Full lists
 

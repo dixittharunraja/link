@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+
 // MediaCodec Opus decoder used by LinkAudioSinkClient for Audio Relay. MediaCodec has decoded
 // Opus since API 21, so no API-level gate is needed. Unlike libopus, the MediaCodec decoder must
 // be configured with Opus header metadata (see buildOpusHead()).
@@ -88,8 +90,10 @@ public class LinkOpusDecoder {
             created.configure(format, null, null, 0);
             created.start();
         } catch (Exception e) {
-            if (created != null) {
-                try { created.release(); } catch (Exception ignored) {}
+            // Release alone (not stop): a codec that failed before start() rejects stop().
+            MediaCodec failed = created;
+            if (failed != null) {
+                LinkQuiet.bestEffort(() -> failed.release());
             }
             callbackThread.quitSafely();
             throw e;
@@ -136,8 +140,8 @@ public class LinkOpusDecoder {
 
     public void release() {
         released = true;
-        try { codec.stop(); } catch (Exception ignored) {}
-        try { codec.release(); } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> codec.stop());
+        LinkQuiet.bestEffort(() -> codec.release());
         callbackThread.quitSafely();
     }
 }

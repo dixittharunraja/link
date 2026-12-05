@@ -71,7 +71,7 @@ export function useJoystickSettings() {
       ? { ...base, id: genPresetId(), name: nextPresetName(base.name, customPresets), positions: { ...base.positions } }
       : {
           id: genPresetId(),
-          name: nextPresetName(resolvedLayout === 'driving' ? 'Driving' : 'Classic', customPresets),
+          name: nextPresetName(null, customPresets),
           dpadMode: 'combined', faceMode: 'combined',
           modes: { ...activeModes },
           positions: resolvedLayout === 'classic' ? DEFAULT_CUSTOM_LAYOUT : DEFAULT_DRIVING_LAYOUT,

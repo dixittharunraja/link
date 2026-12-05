@@ -1,5 +1,7 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkExecutors;
+
 import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -93,6 +95,7 @@ public class LinkSpeedTest {
             if (!body.has("testId")) return;
             String testId = body.getString("testId");
             String step = body.getString("step");
+            LinkSessions.touch(fromDeviceId, LinkSessions.Kind.SPEED_TEST);
 
             if ("ping".equals(step)) {
                 JSONObject respBody = new JSONObject();
@@ -102,7 +105,7 @@ public class LinkSpeedTest {
             } else if ("upload".equals(step)) {
                 JSONObject pti = packet.payloadTransferInfo;
                 if (pti == null) return; // nothing to measure without a payload
-                new Thread(() -> {
+                LinkExecutors.startLoop("link-speedtest-upload-responder", () -> {
                     try {
                         String host = deviceManager.remoteAddressOf(fromDeviceId);
                         String fingerprint = deviceManager.pinnedFingerprintOf(fromDeviceId);
@@ -118,7 +121,7 @@ public class LinkSpeedTest {
                     } catch (Exception e) {
                         android.util.Log.e("LinkSpeedTest", "Failed to receive upload payload", e);
                     }
-                }, "link-speedtest-upload-responder").start();
+                });
             } else if ("download".equals(step)) {
                 // The size is the peer's to choose, within reason; the bytes are streamed, not allocated.
                 int mb = Math.max(1, Math.min(MAX_PAYLOAD_MB, body.optInt("payloadMb", ActiveTest.PAYLOAD_MB)));
@@ -188,9 +191,10 @@ public class LinkSpeedTest {
         final int payloadBytes = ActiveTest.PAYLOAD_MB * 1024 * 1024;
 
         test.uploadStart = System.currentTimeMillis();
+        LinkSessions.touch(test.deviceId, LinkSessions.Kind.SPEED_TEST);
         try {
             // Start the upload server off this thread, then tell the peer where to connect.
-            new Thread(() -> {
+            LinkExecutors.startLoop("link-speedtest-upload", () -> {
                 try {
                     LinkPayloadTransfer.UploadHandle upload = LinkPayloadTransfer.startUploadStreams(
                             deviceManager.getMyCert(),
@@ -225,7 +229,7 @@ public class LinkSpeedTest {
                         activeTests.remove(testId);
                     }
                 }
-            }, "link-speedtest-upload").start();
+            });
         } catch (Exception e) {
             test.listener.onError(e.getMessage());
             activeTests.remove(testId);
@@ -287,7 +291,7 @@ public class LinkSpeedTest {
                 if (packet.payloadTransferInfo != null) {
                     final ActiveTest finalTest = test;
                     final String finalTestId = testId;
-                    new Thread(() -> {
+                    LinkExecutors.startLoop("link-speedtest-download", () -> {
                         try {
                             String host = deviceManager.remoteAddressOf(finalTest.deviceId);
                             int port = packet.payloadTransferInfo.getInt("port");
@@ -307,7 +311,7 @@ public class LinkSpeedTest {
                                 activeTests.remove(finalTestId);
                             }
                         }
-                    }, "link-speedtest-download").start();
+                    });
                 } else {
                     // Every responder offers the payload; as on desktop, a response without it
                     // cannot measure a real transfer.

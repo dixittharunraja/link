@@ -1,5 +1,10 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.security.LinkPolicy;
+import in.rodix.link.crypto.LinkGuestCode;
+
 import android.content.Context;
 import android.util.Log;
 
@@ -21,7 +26,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -96,45 +100,34 @@ public class LinkInputGuestServer extends WebSocketServer {
 
     private final Context context;
     private final Listener listener;
-    private final byte[] myPublicKeyDer;
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    private final ScheduledExecutorService scheduler = LinkExecutors.newScheduler("link-input-guest-server-timer");
 
     private final Map<String, PendingGuest> pendingGuests = new ConcurrentHashMap<>();
     private final Map<String, AdmittedGuest> admittedGuests = new ConcurrentHashMap<>();
+    private final LinkPolicy.RateLimiter promptLimiter = new LinkPolicy.RateLimiter(5, 60_000);
     private final Map<WebSocket, String> connIds = new ConcurrentHashMap<>();
     private final Map<String, SSLEngine> pendingEngines = new ConcurrentHashMap<>();
 
-    private class ClientAuthSSLFactory extends DefaultSSLWebSocketServerFactory {
-        ClientAuthSSLFactory(SSLContext sslContext) {
-            super(sslContext);
-        }
-
-        @Override
-        public ByteChannel wrapChannel(SocketChannel channel, SelectionKey key) throws java.io.IOException {
-            SSLEngine engine = sslcontext.createSSLEngine();
-            engine.setUseClientMode(false);
-            engine.setWantClientAuth(true);
-            String key2 = channel.socket().getRemoteSocketAddress().toString();
-            pendingEngines.put(key2, engine);
-            return new org.java_websocket.SSLSocketChannel2(channel, engine, exec, key);
-        }
-    }
 
     private final String hostDeviceType;
 
     public LinkInputGuestServer(Context context, int port, X509Certificate myCert, PrivateKey myKey, String hostDeviceType, Listener listener) throws Exception {
         super(new InetSocketAddress(port));
-        this.context = context;
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.listener = listener;
         this.hostDeviceType = hostDeviceType != null ? hostDeviceType : "phone";
-        this.myPublicKeyDer = myCert.getPublicKey().getEncoded();
 
-        SSLContext sslContext = LinkTransport.buildSslContext(myCert, myKey);
-        setWebSocketFactory(new ClientAuthSSLFactory(sslContext));
+        SSLContext sslContext = LinkPinning.context(myCert, myKey, LinkPinning.presented());
+        setWebSocketFactory(new LinkTlsWsFactory(sslContext, pendingEngines, false));
         setReuseAddr(true);
+        // Each touch and key is a tiny message; send it at once rather than batching it (Nagle).
+        setTcpNoDelay(true);
     }
 
     private final Map<WebSocket, byte[]> peerKeysByConn = new ConcurrentHashMap<>();
+    // The guest code of each connection's TLS session, exported once the handshake is done (see LinkGuestCode).
+    private final Map<WebSocket, String> guestCodesByConn = new ConcurrentHashMap<>();
 
     private final java.util.Map<WebSocket, String> guestTokens = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -151,11 +144,12 @@ public class LinkInputGuestServer extends WebSocketServer {
         SSLEngine engine = pendingEngines.remove(socketKey);
         if (engine != null) {
             try {
-                Certificate[] certs = engine.getSession().getPeerCertificates();
-                if (certs.length > 0) {
-                    peerKeysByConn.put(conn, certs[0].getPublicKey().getEncoded());
-                }
-            } catch (SSLPeerUnverifiedException ignored) {}
+                peerKeysByConn.put(conn, LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded());
+                String guestCode = LinkGuestCode.of(engine);
+                if (guestCode != null) guestCodesByConn.put(conn, guestCode);
+            } catch (SSLPeerUnverifiedException ignored) {
+                // No client certificate: this guest is identified by its PIN only.
+            }
         }
     }
 
@@ -163,6 +157,7 @@ public class LinkInputGuestServer extends WebSocketServer {
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
         guestTokens.remove(conn);
         peerKeysByConn.remove(conn);
+        guestCodesByConn.remove(conn);
         if (conn.getRemoteSocketAddress() != null) {
             pendingEngines.remove(conn.getRemoteSocketAddress().toString());
         }
@@ -234,11 +229,12 @@ public class LinkInputGuestServer extends WebSocketServer {
             SSLEngine engine = pendingEngines.remove(socketKey);
             if (engine != null) {
                 try {
-                    Certificate[] certs = engine.getSession().getPeerCertificates();
-                    if (certs.length > 0) {
-                        peerPublicKeyDer = certs[0].getPublicKey().getEncoded();
-                    }
-                } catch (SSLPeerUnverifiedException ignored) {}
+                    peerPublicKeyDer = LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded();
+                    String guestCode = LinkGuestCode.of(engine);
+                    if (guestCode != null) guestCodesByConn.put(conn, guestCode);
+                } catch (SSLPeerUnverifiedException ignored) {
+                    // No client certificate: this guest is identified by its PIN only.
+                }
             }
         }
 
@@ -259,14 +255,30 @@ public class LinkInputGuestServer extends WebSocketServer {
         // A paired device has already been vouched for; only strangers get the PIN prompt.
         LinkTrustStore.TrustedDevice trusted = LinkTrustStore.getInstance(context).findByPublicKey(peerPublicKeyDer);
         if (trusted != null) {
+            // ...but only while that device's own switch for the mode is on (core/input_guest.rs).
+            if (!LinkDevicePermissions.check(context, trusted.deviceId, LinkPolicy.guestModePermission(mode))) {
+                LinkQuiet.close(conn, 4007, "not allowed");
+                return;
+            }
+            pairedDeviceByAddress.put(remoteAddress, trusted.deviceId);
             admit(conn, remoteAddress, deviceName, mode);
             return;
         }
-        String pin = LinkVerification.computeCode(myPublicKeyDer, peerPublicKeyDer, "");
+        pairedDeviceByAddress.remove(remoteAddress);
+        String pin = guestCodesByConn.get(conn);
+        if (pin == null) {
+            conn.close(4002, "invalid certificate");
+            return;
+        }
         LinkPairingWindow.Admission admission = LinkGuestAccess.admit(getPort(), guestTokens.remove(conn));
         if (LinkGuestAccess.refuses(admission)) {
             if (admission == LinkPairingWindow.Admission.CONFLICT) LinkGuestAccess.reportConflict(deviceName);
-            try { conn.close(4007, "refused"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4007, "refused");
+            return;
+        }
+        // A stranger can reconnect in a loop; cap how often one address may put a prompt on screen.
+        if (admission != LinkPairingWindow.Admission.QR && !promptLimiter.tryAcquire(remoteAddress, System.currentTimeMillis())) {
+            LinkQuiet.close(conn, 4007, "too many requests, try again in a minute");
             return;
         }
         String uiPin = admission == LinkPairingWindow.Admission.QR ? "" : pin;
@@ -274,7 +286,7 @@ public class LinkInputGuestServer extends WebSocketServer {
         final String finalIp = remoteAddress;
         ScheduledFuture<?> timeout = scheduler.schedule(() -> {
             pendingGuests.remove(connId);
-            try { conn.close(4006, "confirmation timed out"); } catch (Exception ignored) {}
+            LinkQuiet.close(conn, 4006, "confirmation timed out");
         }, GUEST_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS);
 
         pendingGuests.put(connId, new PendingGuest(conn, uiPin, mode, timeout, finalIp, deviceName));
@@ -284,7 +296,9 @@ public class LinkInputGuestServer extends WebSocketServer {
             pinMsg.put("type", "pin");
             pinMsg.put("code", pin);
             conn.send(pinMsg.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The guest may already have disconnected; its pending entry times out.
+        }
 
         if (listener != null) {
             listener.onGuestPinPending(connId, uiPin, finalIp, deviceName, mode);
@@ -311,7 +325,9 @@ public class LinkInputGuestServer extends WebSocketServer {
             // Lets the guest UI (e.g. PresenterOverlay) choose its layout for the target type.
             res.put("hostDeviceType", hostDeviceType);
             conn.send(res.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The guest may already have disconnected; onClose clears its slot.
+        }
 
         if (listener != null) {
             listener.onGuestJoined(remoteAddress, deviceName, mode);
@@ -322,30 +338,48 @@ public class LinkInputGuestServer extends WebSocketServer {
     public void sendPacket(String remoteAddress, LinkPacket packet) {
         AdmittedGuest guest = admittedGuests.get(remoteAddress);
         if (guest == null || !guest.conn.isOpen()) return;
-        try {
-            guest.conn.send(new JSONObject().put("type", "packet").put("packetType", packet.type).put("body", packet.body).toString());
-        } catch (Exception ignored) {}
+        LinkQuiet.bestEffort(() -> guest.conn.send(new JSONObject().put("type", "packet").put("packetType", packet.type).put("body", packet.body).toString()));
     }
 
     public void rejectGuest(String connId) {
         PendingGuest pending = pendingGuests.remove(connId);
         if (pending == null) return;
         if (pending.timeoutFuture != null) pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4007, "rejected by host"); } catch (Exception ignored) {}
+        LinkQuiet.close(pending.conn, 4007, "rejected by host");
     }
 
     public void blockGuest(String connId) {
         PendingGuest pending = pendingGuests.remove(connId);
         if (pending == null) return;
         if (pending.timeoutFuture != null) pending.timeoutFuture.cancel(false);
-        try { pending.conn.close(4010, "blocked"); } catch (Exception ignored) {}
+        LinkQuiet.close(pending.conn, 4010, "blocked");
     }
 
     public void kickGuest(String ip) {
         AdmittedGuest guest = admittedGuests.remove(ip);
+        pairedDeviceByAddress.remove(ip);
         if (guest != null) {
-            try { guest.conn.close(1000, "removed by host"); } catch (Exception ignored) {}
+            LinkQuiet.close(guest.conn, 1000, "removed by host");
             if (listener != null) listener.onGuestLeft(ip);
+        }
+    }
+
+    // The paired device a guest at this address is, when it is one: its own switches then apply,
+    // re-checked on every input and enforced again when they change (revokeFor).
+    private final Map<String, String> pairedDeviceByAddress = new ConcurrentHashMap<>();
+
+    /** False while a paired device joined as this guest has the mode's switch off. */
+    private boolean pairedSwitchAllows(AdmittedGuest guest) {
+        String deviceId = pairedDeviceByAddress.get(guest.remoteAddress);
+        return deviceId == null || LinkDevicePermissions.check(context, deviceId, LinkPolicy.guestModePermission(guest.mode));
+    }
+
+    /** Ends the guest sessions of a paired device whose switch for them is now off. */
+    public void revokeFor(String deviceId) {
+        for (AdmittedGuest guest : new ArrayList<>(admittedGuests.values())) {
+            if (deviceId.equals(pairedDeviceByAddress.get(guest.remoteAddress)) && !pairedSwitchAllows(guest)) {
+                kickGuest(guest.remoteAddress);
+            }
         }
     }
 
@@ -354,7 +388,23 @@ public class LinkInputGuestServer extends WebSocketServer {
     public String modeForToken(String remoteAddress, String token) {
         if (remoteAddress == null || token == null) return null;
         AdmittedGuest guest = admittedGuests.get(remoteAddress);
-        return guest != null && guest.inputToken.equals(token) ? guest.mode : null;
+        return guest != null && guest.inputToken.equals(token) && pairedSwitchAllows(guest) ? guest.mode : null;
+    }
+
+    /** The mode the guest at this address was admitted in, or null when none is admitted there.
+     *  The authority on what an unpaired guest may do; its stand-in device id is only a label. */
+    public String admittedMode(String remoteAddress) {
+        if (remoteAddress == null) return null;
+        AdmittedGuest guest = admittedGuests.get(remoteAddress);
+        return guest != null && guest.conn.isOpen() && pairedSwitchAllows(guest) ? guest.mode : null;
+    }
+
+    /** The input tokens of the guests admitted right now; the UDP relay accepts datagrams only
+     *  under these keys. */
+    public List<String> liveInputTokens() {
+        List<String> tokens = new ArrayList<>();
+        for (AdmittedGuest g : admittedGuests.values()) tokens.add(g.inputToken);
+        return tokens;
     }
 
     public List<GuestInfo> getAdmittedGuests() {

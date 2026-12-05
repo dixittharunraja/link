@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use crate::core::host::remote_control_lines as lines;
+use crate::core::handlers::remote_control_lines as lines;
 
 #[test]
 fn a_tap_moves_to_the_point_then_clicks() {
@@ -65,7 +65,7 @@ fn a_second_screen_request_is_told_apart_from_remote_control() {
 
 #[test]
 fn taps_on_the_second_screen_land_on_that_monitor() {
-    use crate::core::host::place_on_monitor;
+    use crate::core::handlers::place_on_monitor;
     use crate::core::rtc_share::Rect;
     // A 1280x720 second screen to the right of a 1920-wide main screen.
     let monitor = Some(Rect { x: 1920, y: 0, width: 1280, height: 720 });

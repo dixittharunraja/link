@@ -1,0 +1,186 @@
+/* App-level overlays: the error fallback, the pair request, the permission disclosure and the ringing alert.
+   Classes are prefixed app-. A <button> rule repeats its colours with !important because index.css styles
+   every button (and, in the light theme, with a selector no single class can outrank); these values used
+   to be inline styles, which won over those rules. */
+
+/* Error fallback (ErrorBoundary) */
+.app-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--text-color);
+}
+
+.app-error-full {
+  width: 100vw;
+  height: 100vh;
+  box-sizing: border-box;
+  background: var(--bg-color);
+}
+
+.app-error-title {
+  font-size: 16px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.app-error-body {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  max-width: 420px;
+  overflow-wrap: anywhere;
+}
+
+.app-error-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.app-error-btn {
+  padding: 10px 22px !important;
+  border-radius: 12px !important;
+  border: 1px solid var(--border-color) !important;
+  background: var(--input-bg) !important;
+  color: var(--text-color) !important;
+  font-weight: 600 !important;
+  cursor: pointer;
+}
+
+/* Incoming pair request: darker, always the dark card, and above ordinary dialogs (25000), since it usually
+   arrives while Add device is open and expires if unanswered. The permission disclosure (30000) stays above. */
+.popup-overlay.app-pair-overlay {
+  background: rgba(0, 0, 0, 0.82);
+  z-index: 26000;
+}
+
+.popup-overlay > .card.app-pair-card.app-pair-card {
+  width: 90%;
+  max-width: 380px;
+  background: #16161b;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
+}
+
+/* Permission disclosure */
+.app-disclosure-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.app-disclosure-icon {
+  color: var(--accent-color);
+  flex-shrink: 0;
+}
+
+.app-disclosure-title {
+  font-size: 16px;
+  font-weight: 700;
+  margin: 0;
+}
+
+.app-disclosure-reason {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--text-color);
+}
+
+.app-disclosure-privacy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.app-disclosure-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.app-disclosure-btn {
+  padding: 9px 16px !important;
+  font-size: 13px !important;
+  border-radius: 12px !important;
+  cursor: pointer;
+}
+
+.app-disclosure-later {
+  background: transparent !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color) !important;
+}
+
+.app-disclosure-continue {
+  background: var(--accent-solid) !important;
+  border: none !important;
+  color: var(--btn-primary-text) !important;
+  font-weight: 700 !important;
+}
+
+/* Ringing alert (Find My Device): above every other overlay (device panel, permissions dialog,
+   .landscape-overlay), which use z-index 10000 and are painted later in the tree. */
+.app-ring {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100vw;
+  height: 100vh;
+  background: rgba(5, 5, 8, 0.94);
+  backdrop-filter: blur(20px);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: #f4f4f5;
+  z-index: 20000;
+  user-select: none;
+  animation: fadeIn 0.3s ease-out;
+}
+
+.app-ring-icon {
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid color-mix(in srgb, var(--accent-solid) 40%, transparent);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  box-shadow: 0 0 40px color-mix(in srgb, var(--accent-solid) 35%, transparent);
+  margin-bottom: 12px;
+}
+
+.app-ring-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+}
+
+.app-ring-body {
+  margin: 0 0 20px;
+  font-size: 14px;
+  color: #a1a1aa;
+}
+
+.app-ring-stop {
+  background: var(--accent-gradient) !important;
+  color: var(--btn-primary-text) !important;
+  border: none !important;
+  padding: 14px 44px !important;
+  border-radius: 30px !important;
+  font-weight: 700 !important;
+  font-size: 15px !important;
+  cursor: pointer;
+  box-shadow: 0 10px 25px color-mix(in srgb, var(--accent-solid) 35%, transparent) !important;
+}

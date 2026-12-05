@@ -1,5 +1,8 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+
 // mDNS discovery for PAIRED devices only, the Android counterpart of desktop's core/mdns.rs. It
 // supplements the UDP broadcast in LinkDiscovery (some managed networks drop broadcasts but pass mDNS)
 // and is never used by the guest tools: a stranger is never found this way.
@@ -41,8 +44,15 @@ public class LinkMdns {
     private static final String SERVICE_TYPE = "_link._tcp";
     private static final String LABEL = "link-mdns-v1";
     private static final long EPOCH_SECS = 3600;
-    // State is reconciled (trust, visibility, hour) and heard devices are re-published this often.
+    // State is reconciled (trust, visibility, hour) and heard devices are re-published this often
+    // for a minute after anything changes (start, visibility, a device heard), then at the slow
+    // rate: in a quiet house the tick otherwise ran every 5 s all day for nothing.
     private static final long TICK_MS = 5000;
+    private static final long IDLE_TICK_MS = 30_000;
+    private static final long BUSY_WINDOW_MS = 60_000;
+    private volatile long busySince = 0;
+    // True while some paired device is not connected; starts true so a fresh start looks for everyone.
+    private volatile boolean searching = true;
 
     public interface Listener {
         /** A paired device was found at this IPv4 address; called again while its record lives. */
@@ -54,7 +64,7 @@ public class LinkMdns {
     private final Listener listener;
 
     private NsdManager nsd;
-    private Thread tickThread;
+    private LinkExecutors.Loop tickThread;
     private volatile boolean running = false;
     private volatile boolean visible = false;
 
@@ -128,7 +138,8 @@ public class LinkMdns {
             running = false;
             return;
         }
-        tickThread = new Thread(() -> {
+        busySince = System.currentTimeMillis();
+        tickThread = LinkExecutors.startLoop("link-mdns", () -> {
             while (running) {
                 try {
                     reconcile();
@@ -136,19 +147,27 @@ public class LinkMdns {
                     android.util.Log.w(TAG, "mDNS tick failed", e);
                 }
                 try {
-                    Thread.sleep(TICK_MS);
+                    Thread.sleep(System.currentTimeMillis() - busySince < BUSY_WINDOW_MS ? TICK_MS : IDLE_TICK_MS);
                 } catch (InterruptedException e) {
                     if (!running) break;
                 }
             }
-        }, "link-mdns");
-        tickThread.setDaemon(true);
-        tickThread.start();
+        });
+    }
+
+    /** Whether a paired device is missing, so browsing is worth its cost (see reconcile). */
+    public void setSearching(boolean missing) {
+        if (searching == missing) return;
+        searching = missing;
+        busySince = System.currentTimeMillis();
+        LinkExecutors.Loop t = tickThread;
+        if (t != null) t.interrupt(); // apply now rather than at the next tick
     }
 
     public void setVisibility(boolean enabled) {
         visible = enabled;
-        Thread t = tickThread;
+        busySince = System.currentTimeMillis();
+        LinkExecutors.Loop t = tickThread;
         if (t != null) t.interrupt(); // reconcile now rather than at the next tick
     }
 
@@ -187,7 +206,13 @@ public class LinkMdns {
             return;
         }
 
-        if (discoveryListener == null) startBrowsing();
+        // Browsing finds paired devices that are not connected; with all of them connected it only costs radio
+        // time, so it pauses until one drops (LinkDiscovery.setFastMode). Advertising goes on either way.
+        if (!searching) {
+            stopBrowsing();
+        } else if (discoveryListener == null) {
+            startBrowsing();
+        }
 
         // Advertise only while visible, under this hour's id; a new hour means a new id.
         if (registrationListener != null && (!visible || advertisedEpoch != epoch)) stopAdvertising();
@@ -234,9 +259,7 @@ public class LinkMdns {
         registrationListener = null;
         advertisedEpoch = -1;
         if (registration != null && nsd != null) {
-            try {
-                nsd.unregisterService(registration);
-            } catch (Exception ignored) { }
+            LinkQuiet.bestEffort(() -> nsd.unregisterService(registration));
         }
     }
 
@@ -274,9 +297,7 @@ public class LinkMdns {
         resolveQueue.clear();
         queuedNames.clear();
         if (discovery != null && nsd != null) {
-            try {
-                nsd.stopServiceDiscovery(discovery);
-            } catch (Exception ignored) { }
+            LinkQuiet.bestEffort(() -> nsd.stopServiceDiscovery(discovery));
         }
     }
 
@@ -332,7 +353,7 @@ public class LinkMdns {
                         InetAddress host = serviceInfo.getHost();
                         if (deviceId != null && host instanceof Inet4Address && usable(host)) {
                             found = host.getHostAddress();
-                            heardIp.put(deviceId, found);
+                            if (!found.equals(heardIp.put(deviceId, found))) busySince = System.currentTimeMillis();
                             heardName.put(deviceId, recordName);
                         }
                         resolveNext();

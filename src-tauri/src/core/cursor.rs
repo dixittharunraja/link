@@ -32,8 +32,8 @@ pub struct Shape {
 /// Works out a shape from the same pointer drawn over black and over white (both BGRA, top-down).
 pub fn shape_from(black: &[u8], white: &[u8], width: u32, height: u32, hot_x: i32, hot_y: i32) -> Shape {
     let pixels = black
-        .chunks_exact(4)
-        .zip(white.chunks_exact(4))
+        .as_chunks::<4>().0.iter()
+        .zip(white.as_chunks::<4>().0.iter())
         .take((width * height) as usize)
         .map(|(b, w)| {
             let (bb, bg, br) = (b[0] as i32, b[1] as i32, b[2] as i32);
@@ -187,6 +187,8 @@ mod win {
 
     /// The visible pointer's handle and desktop position.
     pub fn current() -> Option<(usize, i32, i32)> {
+        // SAFETY: CURSORINFO is plain data (zeroed is valid) with cbSize set before the call, and
+        // GetCursorInfo only writes into it.
         unsafe {
             let mut info: CURSORINFO = zeroed();
             info.cbSize = size_of::<CURSORINFO>() as u32;
@@ -198,6 +200,9 @@ mod win {
     }
 
     pub fn render(handle: usize) -> Option<Shape> {
+        // SAFETY: GetIconInfo and GetObjectW write only into the zeroed plain-data structs given, sized as
+        // they expect; the two bitmaps GetIconInfo hands back are deleted below. A stale handle makes
+        // GetIconInfo fail, which returns None.
         unsafe {
             let cursor = handle as *mut c_void;
             let mut icon: ICONINFO = zeroed();
@@ -230,6 +235,9 @@ mod win {
 
     /// The pointer drawn over a solid background, as top-down BGRA.
     fn draw(cursor: *mut c_void, width: i32, height: i32, background: u32) -> Option<Vec<u8>> {
+        // SAFETY: every GDI object made here is selected out and deleted before returning; the DIB is
+        // width x height at 32 bits, so its bits are exactly width * height * 4 bytes, read only after
+        // GdiFlush and before the DIB is deleted.
         unsafe {
             let screen = GetDC(null_mut());
             let dc = CreateCompatibleDC(screen);

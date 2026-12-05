@@ -1,10 +1,15 @@
 package in.rodix.link;
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.security.LinkPolicy;
+
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.security.LinkPortalLimits;
 
 // Browser access to this phone, the same Web Portal the desktop offers (core/portal.rs): a small web page served over
 // plain HTTP on the local network, so any device with a browser, Link installed or not, can exchange files with it.
 // The browser asks to join and shows a short PIN; the same PIN appears in the app (the File Transfer tool's guest
 // prompt) and the phone's owner accepts or rejects. An admitted browser can download the files staged in the app and
-// upload files into the phone's Link folder. Downloads stream straight from the content:// URIs they were picked as, so
+// upload files into the phone's Link/Downloads folder. Downloads stream straight from the content:// URIs they were picked as, so
 // nothing is copied.
 
 import android.content.ContentResolver;
@@ -39,27 +44,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 public final class LinkWebShare {
     private static final String TAG = "LinkWebShare";
     private static final long PENDING_MS = 120_000; // how long a browser may wait to be accepted
     private static final int MAX_PENDING = 10;
     private static final long GONE_MS = 15_000; // an admitted browser silent this long has left
-
-    public static final class Entry {
-        final String id;
-        final String name;
-        final long size; // -1 when unknown
-        final Uri uri;
-
-        public Entry(String id, String name, long size, Uri uri) {
-            this.id = id;
-            this.name = name;
-            this.size = size;
-            this.uri = uri;
-        }
-    }
 
     /** Events for the app's File Transfer screen (approve mode). */
     public interface Listener {
@@ -76,6 +66,9 @@ public final class LinkWebShare {
         void onUploadComplete(String connId, String path);
 
         void onError(String message);
+
+        /** The portal stopped by itself after LinkPortalLimits.IDLE_STOP_MS without a guest. */
+        void onIdleStopped();
     }
 
     private static final class Pending {
@@ -96,11 +89,14 @@ public final class LinkWebShare {
     }
 
     private final Context app;
-    private volatile List<Entry> entries;
+    private volatile List<LinkPortalEntry> entries;
     private final Listener listener;
     private final File uploadDir;
     private final ServerSocket server;
-    private final ExecutorService pool = Executors.newFixedThreadPool(8);
+    private final ExecutorService pool = LinkExecutors.newServerPool("link-webshare", 8);
+    // The last moment a browser was waiting or admitted (or the portal started); see LinkPortalLimits.
+    private volatile long lastGuestAt = android.os.SystemClock.elapsedRealtime();
+    private java.util.concurrent.ScheduledFuture<?> watchdog;
     private final Map<String, String> tokens = new HashMap<>(); // token -> connId ("" in PIN mode)
     private final Map<String, Pending> pending = new HashMap<>();
     private final SecureRandom random = new SecureRandom();
@@ -110,63 +106,70 @@ public final class LinkWebShare {
     private volatile boolean stopped = false;
     private volatile int downloads = 0;
 
-    private LinkWebShare(Context app, List<Entry> entries, Listener listener, File uploadDir, int port) throws IOException {
+    // The portal speaks only HTTPS (LinkDeviceManager.portalTls), so nothing a browser and this phone exchange can be
+    // read by others on the Wi-Fi. Unlike the desktop it does not redirect plain HTTP: Android cannot hand a byte
+    // already read to TLS, and the address and QR code it shows are https:// anyway.
+    private LinkWebShare(Context app, List<LinkPortalEntry> entries, Listener listener, File uploadDir, int port, javax.net.ssl.SSLContext tls) throws IOException {
         this.app = app;
         this.entries = entries;
         this.listener = listener;
         this.uploadDir = uploadDir;
-        ServerSocket socket = new ServerSocket();
+        javax.net.ssl.SSLServerSocket socket = (javax.net.ssl.SSLServerSocket) tls.getServerSocketFactory().createServerSocket();
+        LinkPinning.configureServer(socket);
+        // After configureServer, which asks for a client certificate: a browser has none to present.
+        socket.setWantClientAuth(false);
         socket.setReuseAddress(true);
         socket.bind(new InetSocketAddress(port));
         this.server = socket;
     }
 
     /** The File Transfer tab's Web Portal: browsers ask to join and the phone's owner accepts them. */
-    public static LinkWebShare startPortal(Context context, int port, File uploadDir, Listener listener) throws IOException {
-        LinkWebShare share = new LinkWebShare(context.getApplicationContext(), Collections.<Entry>emptyList(), listener, uploadDir, port);
+    public static LinkWebShare startPortal(Context context, int port, File uploadDir, Listener listener, javax.net.ssl.SSLContext tls) throws IOException {
+        LinkWebShare share = new LinkWebShare(context.getApplicationContext(), Collections.<LinkPortalEntry>emptyList(), listener, uploadDir, port, tls);
         share.run();
         return share;
     }
 
     private void run() {
-        Thread accept = new Thread(this::acceptLoop, "link-webshare-accept");
-        accept.setDaemon(true);
-        accept.start();
-
+        LinkExecutors.startLoop("link-webshare-accept", this::acceptLoop);
         // The page asks for the file list every few seconds, which doubles as a heartbeat: a browser that has stopped
         // (tab closed, Wi-Fi lost) is dropped, and so is a join request nobody answered, so the app can show its QR
-        // code again instead of waiting for a connection that is gone.
-        Thread watchdog = new Thread(() -> {
-            while (!stopped) {
-                try {
-                    Thread.sleep(3000);
-                } catch (InterruptedException e) {
-                    return;
+        // code again instead of waiting for a connection that is gone. It runs only while the portal does, and the
+        // portal stops itself once nobody has used it for LinkPortalLimits.IDLE_STOP_MS.
+        watchdog = LinkExecutors.timer().scheduleWithFixedDelay(this::watch, 3, 3, java.util.concurrent.TimeUnit.SECONDS);
+    }
+
+    private void watch() {
+        if (stopped) return;
+        long now = System.currentTimeMillis();
+        java.util.List<String> idle = new java.util.ArrayList<>();
+        java.util.List<String> expired = new java.util.ArrayList<>();
+        boolean anyGuest = false;
+        synchronized (pending) {
+            java.util.Iterator<Map.Entry<String, Pending>> it = pending.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Pending> entry = it.next();
+                Pending p = entry.getValue();
+                if ("pending".equals(p.state) && now - p.createdAt > PENDING_MS) {
+                    p.state = "rejected";
+                    expired.add(entry.getKey());
+                } else if ("admitted".equals(p.state) && p.busy.get() == 0 && now - p.lastSeen > GONE_MS) {
+                    idle.add(entry.getKey());
+                } else if (("closed".equals(p.state) || "rejected".equals(p.state)) && now - p.lastSeen > 5 * 60_000) {
+                    it.remove();
                 }
-                long now = System.currentTimeMillis();
-                java.util.List<String> idle = new java.util.ArrayList<>();
-                java.util.List<String> expired = new java.util.ArrayList<>();
-                synchronized (pending) {
-                    java.util.Iterator<Map.Entry<String, Pending>> it = pending.entrySet().iterator();
-                    while (it.hasNext()) {
-                        Map.Entry<String, Pending> entry = it.next();
-                        Pending p = entry.getValue();
-                        if ("pending".equals(p.state) && now - p.createdAt > PENDING_MS) {
-                            p.state = "rejected";
-                            expired.add(entry.getKey());
-                        } else if ("admitted".equals(p.state) && p.busy.get() == 0 && now - p.lastSeen > GONE_MS) {
-                            idle.add(entry.getKey());
-                        } else if (("closed".equals(p.state) || "rejected".equals(p.state)) && now - p.lastSeen > 5 * 60_000) {
-                            it.remove();
-                        }
-                    }
-                }
-                for (String id : expired) listener.onGuestClosed(id);
-                for (String id : idle) closeGuest(id);
+                if ("pending".equals(p.state) || "admitted".equals(p.state)) anyGuest = true;
             }
-        }, "link-webshare-watchdog");
-        watchdog.setDaemon(true);
-        watchdog.start();
+        }
+        for (String id : expired) listener.onGuestClosed(id);
+        for (String id : idle) closeGuest(id);
+        long clock = android.os.SystemClock.elapsedRealtime();
+        if (anyGuest) lastGuestAt = clock;
+        if (LinkPortalLimits.idleStop(clock, lastGuestAt, anyGuest)) {
+            Log.i(TAG, "Portal unused for " + (LinkPortalLimits.IDLE_STOP_MS / 60_000) + " minutes; stopping it");
+            stop();
+            listener.onIdleStopped();
+        }
     }
 
     public int port() {
@@ -186,12 +189,12 @@ public final class LinkWebShare {
     }
 
     /** The files browsers may download right now, so a reopened screen can show them again. */
-    public List<Entry> stagedEntries() {
+    public List<LinkPortalEntry> stagedEntries() {
         return entries;
     }
 
     /** Files browsers may download (approve mode: whatever the app staged). */
-    public void setEntries(List<Entry> files) {
+    public void setEntries(List<LinkPortalEntry> files) {
         this.entries = files;
     }
 
@@ -253,8 +256,8 @@ public final class LinkWebShare {
 
     /** The address a browser on the same network opens, or null when this phone has no local network address. */
     public String url() {
-        String ip = localAddress();
-        return ip == null ? null : "http://" + ip + ":" + port() + "/";
+        String ip = LinkLocalAddresses.portalAddress();
+        return ip == null ? null : "https://" + ip + ":" + port() + "/";
     }
 
     public synchronized void stop() {
@@ -263,34 +266,13 @@ public final class LinkWebShare {
         try {
             server.close();
         } catch (IOException ignored) {
+            // The server socket is already closed, which is the state wanted.
         }
         pool.shutdownNow();
+        if (watchdog != null) watchdog.cancel(false);
         synchronized (tokens) {
             tokens.clear();
         }
-    }
-
-    // Prefers the Wi-Fi / hotspot interface so the link works for the person next to you.
-    static String localAddress() {
-        String fallback = null;
-        try {
-            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
-            while (interfaces != null && interfaces.hasMoreElements()) {
-                NetworkInterface nif = interfaces.nextElement();
-                if (!nif.isUp() || nif.isLoopback()) continue;
-                String name = nif.getName();
-                Enumeration<InetAddress> addresses = nif.getInetAddresses();
-                while (addresses.hasMoreElements()) {
-                    InetAddress address = addresses.nextElement();
-                    if (!(address instanceof Inet4Address) || !address.isSiteLocalAddress()) continue;
-                    if (name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan")) return address.getHostAddress();
-                    if (fallback == null) fallback = address.getHostAddress();
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Could not read the local address", e);
-        }
-        return fallback;
     }
 
     private String newToken() {
@@ -306,6 +288,12 @@ public final class LinkWebShare {
             Socket socket = null;
             try {
                 socket = server.accept();
+                // The server listens on every interface so the Wi-Fi and hotspot networks both work, but only
+                // a device on a local network may use it: a mobile-data or VPN address is closed at once.
+                if (!LinkPolicy.isLocalNetworkAddress(socket.getInetAddress())) {
+                    socket.close();
+                    continue;
+                }
                 socket.setSoTimeout(15_000);
                 final Socket accepted = socket;
                 pool.execute(() -> handle(accepted));
@@ -318,6 +306,7 @@ public final class LinkWebShare {
                     try {
                         socket.close();
                     } catch (IOException ignored) {
+                        // The browser already closed its side; the socket is done either way.
                     }
                 }
                 if (server.isClosed()) return;
@@ -329,7 +318,7 @@ public final class LinkWebShare {
         try (Socket s = socket) {
             InputStream in = new BufferedInputStream(s.getInputStream());
             OutputStream out = s.getOutputStream();
-            String head = readHead(in);
+            String head = LinkHttp.readHead(in);
             if (head == null) return;
             String[] lines = head.split("\r\n");
             String[] request = lines[0].split(" ");
@@ -347,83 +336,62 @@ public final class LinkWebShare {
 
             if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
                 lastEvent = ip + " opened the page";
-                respond(out, 200, "text/html; charset=utf-8", LinkWebPage.PAGE.getBytes(StandardCharsets.UTF_8));
+                LinkHttp.respond(out, 200, "text/html; charset=utf-8", LinkWebPage.PAGE.getBytes(StandardCharsets.UTF_8));
             } else if ("POST".equals(method) && "/join".equals(path)) {
                 join(out, ip);
             } else if ("GET".equals(method) && "/status".equals(path)) {
-                status(out, queryParam(query, "c"), ip);
+                status(out, LinkHttp.queryParam(query, "c"), ip);
             } else if ("GET".equals(method) && "/files".equals(path)) {
-                String token = queryParam(query, "token");
-                if (!validToken(token)) {
-                    respond(out, 403, "text/plain", "Not admitted".getBytes(StandardCharsets.UTF_8));
+                String token = LinkHttp.queryParam(query, "token");
+                if (!validToken(token, ip)) {
+                    LinkHttp.respond(out, 403, "text/plain", "Not admitted".getBytes(StandardCharsets.UTF_8));
                 } else {
-                    respond(out, 200, "application/json", filesJson().toString().getBytes(StandardCharsets.UTF_8));
+                    LinkHttp.respond(out, 200, "application/json", filesJson().toString().getBytes(StandardCharsets.UTF_8));
                 }
             } else if ("GET".equals(method) && path.startsWith("/f/")) {
-                download(out, path.substring(3), queryParam(query, "token"), header(lines, "Range"));
+                download(out, path.substring(3), LinkHttp.queryParam(query, "token"), ip, LinkHttp.header(lines, "Range"));
             } else if ("POST".equals(method) && "/leave".equals(path)) {
                 // Sent by the page as it closes, so the app learns at once instead of after the quiet period.
-                String connId = connFor(queryParam(query, "token"));
+                String connId = connFor(LinkHttp.queryParam(query, "token"), ip);
                 if (connId != null) closeGuest(connId);
-                respond(out, 200, "text/plain", "OK".getBytes(StandardCharsets.UTF_8));
+                LinkHttp.respond(out, 200, "text/plain", "OK".getBytes(StandardCharsets.UTF_8));
             } else if ("POST".equals(method) && "/up".equals(path)) {
-                upload(in, out, lines, ip, queryParam(query, "token"), queryParam(query, "name"));
+                upload(in, out, lines, ip, LinkHttp.queryParam(query, "token"), LinkHttp.queryParam(query, "name"));
             } else {
-                respond(out, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8));
+                LinkHttp.respond(out, 404, "text/plain", "Not found".getBytes(StandardCharsets.UTF_8));
             }
         } catch (Throwable e) {
             // A browser that goes away mid-download is normal; anything else is shown on the share screen.
             Log.w(TAG, "connection ended: " + e);
-            if (!(e instanceof java.net.SocketException) && !(e instanceof java.net.SocketTimeoutException)) {
+            if (e instanceof javax.net.ssl.SSLHandshakeException) {
+                // Expected once per new browser: it refuses the certificate until the guest accepts it.
+                lastEvent = "A browser has not accepted the secure connection yet";
+            } else if (!(e instanceof java.net.SocketException) && !(e instanceof java.net.SocketTimeoutException)) {
                 lastEvent = "Error: " + e;
             }
         }
     }
 
-    private static String readHead(InputStream in) throws IOException {
-        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        int window = 0;
-        int b;
-        while ((b = in.read()) != -1) {
-            buffer.write(b);
-            window = (window << 8) | b;
-            if (window == 0x0D0A0D0A) return buffer.toString("ISO-8859-1"); // end of the headers
-            if (buffer.size() > 8192) return null;
-        }
-        return null;
-    }
-
-    private static long headerLong(String[] headerLines, String name) {
-        for (String line : headerLines) {
-            if (line.toLowerCase(java.util.Locale.ROOT).startsWith(name + ":")) {
-                try {
-                    return Long.parseLong(line.substring(name.length() + 1).trim());
-                } catch (NumberFormatException e) {
-                    return -1;
-                }
-            }
-        }
-        return -1;
-    }
-
-    /** The session a token belongs to, or null when it is not valid. Any use of a token counts as the browser being alive. */
-    private String connFor(String token) {
-        if (token == null || token.isEmpty()) return null;
+    /** The session a token belongs to, or null when it is not valid. Any use of a token counts as the browser being alive.
+     *  The portal is plain HTTP, so anyone on the network who sees a request can read its token; tying the token to
+     *  the address the owner accepted makes a copied token useless from any other machine. */
+    private String connFor(String token, String ip) {
+        if (token == null || token.isEmpty() || ip == null) return null;
         String connId;
         synchronized (tokens) {
             connId = tokens.get(token);
         }
-        if (connId != null) {
-            synchronized (pending) {
-                Pending p = pending.get(connId);
-                if (p != null) p.lastSeen = System.currentTimeMillis();
-            }
+        if (connId == null) return null;
+        synchronized (pending) {
+            Pending p = pending.get(connId);
+            if (p == null || !"admitted".equals(p.state) || !ip.equals(p.ip)) return null;
+            p.lastSeen = System.currentTimeMillis();
         }
         return connId;
     }
 
-    private boolean validToken(String token) {
-        return connFor(token) != null;
+    private boolean validToken(String token, String ip) {
+        return connFor(token, ip) != null;
     }
 
     private Pending sessionOf(String connId) {
@@ -452,7 +420,7 @@ public final class LinkWebShare {
                 }
             }
             if (waiting >= MAX_PENDING || fromThisAddress >= 3) {
-                respond(out, 429, "text/plain", "Too many requests".getBytes(StandardCharsets.UTF_8));
+                LinkHttp.respond(out, 429, "text/plain", "Too many requests".getBytes(StandardCharsets.UTF_8));
                 return;
             }
             byte[] raw = new byte[4];
@@ -463,7 +431,7 @@ public final class LinkWebShare {
         }
         lastEvent = ip + " asked to join";
         listener.onGuestPending(connId, shownPin, ip);
-        respond(out, 200, "application/json", new JSONObject().put("conn", connId).put("pin", shownPin).toString().getBytes(StandardCharsets.UTF_8));
+        LinkHttp.respond(out, 200, "application/json", new JSONObject().put("conn", connId).put("pin", shownPin).toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private void status(OutputStream out, String connId, String ip) throws Exception {
@@ -472,30 +440,31 @@ public final class LinkWebShare {
             p = pending.get(connId);
         }
         if (p == null || !p.ip.equals(ip)) {
-            respond(out, 404, "text/plain", "Unknown request".getBytes(StandardCharsets.UTF_8));
+            LinkHttp.respond(out, 404, "text/plain", "Unknown request".getBytes(StandardCharsets.UTF_8));
             return;
         }
         if ("pending".equals(p.state) && System.currentTimeMillis() - p.createdAt > PENDING_MS) p.state = "rejected";
         JSONObject result = new JSONObject().put("state", p.state);
         if ("admitted".equals(p.state)) result.put("token", p.token).put("files", filesJson());
-        respond(out, 200, "application/json", result.toString().getBytes(StandardCharsets.UTF_8));
+        LinkHttp.respond(out, 200, "application/json", result.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     private JSONArray filesJson() {
         JSONArray files = new JSONArray();
         try {
-            for (Entry entry : entries) {
+            for (LinkPortalEntry entry : entries) {
                 files.put(new JSONObject().put("id", entry.id).put("name", entry.name).put("size", entry.size));
             }
         } catch (Exception ignored) {
+            // A listing that cannot be built is sent empty; the page shows no files.
         }
         return files;
     }
 
-    // ---- Browser -> phone: the file arrives as the raw request body and is saved into the Link folder ----
+    // ---- Browser -> phone: the file arrives as the raw request body and is saved into Link/Downloads ----
 
     private void upload(InputStream in, OutputStream out, String[] headerLines, String ip, String token, String rawName) throws Exception {
-        String connId = connFor(token);
+        String connId = connFor(token, ip);
         Pending session = connId != null ? sessionOf(connId) : null;
         if (session != null) session.busy.incrementAndGet();
         try {
@@ -510,21 +479,27 @@ public final class LinkWebShare {
 
     private void uploadNow(InputStream in, OutputStream out, String[] headerLines, String ip, String connId, String rawName) throws Exception {
         if (connId == null) {
-            respond(out, 403, "text/plain", "Not admitted".getBytes(StandardCharsets.UTF_8));
+            LinkHttp.respond(out, 403, "text/plain", "Not admitted".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        long length = headerLong(headerLines, "content-length");
+        long length = LinkHttp.headerLong(headerLines, "content-length");
         if (length < 0) {
-            respond(out, 411, "text/plain", "Length required".getBytes(StandardCharsets.UTF_8));
+            LinkHttp.respond(out, 411, "text/plain", "Length required".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        String name = safeName(rawName);
+        String name = LinkHttp.safeName(rawName);
         File dir = uploadDir;
         if (dir == null || (!dir.isDirectory() && !dir.mkdirs())) {
-            respond(out, 500, "text/plain", "Cannot save here".getBytes(StandardCharsets.UTF_8));
+            LinkHttp.respond(out, 500, "text/plain", "Cannot save here".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        File target = uniqueFile(dir, name);
+        // Refused before a byte is written: too large, or it would nearly fill the phone.
+        int refusal = LinkPortalLimits.uploadRefusal(length, freeBytes(dir));
+        if (refusal != 0) {
+            LinkHttp.respond(out, refusal, "text/plain", (refusal == 413 ? "File too large" : "Not enough space on the phone").getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        File target = LinkHttp.uniqueFile(dir, name);
         File part = new File(dir, target.getName() + ".part");
         lastEvent = ip + " is sending " + name;
         listener.onUploadStarted(connId, name, length);
@@ -548,76 +523,29 @@ public final class LinkWebShare {
         if (!part.renameTo(target)) throw new IOException("Could not save " + name);
         lastEvent = name + " received";
         listener.onUploadComplete(connId, target.getAbsolutePath());
-        respond(out, 200, "text/plain", "OK".getBytes(StandardCharsets.UTF_8));
+        LinkHttp.respond(out, 200, "text/plain", "OK".getBytes(StandardCharsets.UTF_8));
     }
 
-    static String safeName(String raw) {
-        if (raw == null) return "file";
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < raw.length(); i++) {
-            char c = raw.charAt(i);
-            sb.append(c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' ? '_' : c);
+    /** Bytes that can be written under dir, counting cache the system would clear for it; -1 if unknown. */
+    private long freeBytes(File dir) {
+        try {
+            android.os.storage.StorageManager sm = (android.os.storage.StorageManager) app.getSystemService(Context.STORAGE_SERVICE);
+            if (sm != null) return sm.getAllocatableBytes(sm.getUuidForPath(dir));
+        } catch (Exception ignored) {
+            // Not a volume the storage manager knows: fall back to the file system's own figure.
         }
-        String name = sb.toString().trim();
-        while (name.startsWith(".")) name = name.substring(1);
-        if (name.isEmpty()) return "file";
-        return name.length() > 200 ? name.substring(name.length() - 200) : name;
-    }
-
-    static File uniqueFile(File dir, String name) {
-        File candidate = new File(dir, name);
-        if (!candidate.exists() && !new File(dir, name + ".part").exists()) return candidate;
-        int dot = name.lastIndexOf('.');
-        String stem = dot > 0 ? name.substring(0, dot) : name;
-        String ext = dot > 0 ? name.substring(dot) : "";
-        for (int n = 1; n < 10_000; n++) {
-            candidate = new File(dir, stem + " (" + n + ")" + ext);
-            if (!candidate.exists() && !new File(dir, candidate.getName() + ".part").exists()) return candidate;
-        }
-        return new File(dir, stem + "-" + System.currentTimeMillis() + ext);
+        @android.annotation.SuppressLint("UsableSpace") long usable = dir.getUsableSpace();
+        return usable;
     }
 
     // ---- Phone -> browser ----
 
-    private static String header(String[] lines, String name) {
-        for (int i = 1; i < lines.length; i++) {
-            int colon = lines[i].indexOf(':');
-            if (colon > 0 && lines[i].substring(0, colon).trim().equalsIgnoreCase(name)) return lines[i].substring(colon + 1).trim();
-        }
-        return null;
-    }
-
-    /** A single "bytes=a-b" range (either bound optional) against a known size, as {start, end}
-     *  inclusive; null when absent, malformed or unsatisfiable, in which case the whole file is sent. */
-    private static long[] parseRange(String header, long size) {
-        if (header == null || size <= 0 || !header.startsWith("bytes=") || header.indexOf(',') >= 0) return null;
-        String spec = header.substring(6).trim();
-        int dash = spec.indexOf('-');
-        if (dash < 0) return null;
-        try {
-            String a = spec.substring(0, dash).trim();
-            String b = spec.substring(dash + 1).trim();
-            long start;
-            long end = size - 1;
-            if (a.isEmpty()) {
-                if (b.isEmpty()) return null;
-                start = Math.max(0, size - Long.parseLong(b));
-            } else {
-                start = Long.parseLong(a);
-                if (!b.isEmpty()) end = Math.min(end, Long.parseLong(b));
-            }
-            return start <= end && start >= 0 ? new long[]{start, end} : null;
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    private void download(OutputStream out, String id, String token, String range) throws Exception {
-        String connId = connFor(token);
+    private void download(OutputStream out, String id, String token, String ip, String range) throws Exception {
+        String connId = connFor(token, ip);
         Pending session = connId != null ? sessionOf(connId) : null;
         if (session != null) session.busy.incrementAndGet();
         try {
-            downloadNow(out, id, token, range);
+            downloadNow(out, id, connId, range);
         } finally {
             if (session != null) {
                 session.busy.decrementAndGet();
@@ -626,17 +554,17 @@ public final class LinkWebShare {
         }
     }
 
-    private void downloadNow(OutputStream out, String id, String token, String rangeHeader) throws Exception {
-        if (!validToken(token)) {
-            respond(out, 403, "text/plain", "Not admitted".getBytes(StandardCharsets.UTF_8));
+    private void downloadNow(OutputStream out, String id, String connId, String rangeHeader) throws Exception {
+        if (connId == null) {
+            LinkHttp.respond(out, 403, "text/plain", "Not admitted".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        Entry entry = null;
-        for (Entry candidate : entries) {
+        LinkPortalEntry entry = null;
+        for (LinkPortalEntry candidate : entries) {
             if (candidate.id.equals(id)) entry = candidate;
         }
         if (entry == null) {
-            respond(out, 404, "text/plain", "File not found".getBytes(StandardCharsets.UTF_8));
+            LinkHttp.respond(out, 404, "text/plain", "File not found".getBytes(StandardCharsets.UTF_8));
             return;
         }
         ContentResolver resolver = app.getContentResolver();
@@ -647,11 +575,11 @@ public final class LinkWebShare {
             source = null;
         }
         if (source == null) {
-            respond(out, 410, "text/plain", "The file is no longer available on the sender's phone".getBytes(StandardCharsets.UTF_8));
+            LinkHttp.respond(out, 410, "text/plain", "The file is no longer available on the sender's phone".getBytes(StandardCharsets.UTF_8));
             return;
         }
         // A browser resuming an interrupted download asks for the rest with a Range header.
-        long[] range = parseRange(rangeHeader, entry.size);
+        long[] range = LinkHttp.parseRange(rangeHeader, entry.size);
         try (InputStream in = new BufferedInputStream(source, 131072)) {
             long remaining = -1;
             StringBuilder head;
@@ -695,46 +623,5 @@ public final class LinkWebShare {
         }
     }
 
-    private static void respond(OutputStream out, int status, String type, byte[] body) throws IOException {
-        String reason = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 403 ? "Forbidden" : status == 404 ? "Not Found"
-                : status == 410 ? "Gone" : status == 411 ? "Length Required" : status == 429 ? "Too Many Requests" : "Error";
-        String head = "HTTP/1.1 " + status + " " + reason + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.length
-                + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
-        out.write(head.getBytes(StandardCharsets.ISO_8859_1));
-        out.write(body);
-        out.flush();
-    }
-
-    private static String queryParam(String query, String key) {
-        for (String pair : query.split("&")) {
-            int eq = pair.indexOf('=');
-            if (eq > 0 && pair.substring(0, eq).equals(key)) {
-                try {
-                    return java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
-                } catch (Exception e) {
-                    return "";
-                }
-            }
-        }
-        return "";
-    }
-
     /** Describes a shared content URI as a downloadable entry (name and size as the provider reports them). */
-    public static Entry describe(Context context, Uri uri, int index) {
-        String name = null;
-        long size = -1;
-        try (android.database.Cursor cursor = context.getContentResolver().query(uri,
-                new String[]{android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE}, null, null, null)) {
-            if (cursor != null && cursor.moveToFirst()) {
-                int n = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
-                int s = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE);
-                if (n >= 0 && !cursor.isNull(n)) name = cursor.getString(n);
-                if (s >= 0 && !cursor.isNull(s)) size = cursor.getLong(s);
-            }
-        } catch (Exception ignored) {
-        }
-        if (name == null || name.trim().isEmpty()) name = uri.getLastPathSegment();
-        if (name == null || name.trim().isEmpty()) name = "file";
-        return new Entry(Integer.toString(index), name, size, uri);
-    }
 }

@@ -1,5 +1,8 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+
 // Audio Relay host capture: records this device's system audio via MediaProjection,
 // AudioPlaybackCaptureConfiguration and AudioRecord, and hands PCM chunks to LinkAudioSinkServer
 // through the Listener interface.
@@ -32,7 +35,7 @@ public class LinkAudioCapture {
     private final MediaProjection projection;
     private final Listener listener;
     private AudioRecord audioRecord;
-    private Thread readThread;
+    private LinkExecutors.Loop readThread;
     private volatile boolean running = false;
 
     public LinkAudioCapture(Context context, MediaProjection projection, Listener listener) {
@@ -42,6 +45,12 @@ public class LinkAudioCapture {
     }
 
     public void start() {
+        // Playback capture needs RECORD_AUDIO on top of the MediaProjection consent; it may have been
+        // revoked in Settings since the UI asked for it.
+        if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            listener.onError("Microphone permission is not granted");
+            return;
+        }
         // Many apps tag playback as USAGE_UNKNOWN; without it their audio is silently excluded.
         AudioPlaybackCaptureConfiguration config = new AudioPlaybackCaptureConfiguration.Builder(projection)
                 .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
@@ -81,7 +90,7 @@ public class LinkAudioCapture {
         if (audioRecord.getState() != AudioRecord.STATE_INITIALIZED) {
             Log.w(TAG, "AudioRecord built but state=" + audioRecord.getState());
             listener.onError("Audio capture failed to initialize");
-            try { audioRecord.release(); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> audioRecord.release());
             audioRecord = null;
             return;
         }
@@ -108,7 +117,7 @@ public class LinkAudioCapture {
         int readChunkBytes = (SAMPLE_RATE * bytesPerFrame * READ_CHUNK_MS) / 1000;
 
         running = true;
-        readThread = new Thread(() -> {
+        readThread = LinkExecutors.startLoop("link-audiosink-capture", () -> {
             // Recommended priority for audio threads; reduces scheduling jitter.
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO);
             byte[] buf = new byte[readChunkBytes];
@@ -123,24 +132,19 @@ public class LinkAudioCapture {
                     break;
                 }
             }
-        }, "link-audiosink-capture");
-        readThread.start();
+        });
     }
 
     /** Stops capture. The MediaProjection is owned and stopped by LinkAudioSinkServer. */
     public void stop() {
         running = false;
         if (readThread != null) {
-            try { readThread.join(500); } catch (InterruptedException ignored) {}
+            try { readThread.join(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             readThread = null;
         }
         if (audioRecord != null) {
-            try {
-                audioRecord.stop();
-            } catch (Exception ignored) {}
-            try {
-                audioRecord.release();
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> audioRecord.stop());
+            LinkQuiet.bestEffort(() -> audioRecord.release());
             audioRecord = null;
         }
     }

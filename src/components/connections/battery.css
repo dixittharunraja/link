@@ -1,0 +1,19 @@
+/* The battery level shown on device rows and the device panel header. */
+.conn-battery {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.conn-battery-low {
+  color: var(--danger-text);
+}
+
+.conn-battery svg {
+  flex-shrink: 0;
+}

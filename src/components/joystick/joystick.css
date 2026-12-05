@@ -1,0 +1,653 @@
+/* Game controller overlay and tab. Classes are prefixed jo- so they cannot collide with index.css.
+ *
+ * Native <button>s and <input>s here used to be styled inline, which beats any selector. index.css styles
+ * every button in the light theme with a selector that carries two IDs (inside :not()), so a class cannot
+ * outrank it; the properties those inline styles set are marked !important to keep both themes as they were. */
+
+/* ----- Gamepad surface ----- */
+
+/* The ID outranks .landscape-overlay's padding, which the inline padding used to override. */
+#joystickSurface.jo-surface {
+  height: 100vw;
+  width: 100vh;
+  padding: 10px 20px;
+  background: var(--bg-color);
+  color: var(--text-color);
+}
+
+.jo-system-dock {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 10;
+}
+
+.jo-system {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.jo-system-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.jo-system-modes {
+  display: flex;
+  gap: 6px;
+}
+
+.jo-exit {
+  padding: 7px 14px;
+  background: var(--danger) !important;
+  color: white !important;
+  border: none !important;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.jo-mode-btn {
+  padding: 4px 10px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-color) !important;
+  background: var(--input-bg) !important;
+  color: var(--text-color) !important;
+}
+
+.jo-mode-btn.jo-mode-btn--done {
+  background: var(--accent-solid, #0077a8) !important;
+  color: var(--btn-primary-text) !important;
+}
+
+.jo-mode-btn--icon {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* ----- Built-in layouts (horizontal bands, see BuiltinLayout.tsx) ----- */
+
+.jo-band {
+  display: flex;
+  width: 100%;
+}
+
+.jo-band--driving-top {
+  gap: 6px;
+}
+
+.jo-band--classic-top {
+  align-items: center;
+  justify-content: space-between;
+}
+
+.jo-band--main {
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: min(90px, 10vh);
+}
+
+.jo-band--main.jo-band--driving {
+  gap: min(70px, 8vh);
+}
+
+.jo-row {
+  display: flex;
+  align-items: center;
+}
+
+.jo-gap-6 { gap: 6px; }
+.jo-gap-12 { gap: 12px; }
+.jo-gap-14 { gap: 14px; }
+
+.jo-column {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+/* ----- Custom layouts ----- */
+
+.jo-custom {
+  position: absolute;
+  inset: 0;
+}
+
+.jo-place {
+  position: absolute;
+  left: var(--jo-x);
+  top: var(--jo-y);
+  transform: translate(-50%, -50%);
+}
+
+.jo-place--editing {
+  touch-action: none;
+  outline: 2px dashed var(--accent-color);
+  outline-offset: 4px;
+  border-radius: 14px;
+}
+
+/* Dragging in edit mode must not also fire the control's game input. */
+.jo-place-inner {
+  pointer-events: none;
+}
+
+.jo-resize {
+  position: absolute;
+  right: -14px;
+  bottom: -14px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  background: var(--accent-color);
+  color: var(--btn-primary-text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  touch-action: none;
+  user-select: none;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
+}
+
+.jo-edit-hint {
+  position: absolute;
+  bottom: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 11px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+/* ----- Touch controls ----- */
+
+.jo-inert {
+  pointer-events: none;
+  user-select: none;
+}
+
+.jo-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--jo-w, auto);
+  height: var(--jo-h, auto);
+  background: var(--input-bg);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  color: var(--text-color);
+  opacity: 0.95;
+  transform: scale(1);
+  transition: transform 0.05s ease, background 0.05s ease;
+  font-size: var(--jo-fs, 13px);
+  font-weight: 700;
+  touch-action: none;
+  user-select: none;
+}
+
+.jo-btn--round {
+  border-radius: 50%;
+}
+
+.jo-btn--pressed {
+  background: var(--accent-color);
+  border-color: var(--accent-color);
+  color: var(--btn-primary-text, #fff);
+  opacity: 1;
+  transform: scale(0.94);
+}
+
+/* Face buttons keep their colour while pressed, so these come after .jo-btn--pressed. */
+.jo-btn.jo-face--green { color: #16a34a; }
+.jo-btn.jo-face--red { color: #dc2626; }
+.jo-btn.jo-face--blue { color: #2563eb; }
+.jo-btn.jo-face--yellow { color: #ca8a04; }
+.jo-btn.jo-face--pink { color: #db2777; }
+
+/* D-pad and face block: a 3x3 grid whose cell size scales with the control. */
+.jo-cross {
+  display: grid;
+  grid-template-columns: repeat(3, var(--jo-cell));
+  grid-template-rows: repeat(3, var(--jo-cell));
+  gap: 3px;
+}
+
+.jo-cell-up { grid-column: 2; grid-row: 1; }
+.jo-cell-left { grid-column: 1; grid-row: 2; }
+.jo-cell-right { grid-column: 3; grid-row: 2; }
+.jo-cell-down { grid-column: 2; grid-row: 3; }
+
+.jo-stick {
+  width: var(--jo-d);
+  height: var(--jo-d);
+  border-radius: 50%;
+  background: var(--input-bg);
+  border: 1px solid var(--border-color);
+  touch-action: none;
+  position: relative;
+  flex-shrink: 0;
+}
+
+.jo-stick--clicked {
+  border-color: var(--accent-color);
+}
+
+.jo-stick-nub {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--jo-nub);
+  height: var(--jo-nub);
+  border-radius: 50%;
+  background: var(--accent-color);
+  opacity: 0.85;
+  transform: translate(calc(-50% + var(--jo-nx, 0px)), calc(-50% + var(--jo-ny, 0px)));
+}
+
+.jo-stick-label {
+  position: absolute;
+  bottom: -18px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.jo-pedal {
+  width: var(--jo-w);
+  height: var(--jo-h);
+  border-radius: 12px;
+  touch-action: none;
+  background: var(--input-bg);
+  border: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+  position: relative;
+}
+
+.jo-pedal-label {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.jo-pedal-fill {
+  height: var(--jo-fill);
+  background: var(--accent-color);
+  opacity: 0.6;
+}
+
+.jo-wheel-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.jo-wheel {
+  width: var(--jo-d);
+  height: var(--jo-d);
+  border-radius: 50%;
+  background: var(--input-bg);
+  border: 6px solid var(--border-color);
+  touch-action: none;
+  position: relative;
+  transition: none;
+  transform: rotate(var(--jo-rot));
+}
+
+/* Springs back to centre on release; follows the thumb without lag while held. */
+.jo-wheel--free {
+  transition: transform 0.15s ease-out;
+}
+
+.jo-wheel-marker {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  width: 6px;
+  height: 30%;
+  background: var(--accent-color);
+  border-radius: 3px;
+  transform: translateX(-50%);
+}
+
+.jo-wheel-spoke {
+  position: absolute;
+  top: 50%;
+  width: 26%;
+  height: 6px;
+  background: var(--text-muted);
+  border-radius: 3px;
+  transform: translateY(-50%);
+}
+
+.jo-wheel-spoke--left { left: 10px; }
+.jo-wheel-spoke--right { right: 10px; }
+
+.jo-wheel-label {
+  margin-top: 6px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+/* ----- Settings sheet ----- */
+
+.jo-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  background: rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.jo-sheet {
+  width: 100%;
+  max-width: 440px;
+  max-height: 100%;
+  overflow-y: auto;
+  background: var(--modal-bg, #1a1a1a);
+  border: 1px solid var(--border-color);
+  border-radius: 18px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.jo-spread {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.jo-sheet-title {
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--text-color);
+  margin: 0;
+}
+
+.jo-section-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.jo-section-title--spaced,
+.jo-spread--spaced {
+  margin-bottom: 6px;
+}
+
+.jo-stack {
+  display: flex;
+  flex-direction: column;
+}
+
+.jo-stack--6 { gap: 6px; }
+.jo-stack--8 { gap: 8px; }
+.jo-stack--10 { gap: 10px; }
+
+.jo-inline {
+  display: flex;
+  gap: 6px;
+}
+
+.jo-inline--tight {
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.jo-setting-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.jo-setting-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  width: 64px;
+}
+
+.jo-setting-label--fixed {
+  flex-shrink: 0;
+}
+
+.jo-range {
+  flex: 1;
+  accent-color: var(--accent-color);
+}
+
+.jo-range-value {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  width: 26px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.jo-help {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.jo-small-btn {
+  padding: 4px 9px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-color) !important;
+  background: var(--input-bg) !important;
+  color: var(--text-color) !important;
+}
+
+.jo-small-btn--close {
+  padding: 5px 10px;
+}
+
+.jo-small-btn--start {
+  align-self: flex-start;
+}
+
+.jo-small-btn.jo-toggle {
+  color: var(--text-muted) !important;
+}
+
+.jo-small-btn.jo-toggle--on {
+  background: var(--accent-solid, #0077a8) !important;
+  color: var(--btn-primary-text, #fff) !important;
+  border: 1px solid var(--accent-color) !important;
+}
+
+.jo-small-btn.jo-small-btn--danger {
+  color: var(--danger-text) !important;
+  border-color: rgba(239, 68, 68, 0.3) !important;
+}
+
+.jo-small-btn.jo-small-btn--confirm {
+  background: var(--danger) !important;
+  color: #fff !important;
+  border-color: var(--danger) !important;
+}
+
+.jo-preset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--input-bg);
+  border: 1px solid var(--border-color);
+}
+
+.jo-preset-row--active {
+  background: color-mix(in srgb, var(--accent-solid) 15%, transparent);
+  border-color: var(--accent-color);
+}
+
+.jo-preset-name {
+  background: none !important;
+  border: none !important;
+  color: var(--text-color) !important;
+  font-size: 12.5px;
+  font-weight: 600;
+  flex: 1;
+  text-align: left;
+  padding: 0;
+}
+
+.jo-preset-confirm {
+  flex: 1;
+  font-size: 12px;
+  color: var(--danger-text);
+  font-weight: 600;
+}
+
+.jo-rename {
+  flex: 1;
+  background: var(--input-bg) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-color);
+}
+
+/* index.css pads every text input more; this outranks it so the compact size wins. */
+input.jo-rename:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
+  border-radius: 5px;
+  font-size: 12.5px;
+  padding: 3px 6px;
+}
+
+/* ----- Joystick tab ----- */
+
+.jo-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 8px 0;
+}
+
+.jo-driver-alert {
+  background: rgba(224, 92, 92, 0.1);
+  border: 1px solid rgba(224, 92, 92, 0.3);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.jo-driver-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--danger-text);
+  font-size: 13px;
+}
+
+.jo-no-shrink {
+  flex-shrink: 0;
+}
+
+.jo-driver-body {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.jo-driver-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.jo-driver-btn {
+  padding: 6px 12px;
+  font-size: 11.5px;
+}
+
+.jo-driver-btn--primary {
+  background: var(--accent-solid, #007acc) !important;
+  color: var(--btn-primary-text) !important;
+  border: none !important;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.jo-host {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+}
+
+.jo-divider {
+  height: 1px;
+  background: var(--border-color);
+  width: 100%;
+  margin: 2px 0;
+}
+
+.jo-roster {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+.jo-roster-title {
+  font-weight: 600;
+  color: var(--text-color);
+  font-size: 13px;
+}
+
+.jo-roster-empty {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 16px 0;
+}
+
+.jo-pad-icon {
+  transform: scale(0.95);
+}
+
+.jo-join {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.jo-join-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.jo-error {
+  color: var(--danger-text);
+  font-size: 12.5px;
+}

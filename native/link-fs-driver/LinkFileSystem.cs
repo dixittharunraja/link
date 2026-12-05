@@ -43,11 +43,26 @@ public sealed class LinkFileSystem : FileSystemBase
 
     private sealed record DirListing(FsEntry[] Entries, Dictionary<string, FsEntry> ByName, DateTime Expiry);
 
-    public LinkFileSystem(ApiClient api, FsRoot[] roots, long cacheSizeBytes)
+    public LinkFileSystem(ApiClient api, FsRoot[] roots, long cacheSizeBytes, System.Security.AccessControl.RawSecurityDescriptor security)
     {
         _api   = api;
         _roots = roots;
         _cache = new ReadCache(cacheSizeBytes);
+        _security = new byte[security.BinaryLength];
+        security.GetBinaryForm(_security, 0);
+    }
+
+    // Every file and folder reports this descriptor, so Windows checks access against it.
+    private readonly byte[] _security;
+
+    /// <summary>The same descriptor, for the mount itself (FileSystemHost.MountEx).</summary>
+    public byte[] SecurityDescriptor => _security;
+
+    /// <summary>Owner and full access: the user running the driver; also SYSTEM and administrators. Nobody else.</summary>
+    public static System.Security.AccessControl.RawSecurityDescriptor OwnerOnlySecurity()
+    {
+        string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value;
+        return new System.Security.AccessControl.RawSecurityDescriptor($"O:{sid}G:{sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
     }
 
     // -----------------------------------------------------------------------
@@ -75,6 +90,8 @@ public sealed class LinkFileSystem : FileSystemBase
         ref byte[] securityDescriptor)
     {
         fileAttributes = 0;
+        // WinFsp passes null when it does not want the descriptor.
+        if (securityDescriptor != null) securityDescriptor = _security;
 
         if (IsVirtualRoot(fileName))
         {

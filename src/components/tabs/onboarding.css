@@ -1,0 +1,34 @@
+/* First-run wizard. Classes are prefixed tab-onb-; these values used to be inline styles. */
+.modal-content.tab-onb-dialog {
+  width: 480px;
+  max-width: calc(100vw - 24px);
+  padding: clamp(20px, 6vw, 36px);
+}
+
+.tab-onb-title {
+  margin-bottom: 16px;
+  font-weight: 700;
+  font-size: 19px;
+  font-family: var(--font-display);
+}
+
+.tab-onb-steps {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 24px;
+}
+
+.tab-onb-text {
+  font-size: 14px;
+  color: var(--text-muted);
+  line-height: 1.6;
+  min-height: 90px;
+  margin-bottom: 28px;
+}
+
+.tab-onb-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}

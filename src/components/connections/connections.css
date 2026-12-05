@@ -1,0 +1,423 @@
+/* The Connections (Devices) page. Rules are scoped under #tab-devices so they outrank the generic button and
+   .card rules in index.css, as the inline styles they replace did. */
+
+/* Paired devices: one rounded card per device, as in the Screentime app. */
+#tab-devices .conn-peers {
+  margin-bottom: 14px;
+}
+
+#tab-devices #peers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#tab-devices .conn-peer-row {
+  position: relative;
+  cursor: pointer;
+  margin: 0;
+  padding: 14px 16px 14px 14px;
+  gap: 12px;
+  background: var(--card-bg);
+  border-radius: var(--radius-card);
+}
+
+#tab-devices .conn-peer-row:hover {
+  background: var(--surface-hover);
+}
+
+/* The row's one real button: plain content to look at, the row is its surface. */
+#tab-devices .conn-peer-info {
+  gap: 14px;
+  min-width: 0;
+}
+
+#tab-devices .conn-peer-open {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+
+#tab-devices .conn-peer-open:hover {
+  background: transparent;
+}
+
+/* Clicks anywhere on the row land on it; the ring of keyboard focus is drawn around the whole row. */
+#tab-devices .conn-peer-open::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-card);
+}
+
+#tab-devices .conn-peer-open:focus-visible {
+  outline: none;
+}
+
+#tab-devices .conn-peer-row:has(.conn-peer-open:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* The device icon in a tinted tile: blue while connected, grey while offline. */
+#tab-devices .conn-peer-tile {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  background: var(--accent-soft);
+  color: var(--accent-color);
+}
+
+#tab-devices .conn-peer-offline .conn-peer-tile {
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+#tab-devices .conn-peer-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+#tab-devices .conn-peer-name {
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  min-width: 0;
+}
+
+#tab-devices .conn-peer-address {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+#tab-devices .conn-peer-remote {
+  color: var(--accent-color);
+}
+
+#tab-devices .conn-peer-status {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+/* Offline is a state, not an error: a grey dot rather than a red one. */
+#tab-devices .conn-peer-status.status-inactive {
+  background: var(--text-muted);
+  opacity: 0.6;
+}
+
+#tab-devices .conn-peer-actions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Permissions and Remove: round icon buttons; each keeps its name as aria-label and title. */
+#tab-devices .conn-perm-btn,
+#tab-devices .conn-remove-btn {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: none;
+  background: transparent !important;
+  color: var(--text-muted) !important;
+  cursor: pointer;
+}
+
+#tab-devices .conn-perm-btn:hover,
+#tab-devices .conn-perm-btn:focus-visible {
+  background: var(--surface-muted) !important;
+  color: var(--text-color) !important;
+}
+
+#tab-devices .conn-remove-btn:hover,
+#tab-devices .conn-remove-btn:focus-visible {
+  background: var(--surface-muted) !important;
+  color: var(--danger-text) !important;
+}
+
+#tab-devices .conn-peer-chevron {
+  color: var(--text-muted);
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+/* Under the list, side by side across the full width: Add device as a dashed "add" pill, Exit pool as a
+   quiet one. */
+#tab-devices .conn-toolbar {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  margin: 0 0 10px 0;
+}
+
+#tab-devices .conn-toolbar-btn {
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#tab-devices .conn-add-toggle {
+  flex: 1;
+  height: 48px;
+  padding: 0 22px;
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--border-color);
+  background: transparent;
+  color: var(--text-muted);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+#tab-devices .conn-add-toggle:hover {
+  background: var(--card-bg);
+  color: var(--text-color);
+}
+
+#tab-devices .conn-exit-btn {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 48px;
+  padding: 0 16px;
+  border: 1px dashed var(--border-color) !important;
+  border-radius: var(--radius-control);
+  background: transparent !important;
+  color: var(--danger-text) !important;
+  font-size: 13px;
+}
+
+#tab-devices .conn-exit-btn:hover {
+  background: var(--surface-muted) !important;
+}
+
+/* A phone has little width: the address line may wrap under the name, the actions stay on the right. */
+@media (max-width: 768px) {
+  #tab-devices .conn-peer-row {
+    padding: 12px;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    align-items: center !important;
+  }
+  #tab-devices .conn-peer-chevron {
+    display: none;
+  }
+}
+
+/* Add device dialog: the code first and large, then nearby devices, then the rarer ways in. */
+#tab-devices .conn-add-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+#tab-devices .conn-add-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+#tab-devices .conn-add-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-color);
+  margin: 0;
+}
+
+/* The code on the left, the other ways in on the right; one column when the screen is narrow. */
+#tab-devices .conn-add-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+#tab-devices .conn-add-column {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  #tab-devices .conn-add-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+  }
+}
+
+
+#tab-devices .conn-subtitle {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+  color: var(--text-color);
+}
+
+#tab-devices .conn-add-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#tab-devices .conn-connect-btn {
+  padding: 8px 16px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+#tab-devices .conn-visibility {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+#tab-devices .conn-visibility-text {
+  margin-right: 12px;
+}
+
+#tab-devices .conn-visibility-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#tab-devices .conn-visibility-switch {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+#tab-devices .conn-muted-small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* This device's pairing code */
+#tab-devices .conn-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+/* A white quiet zone in both themes, so scanners read the code. */
+#tab-devices .conn-qr-frame {
+  background: #fff;
+  padding: 10px;
+  border-radius: 14px;
+  display: inline-block;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+}
+
+/* Large enough to read from arm's length and on a modest camera. */
+#tab-devices .conn-qr-image {
+  width: min(220px, 60vw);
+  height: min(220px, 60vw);
+  display: block;
+}
+
+#tab-devices .conn-qr-pending {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+#tab-devices .conn-qr-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 10px;
+  text-align: center;
+  max-width: 240px;
+}
+
+/* Nearby devices */
+#tab-devices .conn-nearby-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* Room for several devices before it scrolls; the dialog itself scrolls on a short screen. */
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+/* An open, empty area rather than a line of small print, so the list reads as waiting for devices. */
+#tab-devices .conn-nearby-empty {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+  padding: 22px 18px;
+  min-height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  border-radius: var(--radius-field, 16px);
+  background: var(--surface-muted);
+}
+
+#tab-devices .conn-nearby-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-field, 16px);
+  background: var(--surface-muted);
+}
+
+#tab-devices .conn-nearby-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+#tab-devices .conn-nearby-icon {
+  color: var(--accent-color);
+  display: flex;
+  flex-shrink: 0;
+}
+
+#tab-devices .conn-min0 {
+  min-width: 0;
+}
+
+#tab-devices .conn-nearby-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#tab-devices .conn-nearby-pair {
+  padding: 4px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}

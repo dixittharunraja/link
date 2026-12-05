@@ -1,5 +1,10 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.net.LinkPoolMerge;
+import in.rodix.link.net.LinkSweepSchedule;
+
 import app.tauri.plugin.JSArray;
 import app.tauri.plugin.JSObject;
 
@@ -7,13 +12,14 @@ import app.tauri.plugin.JSObject;
 // requesting pairing with a discovered or typed device, redialing paired devices with backoff, the
 // subnet scan and network-change handling, and this device's own addresses.
 final class LinkConnections extends LinkFeature {
-    LinkConnections(LinkPlugin plugin) {
-        super(plugin);
+    LinkConnections(LinkCore core) {
+        super(core);
     }
 
     // An orphaned watcher keeps discovering and dialing peers through a stale deviceManager,
     // creating duplicate connections in a loop.
-    static LinkDiscovery.Watcher sDiscoveryWatcher;
+    @android.annotation.SuppressLint("StaticFieldLeak") // holds only the application context (constructor)
+    static volatile LinkDiscovery.Watcher sDiscoveryWatcher;
     static final java.util.Map<String, JSObject> sDiscoveredPeers = new java.util.concurrent.ConcurrentHashMap<>();
     // Lets requestPairing() wait for a discovered peer's identity handshake after connecting to
     // it (mirrors desktop's connect-then-wait in request_pairing() in core/transport.rs).
@@ -25,18 +31,6 @@ final class LinkConnections extends LinkFeature {
     }
 
     LinkDiscovery.Watcher discoveryWatcher;
-
-    @Override
-    void stopPreviousInstance() {
-        if (sDiscoveryWatcher != null) {
-            try {
-                sDiscoveryWatcher.stop();
-            } catch (Exception e) {
-                android.util.Log.e(TAG, "Error stopping previous DiscoveryWatcher", e);
-            }
-            sDiscoveryWatcher = null;
-        }
-    }
 
     final android.os.Handler trustedReconnectHandler = new android.os.Handler(android.os.Looper.getMainLooper());
     Runnable trustedReconnectRunnable;
@@ -72,14 +66,16 @@ final class LinkConnections extends LinkFeature {
         String myFingerprint = "";
         try {
             myFingerprint = LinkTls.fingerprint(tls.certificate);
-        } catch (Exception ignored) {}
-        discoveryWatcher = new LinkDiscovery.Watcher(getContext(), plugin.myIdentity, myFingerprint, (ip, peer) -> {
+        } catch (Exception ignored) {
+            // No fingerprint yet: discovery still runs, it just cannot advertise one.
+        }
+        discoveryWatcher = new LinkDiscovery.Watcher(getContext(), core.myIdentity, myFingerprint, (ip, peer) -> {
             if (LinkBlocklist.isBlocked(getContext(), peer.deviceId) || LinkBlocklist.isBlocked(getContext(), ip)) {
                 return;
             }
 
             // The device manager's store, not a fresh one per datagram (each would re-read the file).
-            LinkTrustStore discoveryStore = plugin.deviceManager != null ? plugin.deviceManager.getTrustStore() : LinkTrustStore.getInstance(getContext());
+            LinkTrustStore discoveryStore = core.deviceManager != null ? core.deviceManager.getTrustStore() : LinkTrustStore.getInstance(getContext());
             boolean isPaired = discoveryStore.isPaired(peer.deviceId);
 
             // An unpaired device with visibility off is hidden entirely.
@@ -107,7 +103,7 @@ final class LinkConnections extends LinkFeature {
             info.put("deviceType", peer.deviceType != null ? peer.deviceType : "desktop");
             info.put("ipAddress", ip);
             info.put("trusted", isPaired);
-            info.put("connected", plugin.deviceManager.hasPeer(peer.deviceId));
+            info.put("connected", core.deviceManager.hasPeer(peer.deviceId));
             sDiscoveredPeers.put(peer.deviceId, info);
             notifyListeners("deviceDiscovered", info);
 
@@ -115,35 +111,35 @@ final class LinkConnections extends LinkFeature {
                 return; // only paired devices are auto-connected
             }
 
-            String currentIp = plugin.deviceManager != null ? plugin.deviceManager.remoteAddressOf(peer.deviceId) : null;
+            String currentIp = core.deviceManager != null ? core.deviceManager.remoteAddressOf(peer.deviceId) : null;
             // A multi-homed PC may broadcast from any adapter, so a new source address alone
             // does not mean the connection is stale. Only a connection gone quiet is replaced;
             // otherwise it would drop and redial on every broadcast.
-            if (currentIp != null && !currentIp.equals(ip) && plugin.deviceManager.isPeerStale(peer.deviceId, LinkTransport.STALE_AFTER_MS)) {
+            if (currentIp != null && !currentIp.equals(ip) && core.deviceManager.isPeerStale(peer.deviceId, LinkTransport.STALE_AFTER_MS)) {
                 android.util.Log.i(TAG, "[Link] Closing stale connection to peer " + peer.deviceId.substring(0, Math.min(8, peer.deviceId.length())) + " at old IP " + currentIp);
-                if (plugin.deviceManager != null) {
-                    plugin.deviceManager.closeConnection(peer.deviceId);
+                if (core.deviceManager != null) {
+                    core.deviceManager.closeConnection(peer.deviceId);
                 }
             }
             discoveryStore.updateLastKnownIp(peer.deviceId, ip);
 
-            if (plugin.deviceManager != null && isPaired) {
-                if (plugin.deviceManager.upgradePeerIfTrusted(peer.deviceId)) {
+            if (core.deviceManager != null && isPaired) {
+                if (core.deviceManager.upgradePeerIfTrusted(peer.deviceId)) {
                     return;
                 }
                 // Heard on the LAN while connected through Tailscale: we are home. Dial the LAN
                 // address and leave the remote link up; the duplicate rule drops it once the LAN one is in.
-                boolean upgradeFromRemote = plugin.deviceManager.hasTrustedPeer(peer.deviceId) && isRemoteLink(peer.deviceId)
-                        && !LinkTailscale.isTailscaleAddr(ip);
-                if ((!plugin.deviceManager.hasTrustedPeer(peer.deviceId) || upgradeFromRemote) && canAttemptConnect(peer.deviceId)
+                boolean upgradeFromRemote = core.deviceManager.hasTrustedPeer(peer.deviceId) && isRemoteLink(peer.deviceId)
+                        && !LinkTailscale.isRemoteAddr(ip);
+                if ((!core.deviceManager.hasTrustedPeer(peer.deviceId) || upgradeFromRemote) && canAttemptConnect(peer.deviceId)
                         && connectingDeviceIds.add(peer.deviceId)) {
-                    if (!upgradeFromRemote && plugin.deviceManager.hasPeer(peer.deviceId)) {
-                        plugin.deviceManager.closeConnection(peer.deviceId);
+                    if (!upgradeFromRemote && core.deviceManager.hasPeer(peer.deviceId)) {
+                        core.deviceManager.closeConnection(peer.deviceId);
                     }
                     android.util.Log.i(TAG, "Discovered trusted peer " + peer.deviceName + " at " + ip + ". Connecting...");
-                    new Thread(() -> {
+                    LinkExecutors.run(() -> {
                         try {
-                            plugin.deviceManager.connectTo(ip, LinkTransport.LINK_PORT);
+                            core.deviceManager.connectTo(ip, LinkTransport.LINK_PORT, peer.deviceId);
                             clearConnectBackoff(peer.deviceId);
                         } catch (Exception e) {
                             android.util.Log.e(TAG, "Failed connecting to discovered peer " + ip, e);
@@ -151,7 +147,7 @@ final class LinkConnections extends LinkFeature {
                         } finally {
                             connectingDeviceIds.remove(peer.deviceId);
                         }
-                    }, "link-connect-discovered").start();
+                    });
                 }
             }
         }, expiredDeviceId -> {
@@ -160,27 +156,27 @@ final class LinkConnections extends LinkFeature {
             data.put("deviceId", expiredDeviceId);
             notifyListeners("deviceExpired", data);
 
-            if (plugin.deviceManager != null) {
-                for (LinkDeviceManager.ConnectedPeerInfo info : plugin.deviceManager.connectedPeers()) {
+            if (core.deviceManager != null) {
+                for (LinkDeviceManager.ConnectedPeerInfo info : core.deviceManager.connectedPeers()) {
                     if (info.identity.deviceId.equals(expiredDeviceId) && !info.trusted) {
                         android.util.Log.i(TAG, "Closing stale connection to undiscoverable peer " + expiredDeviceId.substring(0, Math.min(8, expiredDeviceId.length())));
-                        plugin.deviceManager.closeConnection(expiredDeviceId);
+                        core.deviceManager.closeConnection(expiredDeviceId);
                         break;
                     }
                 }
             }
         });
-        plugin.settings = new LinkSettings(getContext());
-        plugin.settings.load();
-        discoveryWatcher.start(plugin.settings.discoveryVisibility);
+        core.settings = new LinkSettings(getContext());
+        core.settings.load();
+        discoveryWatcher.start(core.settings.discoveryVisibility);
         // Pair requests are judged by Device Visibility: a hidden device takes only a QR code's token.
-        plugin.deviceManager.setVisibilitySupplier(() -> plugin.settings != null && plugin.settings.discoveryVisibility);
+        core.deviceManager.setVisibilitySupplier(() -> core.settings != null && core.settings.discoveryVisibility);
         sDiscoveryWatcher = discoveryWatcher;
 
         trustedReconnectRunnable = new Runnable() {
             @Override
             public void run() {
-                attemptTrustedReconnects();
+                attemptTrustedReconnectsAsync();
             }
         };
         trustedReconnectHandler.removeCallbacksAndMessages(null);
@@ -194,25 +190,27 @@ final class LinkConnections extends LinkFeature {
     // phone redialled only on hearing an announcement, a network change or the app reopening, so a device
     // whose announcements never arrive (a hidden PC, a hotspot or router that drops broadcasts) was lost
     // until something else happened. The per-device backoff (canAttemptConnect) still applies.
-    private static final long REDIAL_EVERY_MS = 10_000;
+    static final long REDIAL_EVERY_MS = 10_000;
     private long lastRedialMs;
     private volatile boolean anyPairedMissing;
 
     /** Called from the app heartbeat: redials paired devices that are not connected, at most every REDIAL_EVERY_MS. */
-    void redialMissingIfDue() {
-        if (!anyPairedMissing) return;
+    /** Returns whether a paired device is missing, so the caller comes back within REDIAL_EVERY_MS. */
+    boolean redialMissingIfDue() {
+        if (!anyPairedMissing) return false;
         long now = android.os.SystemClock.elapsedRealtime();
-        if (now - lastRedialMs < REDIAL_EVERY_MS) return;
+        if (now - lastRedialMs < REDIAL_EVERY_MS) return true;
         lastRedialMs = now;
         attemptTrustedReconnectsAsync();
+        return true;
     }
 
     // Announce quickly only while a paired device is missing (or nothing is paired yet); see LinkDiscovery.
     void updateDiscoveryPace() {
         LinkDiscovery.Watcher watcher = discoveryWatcher != null ? discoveryWatcher : sDiscoveryWatcher;
-        if (watcher == null || plugin.deviceManager == null) return;
-        java.util.Collection<LinkTrustStore.TrustedDevice> trusted = plugin.deviceManager.getTrustStore().list();
-        java.util.List<String> connected = plugin.deviceManager.trustedConnectedDeviceIds();
+        if (watcher == null || core.deviceManager == null) return;
+        java.util.Collection<LinkTrustStore.TrustedDevice> trusted = core.deviceManager.getTrustStore().list();
+        java.util.List<String> connected = core.deviceManager.trustedConnectedDeviceIds();
         boolean allConnected = !trusted.isEmpty();
         boolean missing = false;
         for (LinkTrustStore.TrustedDevice device : trusted) {
@@ -226,53 +224,6 @@ final class LinkConnections extends LinkFeature {
         }
         anyPairedMissing = missing;
         watcher.setFastMode(!allConnected);
-    }
-
-    // AOSP's default Wi-Fi hotspot subnet. Preferred so that a PC joined to this phone's hotspot
-    // is not given the phone's address on another Wi-Fi network, which it cannot reach.
-    private static final String ANDROID_HOTSPOT_SUBNET_PREFIX = "192.168.43.";
-
-    /** Lower = prioritized as primary display / default bind.
-     *  Tier 0: Physical Wi-Fi / WLAN adapters
-     *  Tier 1: Hotspot / Tethering subnets
-     *  Tier 2: Other LAN interfaces */
-    private static int localIpPriority(String address, String ifaceNameLower) {
-        if (ifaceNameLower.contains("wlan") || ifaceNameLower.contains("wifi") || ifaceNameLower.contains("eth")) return 0;
-        if (address.startsWith(ANDROID_HOTSPOT_SUBNET_PREFIX)) return 1;
-        return 2;
-    }
-
-    java.util.List<String> getAllLocalIpAddresses() {
-        java.util.List<String> ips = new java.util.ArrayList<>();
-        try {
-            java.util.List<java.net.NetworkInterface> interfaces = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces());
-            for (java.net.NetworkInterface intf : interfaces) {
-                if (intf.isLoopback() || !intf.isUp()) continue;
-                String lowerName = intf.getName() == null ? "" : intf.getName().toLowerCase();
-                for (java.net.InetAddress addr : java.util.Collections.list(intf.getInetAddresses())) {
-                    if (addr.isLoopbackAddress() || !(addr instanceof java.net.Inet4Address)) continue;
-                    String ip = addr.getHostAddress();
-                    if (ip != null && !ip.isEmpty() && !ips.contains(ip)) {
-                        if (localIpPriority(ip, lowerName) <= 1) {
-                            ips.add(0, ip); // high-priority wifi/hotspot first
-                        } else {
-                            ips.add(ip);
-                        }
-                    }
-                }
-            }
-        } catch (Exception ex) {
-            android.util.Log.e(TAG, "Error getting all IP addresses", ex);
-        }
-        if (ips.isEmpty()) {
-            ips.add("127.0.0.1");
-        }
-        return ips;
-    }
-
-    private String getLocalIpAddress() {
-        java.util.List<String> all = getAllLocalIpAddresses();
-        return all.isEmpty() ? "127.0.0.1" : all.get(0);
     }
 
     @LinkMethod
@@ -291,7 +242,7 @@ final class LinkConnections extends LinkFeature {
 
     /** Whether a connected peer is reached through Tailscale rather than the LAN. */
     private boolean isRemoteLink(String deviceId) {
-        return plugin.deviceManager != null && LinkTailscale.isTailscaleAddr(plugin.deviceManager.remoteAddressOf(deviceId));
+        return core.deviceManager != null && LinkTailscale.isRemoteAddr(core.deviceManager.remoteAddressOf(deviceId));
     }
 
     @LinkMethod
@@ -316,234 +267,51 @@ final class LinkConnections extends LinkFeature {
                     }
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // Interfaces unreadable: skip the self-connect guard; the handshake refuses our own id anyway.
+        }
 
         try {
-            plugin.deviceManager.connectTo(host, port);
+            core.deviceManager.connectTo(host, port);
             call.resolve();
         } catch (Exception e) {
             call.reject("Connect failed: " + e.getMessage());
         }
     }
 
-    @LinkMethod
-    public void requestPairing(LinkCall call) {
-        String deviceId = call.getString("deviceId");
-        String pin = plugin.deviceManager.requestPairing(deviceId);
-        if (pin != null) {
-            JSObject ret = new JSObject();
-            ret.put("verificationKey", pin);
-            call.resolve(ret);
-            return;
-        }
-
-        // No connection yet: discovered but unpaired devices are not auto-connected, so there is
-        // nothing to compute a PIN against. Connect to the discovered IP and wait for the identity
-        // handshake, since connectTo() returns after TLS but before identity packets arrive.
-        JSObject discovered = sDiscoveredPeers.get(deviceId);
-        String ip = discovered != null ? discovered.getString("ipAddress") : null;
-        if (ip == null) {
-            JSObject ret = new JSObject();
-            ret.put("verificationKey", (Object) null);
-            call.resolve(ret);
-            return;
-        }
-
-        // @LinkMethod calls run on callExecutor, off the main thread, so blocking here is fine.
-        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-        sPendingConnectWaits.put(deviceId, latch);
-        boolean connected = false;
-        try {
-            plugin.deviceManager.connectTo(ip, LinkTransport.LINK_PORT);
-            connected = latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (Exception e) {
-            android.util.Log.e(TAG, "Failed to connect before pairing", e);
-            sPendingConnectWaits.remove(deviceId);
-        }
-
-        JSObject ret = new JSObject();
-        ret.put("verificationKey", connected ? plugin.deviceManager.requestPairing(deviceId) : null);
-        call.resolve(ret);
-    }
-
-    /**
-     * A scanned QR names the device's key. Whoever answered must hold it, or something sits between this
-     * phone and the device. True when there was no QR to check, or the key matches.
-     */
-    private boolean matchesScannedFingerprint(String deviceId, String scannedFingerprint) {
-        if (scannedFingerprint == null || scannedFingerprint.isEmpty()) return true;
-        String actual = plugin.deviceManager.connectedFingerprintOf(deviceId);
-        return actual != null && actual.equalsIgnoreCase(scannedFingerprint);
-    }
-
-    @LinkMethod
-    public void requestPairingByIp(LinkCall call) {
-        String ipListStr = call.getString("ip");
-        final String scannedFingerprint = call.getString("fingerprint");
-        final String scannedToken = call.getString("token");
-        final boolean fromQr = scannedFingerprint != null && !scannedFingerprint.isEmpty()
-                && scannedToken != null && !scannedToken.isEmpty();
-        if (ipListStr == null) {
-            JSObject ret = new JSObject();
-            ret.put("pin", (Object) null);
-            call.resolve(ret);
-            return;
-        }
-
-        String[] ips = ipListStr.split(",");
-        for (int i = 0; i < ips.length; i++) {
-            ips[i] = ips[i].trim();
-        }
-
-        // Reuse an existing connection first. With a QR the device is known by its key: it may already be
-        // connected over another network (several LANs, USB tethering, a network that just changed), and a new
-        // connection to it would be closed as a duplicate and never resolve the wait below.
-        String byKey = fromQr ? plugin.deviceManager.deviceIdForFingerprint(scannedFingerprint) : null;
-        if (byKey != null) {
-            JSObject ret = new JSObject();
-            ret.put("pin", plugin.deviceManager.requestPairing(byKey, scannedToken));
-            ret.put("deviceId", byKey);
-            ret.put("verified", true);
-            call.resolve(ret);
-            return;
-        }
-        for (String singleIp : ips) {
-            String existingDeviceId = plugin.deviceManager.anyDeviceIdForAddress(singleIp);
-            if (existingDeviceId != null) {
-                if (fromQr && !matchesScannedFingerprint(existingDeviceId, scannedFingerprint)) {
-                    call.reject("That is not the device in the QR code. Pairing stopped.");
-                    return;
-                }
-                JSObject ret = new JSObject();
-                ret.put("pin", plugin.deviceManager.requestPairing(existingDeviceId, fromQr ? scannedToken : null));
-                ret.put("deviceId", existingDeviceId);
-                ret.put("verified", fromQr);
-                call.resolve(ret);
-                return;
-            }
-        }
-
-        final PendingIpWait ipWait = new PendingIpWait();
-        for (String singleIp : ips) {
-            sPendingIpConnectWaits.put(singleIp, ipWait);
-        }
-
-        boolean connected = false;
-        try {
-            for (final String singleIp : ips) {
-                new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            plugin.deviceManager.connectTo(singleIp, LinkTransport.LINK_PORT);
-                        } catch (Exception e) {
-                            android.util.Log.e(TAG, "Failed to connect to " + singleIp + " before pairing", e);
-                            sPendingIpConnectWaits.remove(singleIp);
-                        }
-                    }
-                }).start();
-            }
-            connected = ipWait.latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (Exception e) {
-            android.util.Log.e(TAG, "Failed to connect before pairing by IP list", e);
-        } finally {
-            for (String singleIp : ips) {
-                sPendingIpConnectWaits.remove(singleIp);
-            }
-        }
-
-        String resolved = connected ? ipWait.resolvedDeviceId : null;
-        // The device may have come in on a connection of its own meanwhile (it dials paired and pairing
-        // devices too); that one counts if it holds the key in the QR.
-        if (resolved == null && fromQr) resolved = plugin.deviceManager.deviceIdForFingerprint(scannedFingerprint);
-        if (resolved == null) {
-            call.reject("No answer from " + ipListStr + ". Check that both devices are on the same network, then show the QR code again.");
-            return;
-        }
-        if (fromQr && !matchesScannedFingerprint(resolved, scannedFingerprint)) {
-            call.reject("That is not the device in the QR code. Pairing stopped.");
-            return;
-        }
-        JSObject ret = new JSObject();
-        ret.put("pin", plugin.deviceManager.requestPairing(resolved, fromQr ? scannedToken : null));
-        ret.put("deviceId", resolved);
-        ret.put("verified", fromQr);
-        call.resolve(ret);
-    }
-
-    private java.util.List<String> getMyLocalIps() {
-        java.util.List<String> ips = new java.util.ArrayList<>();
-        try {
-            java.util.List<java.net.NetworkInterface> interfaces = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces());
-            for (java.net.NetworkInterface intf : interfaces) {
-                if (intf.isLoopback() || !intf.isUp()) continue;
-                for (java.net.InterfaceAddress addr : intf.getInterfaceAddresses()) {
-                    java.net.InetAddress ip = addr.getAddress();
-                    if (ip instanceof java.net.Inet4Address) {
-                        ips.add(ip.getHostAddress());
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        java.util.Collections.sort(ips);
-        return ips;
-    }
-
-    private java.util.List<String> getSubnetIPs() {
-        java.util.List<String> ips = new java.util.ArrayList<>();
-        try {
-            java.util.List<java.net.NetworkInterface> interfaces = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces());
-            for (java.net.NetworkInterface intf : interfaces) {
-                if (intf.isLoopback() || !intf.isUp()) continue;
-                for (java.net.InterfaceAddress addr : intf.getInterfaceAddresses()) {
-                    java.net.InetAddress ip = addr.getAddress();
-                    if (ip instanceof java.net.Inet4Address) {
-                        short prefixLen = addr.getNetworkPrefixLength();
-                        if (prefixLen == 24) { // /24 Class C subnet
-                            String ipStr = ip.getHostAddress();
-                            String[] parts = ipStr.split("\\.");
-                            if (parts.length == 4) {
-                                String prefix = parts[0] + "." + parts[1] + "." + parts[2];
-                                int myLastOctet = Integer.parseInt(parts[3]);
-                                for (int i = 1; i <= 254; i++) {
-                                    if (i != myLastOctet) {
-                                        ips.add(prefix + "." + i);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return ips;
-    }
-
     private void scanSubnet() {
         android.util.Log.i(TAG, "[Link] LAN change detected or startup: scanning local subnet...");
-        java.util.List<String> targets = getSubnetIPs();
+        java.util.List<String> targets = LinkLocalAddresses.subnetPeers();
         if (targets.isEmpty()) return;
 
-        java.util.concurrent.ExecutorService executor = java.util.concurrent.Executors.newFixedThreadPool(32);
+        // The shared sweep pool (16 threads, see LinkExecutors), not a fresh pool per sweep.
+        java.util.concurrent.ExecutorService executor = LinkExecutors.sweep();
         for (String ip : targets) {
-            executor.submit(() -> {
+            executor.execute(() -> {
                 try {
                     java.net.Socket socket = new java.net.Socket();
                     socket.connect(new java.net.InetSocketAddress(ip, LinkTransport.LINK_PORT), 1000);
                     socket.close();
-                    if (plugin.deviceManager != null && plugin.deviceManager.deviceIdForAddress(ip) != null) return;
+                    if (core.deviceManager != null && core.deviceManager.deviceIdForAddress(ip) != null) return;
                     android.util.Log.i(TAG, "[Link] Subnet scan found active listener at " + ip + ". Connecting...");
-                    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                        new Thread(() -> {
-                            try {
-                                plugin.deviceManager.connectTo(ip, LinkTransport.LINK_PORT);
-                            } catch (Exception ignored) {}
-                        }).start();
+                    LinkExecutors.run(() -> {
+                        try {
+                            core.deviceManager.connectTo(ip, LinkTransport.LINK_PORT);
+                        } catch (Exception e) {
+                            // Something answered on the Link port, so a failure here is worth knowing about.
+                            android.util.Log.w(TAG, "[Link] Subnet scan could not connect to " + ip, e);
+                        }
                     });
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                    // Nothing listening at this address: the usual answer for most of the subnet.
+                }
             });
         }
-        executor.shutdown();
+    }
+
+    private boolean screenOn() {
+        android.os.PowerManager pm = (android.os.PowerManager) getContext().getSystemService(android.content.Context.POWER_SERVICE);
+        return pm == null || pm.isInteractive();
     }
 
     // Static like sDiscoveryWatcher: it outlives the activity, and a reattach replaces it.
@@ -556,13 +324,15 @@ final class LinkConnections extends LinkFeature {
         android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getContext().getSystemService(android.content.Context.CONNECTIVITY_SERVICE);
         if (cm == null) return;
         if (sNetworkCallback != null) {
-            try { cm.unregisterNetworkCallback(sNetworkCallback); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> cm.unregisterNetworkCallback(sNetworkCallback));
             sNetworkCallback = null;
         }
         final android.net.ConnectivityManager.NetworkCallback callback = new android.net.ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(android.net.Network network) {
                 refreshConnections(false);
+                // The rendezvous connection and any tunnel ran over the old network.
+                if (core.internet != null) core.internet.restart();
             }
 
             @Override
@@ -586,7 +356,7 @@ final class LinkConnections extends LinkFeature {
         // callback above does not hear it come up. Paired devices are on exactly such networks, so Wi-Fi and
         // Ethernet are watched for themselves as well.
         if (sLanCallback != null) {
-            try { cm.unregisterNetworkCallback(sLanCallback); } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> cm.unregisterNetworkCallback(sLanCallback));
             sLanCallback = null;
         }
         final android.net.ConnectivityManager.NetworkCallback lanCallback = new android.net.ConnectivityManager.NetworkCallback() {
@@ -625,17 +395,17 @@ final class LinkConnections extends LinkFeature {
 
     void refreshConnections(boolean dropConnections) {
         trustedReconnectHandler.post(() -> {
-            if (plugin.deviceManager == null) return;
-            for (LinkTrustStore.TrustedDevice d : plugin.deviceManager.getTrustStore().list()) {
+            if (core.deviceManager == null) return;
+            for (LinkTrustStore.TrustedDevice d : core.deviceManager.getTrustStore().list()) {
                 clearConnectBackoff(d.deviceId);
-                if (dropConnections && plugin.deviceManager.hasPeer(d.deviceId) && !stillReachable(d.deviceId)) {
-                    plugin.deviceManager.closeConnection(d.deviceId);
+                if (dropConnections && core.deviceManager.hasPeer(d.deviceId) && !stillReachable(d.deviceId)) {
+                    core.deviceManager.closeConnection(d.deviceId);
                 }
             }
             if (discoveryWatcher != null) discoveryWatcher.networkChanged();
             // The UI shows this device's addresses (in the pairing and tool QR codes) and reads them again.
             notifyListeners("localAddressesChanged", new JSObject());
-            attemptTrustedReconnects();
+            attemptTrustedReconnectsAsync();
             scheduleSettleRetries();
         });
     }
@@ -660,10 +430,10 @@ final class LinkConnections extends LinkFeature {
         }
         for (long delay : SETTLE_RETRIES_MS) {
             trustedReconnectHandler.postAtTime(() -> {
-                if (plugin.deviceManager == null) return;
-                java.util.List<String> connected = plugin.deviceManager.trustedConnectedDeviceIds();
+                if (core.deviceManager == null) return;
+                java.util.List<String> connected = core.deviceManager.trustedConnectedDeviceIds();
                 boolean missing = false;
-                for (LinkTrustStore.TrustedDevice d : plugin.deviceManager.getTrustStore().list()) {
+                for (LinkTrustStore.TrustedDevice d : core.deviceManager.getTrustStore().list()) {
                     if (connected.contains(d.deviceId) && !isRemoteLink(d.deviceId)) continue;
                     missing = true;
                     clearConnectBackoff(d.deviceId);
@@ -684,6 +454,7 @@ final class LinkConnections extends LinkFeature {
         try {
             if (settleWakeLock != null && settleWakeLock.isHeld()) settleWakeLock.release();
         } catch (Exception ignored) {
+            // The timed wake lock may have expired on its own; releasing it again is not needed.
         }
     }
 
@@ -695,40 +466,39 @@ final class LinkConnections extends LinkFeature {
      * device at once, and each then took its backoff to come back.
      */
     private boolean stillReachable(String deviceId) {
-        String addr = plugin.deviceManager.remoteAddressOf(deviceId);
+        String addr = core.deviceManager.remoteAddressOf(deviceId);
         if (addr == null) return false;
-        String ip = addr.replace("::ffff:", "").split(":")[0];
+        String ip = LinkPoolMerge.bareIp(addr);
         if (LinkTailscale.isTailscaleAddr(ip)) return LinkTailscale.localAddress() != null;
+        // A tunnel follows the network itself (LinkInternet restarts on a change).
+        if (LinkInternet.isTunnelAddr(ip)) return true;
         return LinkTailscale.onLocalSubnet(ip);
     }
 
-    private final java.util.concurrent.ExecutorService reconnectExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
-    private long lastPeerlessScanMs;
-    private static final long PEERLESS_SCAN_MIN_INTERVAL_MS = 60_000;
+    private final LinkSweepSchedule sweepSchedule = new LinkSweepSchedule();
 
     /** Same as attemptTrustedReconnects, off the calling (UI) thread: it reads the trust store and settings files. */
     void attemptTrustedReconnectsAsync() {
-        reconnectExecutor.execute(this::attemptTrustedReconnects);
+        // attemptTrustedReconnects is synchronized, so passes queued from several triggers run one at a time.
+        LinkExecutors.run(this::attemptTrustedReconnects);
     }
 
     synchronized void attemptTrustedReconnects() {
-        if (plugin.deviceManager == null) return;
+        if (core.deviceManager == null) return;
 
-        java.util.List<String> currentIps = getMyLocalIps();
-        if (!currentIps.equals(lastLocalIps)) {
-            lastLocalIps = currentIps;
-            scanSubnet();
-        }
+        java.util.List<String> currentIps = LinkLocalAddresses.sorted();
+        boolean networkChanged = !currentIps.equals(lastLocalIps);
+        if (networkChanged) lastLocalIps = currentIps;
 
         java.util.List<String[]> targets = new java.util.ArrayList<>(); // {deviceId, ip}
         boolean hasPeerWithoutIp = false;
         // "Use Tailscale when away": reach a peer through the tailnet only when this device has
         // Tailscale connected and the peer's tailnet address is known.
-        if (plugin.settings == null) plugin.settings = new LinkSettings(getContext());
-        plugin.settings.load();
-        boolean remoteAllowed = plugin.settings.remoteTailscale && LinkTailscale.localAddress() != null;
-        for (LinkTrustStore.TrustedDevice dev : plugin.deviceManager.getTrustStore().list()) {
-            if (plugin.deviceManager.upgradePeerIfTrusted(dev.deviceId)) continue;
+        if (core.settings == null) core.settings = new LinkSettings(getContext());
+        core.settings.load();
+        boolean remoteAllowed = core.settings.remoteTailscale && LinkTailscale.localAddress() != null;
+        for (LinkTrustStore.TrustedDevice dev : core.deviceManager.getTrustStore().list()) {
+            if (core.deviceManager.upgradePeerIfTrusted(dev.deviceId)) continue;
             String lanIp = dev.lastKnownIp != null && !dev.lastKnownIp.isEmpty() ? dev.lastKnownIp : null;
             String remoteIp = remoteAllowed ? dev.tailscaleIp : null;
             Backoff attempts = reconnectBackoff.get(dev.deviceId);
@@ -738,38 +508,40 @@ final class LinkConnections extends LinkFeature {
             String target = (remoteIp != null && (lanIp == null || !LinkTailscale.onLocalSubnet(lanIp) || failures >= 1)) ? remoteIp : lanIp;
             if (target != null) {
                 targets.add(new String[]{dev.deviceId, target});
-            } else if (!plugin.deviceManager.hasTrustedPeer(dev.deviceId)) {
+            } else if (!core.deviceManager.hasTrustedPeer(dev.deviceId)) {
                 hasPeerWithoutIp = true;
             }
         }
 
-        long nowMs = android.os.SystemClock.elapsedRealtime();
-        if (hasPeerWithoutIp && (lastPeerlessScanMs == 0 || nowMs - lastPeerlessScanMs >= PEERLESS_SCAN_MIN_INTERVAL_MS)) {
-            lastPeerlessScanMs = nowMs;
+        // The sweep runs on a network change, and otherwise only for a paired device with no known
+        // address, with the screen on and backing off (LinkSweepSchedule).
+        if (!hasPeerWithoutIp && !networkChanged) {
+            sweepSchedule.reset();
+        } else if (sweepSchedule.shouldSweep(android.os.SystemClock.elapsedRealtime(), screenOn(), networkChanged)) {
             scanSubnet();
         }
 
         for (int i = 0; i < targets.size(); i++) {
             final String targetDeviceId = targets.get(i)[0];
             final String targetIp = targets.get(i)[1];
-            if (plugin.deviceManager.upgradePeerIfTrusted(targetDeviceId)) continue;
-            if (plugin.deviceManager.hasTrustedPeer(targetDeviceId) || !canAttemptConnect(targetDeviceId)) continue;
-            if (plugin.deviceManager.hasPeer(targetDeviceId)) {
-                plugin.deviceManager.closeConnection(targetDeviceId);
+            if (core.deviceManager.upgradePeerIfTrusted(targetDeviceId)) continue;
+            if (core.deviceManager.hasTrustedPeer(targetDeviceId) || !canAttemptConnect(targetDeviceId)) continue;
+            if (core.deviceManager.hasPeer(targetDeviceId)) {
+                core.deviceManager.closeConnection(targetDeviceId);
             }
             final int delay = i * 250;
             new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
-                if (plugin.deviceManager == null || plugin.deviceManager.hasTrustedPeer(targetDeviceId) || !connectingDeviceIds.add(targetDeviceId)) return;
-                new Thread(() -> {
+                if (core.deviceManager == null || core.deviceManager.hasTrustedPeer(targetDeviceId) || !connectingDeviceIds.add(targetDeviceId)) return;
+                LinkExecutors.run(() -> {
                     try {
-                        plugin.deviceManager.connectTo(targetIp, LinkTransport.LINK_PORT);
+                        core.deviceManager.connectTo(targetIp, LinkTransport.LINK_PORT, targetDeviceId);
                         clearConnectBackoff(targetDeviceId);
                     } catch (Exception e) {
                         recordConnectFailure(targetDeviceId);
                     } finally {
                         connectingDeviceIds.remove(targetDeviceId);
                     }
-                }, "link-trusted-reconnect").start();
+                });
             }, delay);
         }
     }

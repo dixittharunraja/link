@@ -29,6 +29,49 @@ pub(crate) fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -
     result
 }
 
+/// Saves a store's file without making the caller wait on the disk. Stores live behind locks that
+/// network and UI tasks share, and a disk write held under that lock (fsync included) stalls all of
+/// them, so a store only hands over its serialised snapshot here and the write happens elsewhere.
+pub(crate) struct FileWriter {
+    path: PathBuf,
+    state: std::sync::Arc<WriterState>,
+}
+
+struct WriterState {
+    // Only the newest snapshot is kept: an older one is never worth writing once a newer exists.
+    pending: std::sync::Mutex<Option<Vec<u8>>>,
+    // Serialises writes, so two of them cannot share the temp file or land out of order.
+    io: std::sync::Mutex<()>,
+}
+
+impl FileWriter {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, state: std::sync::Arc::new(WriterState { pending: Default::default(), io: Default::default() }) }
+    }
+
+    pub(crate) fn save(&self, contents: Vec<u8>) {
+        *self.state.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(contents);
+        let (path, state) = (self.path.clone(), self.state.clone());
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn_blocking(move || Self::flush(&path, &state));
+            }
+            // Outside the runtime (start-up, tests) nobody else is waiting, so write now.
+            Err(_) => Self::flush(&path, &state),
+        }
+    }
+
+    fn flush(path: &std::path::Path, state: &WriterState) {
+        let _io = state.io.lock().unwrap_or_else(|e| e.into_inner());
+        // Taken only once the previous write is done, so whatever is written is the newest snapshot;
+        // None means an earlier flush already wrote the snapshot this one was queued for.
+        let Some(contents) = state.pending.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        if let Err(e) = write_atomic(path, contents) {
+            log::warn!("Could not save {}: {}", path.display(), e);
+        }
+    }
+}
+
 pub struct SettingsStore {
     path: PathBuf,
     data: Map<String, Value>,

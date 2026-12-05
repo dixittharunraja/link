@@ -14,10 +14,11 @@
 // The offer/answer and ICE candidates travel as `link.remotecontrol.signal` packets, like screen sharing,
 // with the roles reversed: the phone offers and this PC answers.
 
+use crate::error::LinkError;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
-    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit,
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
     RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, Registry,
 };
 
@@ -99,8 +100,11 @@ fn compose_now() -> Compose {
     COMPOSE.lock().map(|c| *c).unwrap_or_default()
 }
 
-/// Width of the Camera panel's preview pictures.
-const PREVIEW_WIDTH: u32 = 480;
+/// Width of the Camera panel's preview pictures. The panel fills the window, so a 480-pixel picture
+/// was stretched and looked blocky; 960 stays sharp at that size and costs a few ms to encode.
+const PREVIEW_WIDTH: u32 = 960;
+/// JPEG quality of the preview: below about 80 the blocks show in flat areas such as walls and faces.
+const PREVIEW_QUALITY: u8 = 85;
 /// Least time between two preview pictures (about 15 per second).
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
 /// The preview is produced for this long after the panel last asked for a picture.
@@ -141,12 +145,45 @@ fn publish_preview(bgr: &[u8], jpeg: &mut Vec<u8>) {
         px.0.swap(0, 2);
     }
     jpeg.clear();
-    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut *jpeg, 70).encode_image(&small).is_err() {
+    if image::codecs::jpeg::JpegEncoder::new_with_quality(&mut *jpeg, PREVIEW_QUALITY).encode_image(&small).is_err() {
         return;
     }
     if let Ok(mut preview) = PREVIEW.lock() {
         std::mem::swap(&mut preview.jpeg, jpeg);
         preview.seq += 1;
+    }
+}
+
+/// What the phone is asked to send. It used to send one fixed rate whoever was watching; now the
+/// picture is only as large as what uses it, so data is spent only where it shows:
+/// - High (1080p, ~5-8 Mbps): a program reads the virtual webcam, on the home network.
+/// - Standard (720p, ~2.5 Mbps): only the Camera panel's preview, which cannot show more than 720p.
+/// - Away (720p, at most 2.5 Mbps): the phone is reached through Tailscale, often on mobile data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    High,
+    Standard,
+    Away,
+}
+
+impl Quality {
+    pub fn pick(webcam_in_use: bool, remote: bool) -> Quality {
+        if remote {
+            Quality::Away
+        } else if webcam_in_use {
+            Quality::High
+        } else {
+            Quality::Standard
+        }
+    }
+
+    /// The level as the phone reads it (LinkRemoteControlServer.applyCameraQuality).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Quality::High => "high",
+            Quality::Standard => "standard",
+            Quality::Away => "away",
+        }
     }
 }
 
@@ -282,7 +319,7 @@ async fn session_inner(
     offer: String,
     mut candidates: mpsc::UnboundedReceiver<RTCIceCandidateInit>,
     status: &Arc<Status>,
-) -> Result<(), String> {
+) -> Result<(), LinkError> {
     let feedback = || {
         vec![
             RTCPFeedback { typ: "nack".to_owned(), parameter: String::new() },
@@ -301,12 +338,11 @@ async fn session_inner(
                 rtcp_feedback: feedback(),
             },
             payload_type,
-            ..Default::default()
         };
-        media_engine.register_codec(codec, RtpCodecKind::Video).map_err(|e| e.to_string())?;
+        media_engine.register_codec(codec, RtpCodecKind::Video).map_err(LinkError::other)?;
     }
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
-        .map_err(|e| e.to_string())?
+        .map_err(LinkError::other)?
         // Replaces the default NACK generator (one slot holds one interceptor) with a quicker one, so
         // resent packets land inside the reorder window in read_video.
         .with(Slot::NackGenerator, NackGeneratorBuilder::new().with_interval(NACK_INTERVAL).with_max_nacks_per_packet(NACKS_PER_PACKET).build());
@@ -314,49 +350,71 @@ async fn session_inner(
     // The decoder runs on its own thread: decoding must not hold up the async runtime, and the picture
     // goes straight from there to the camera.
     let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_QUEUE);
-    let config_dir = manager.config_dir.clone();
+    let config_dir = manager.stores.config_dir.clone();
     let decode_status = status.clone();
+    // The decoder reports whether a program reads the webcam whenever that changes, and the phone is
+    // asked for the quality that needs (Quality).
+    let (webcam_tx, mut webcam_rx) = mpsc::unbounded_channel::<bool>();
     std::thread::Builder::new()
         .name("link-camera-decode".into())
-        .spawn(move || decode_loop(config_dir, frames_rx, decode_status))
+        .spawn(move || decode_loop(config_dir, frames_rx, decode_status, webcam_tx))
         .map_err(|e| format!("could not start the decoder: {e}"))?;
 
     let (gathered_tx, mut gathered_rx) = mpsc::unbounded_channel();
     let (ended_tx, mut ended_rx) = mpsc::unbounded_channel();
-    // No STUN server: both ends are on the same network.
+    // A phone reached over the internet gets STUN; on the LAN none (see internet::session_ice).
+    let (ice, udp_addrs) = crate::core::internet::session_ice(manager.reached_over_internet(target).await);
     let peer: Arc<dyn PeerConnection> = Arc::new(
         PeerConnectionBuilder::new()
-            .with_configuration(RTCConfigurationBuilder::new().build())
+            .with_configuration(ice)
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .with_handler(Arc::new(Handler { gathered: gathered_tx, ended: ended_tx, frames: frames_tx }))
             .with_runtime(webrtc::runtime::default_runtime().ok_or("no async runtime for WebRTC")?)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+            .with_udp_addrs(udp_addrs)
             .build()
             .await
-            .map_err(|e| e.to_string())?,
+            .map_err(LinkError::other)?,
     );
     let _close = CloseOnDrop(peer.clone());
 
     peer.add_transceiver_from_kind(RtpCodecKind::Video, Some(RTCRtpTransceiverInit { direction: RTCRtpTransceiverDirection::Recvonly, ..Default::default() }))
         .await
-        .map_err(|e| e.to_string())?;
-    peer.set_remote_description(RTCSessionDescription::offer(offer).map_err(|e| e.to_string())?).await.map_err(|e| e.to_string())?;
-    let answer = peer.create_answer(None).await.map_err(|e| e.to_string())?;
-    peer.set_local_description(answer).await.map_err(|e| e.to_string())?;
+        .map_err(LinkError::other)?;
+    peer.set_remote_description(RTCSessionDescription::offer(offer).map_err(LinkError::other)?).await.map_err(LinkError::other)?;
+    let answer = peer.create_answer(None).await.map_err(LinkError::other)?;
+    peer.set_local_description(answer).await.map_err(LinkError::other)?;
     // Answer with every candidate inside it, so the phone does not wait for trickled ones.
     let _ = tokio::time::timeout(GATHER_TIMEOUT, gathered_rx.recv()).await;
     let sdp = peer.local_description().await.ok_or("no local description")?.sdp;
     manager.send_link_packet(target, LinkPacket::new("link.remotecontrol.signal", json!({ "type": "webrtc_answer", "sdp": sdp }))).await?;
     log::info!("[CameraRx] answered the offer from {target}");
 
+    // A network change ends this connection and the UI starts a new one, so checking once is enough.
+    let remote = manager
+        .net
+        .active_peers
+        .read()
+        .await
+        .values()
+        .any(|p| p.device_id == target && crate::core::identity::is_remote_addr(&p.ip));
+    let mut asked: Option<Quality> = None;
     loop {
         tokio::select! {
             candidate = candidates.recv() => match candidate {
                 Some(c) => { let _ = peer.add_ice_candidate(c).await; }
                 None => return Ok(()),
             },
-            _ = ended_rx.recv() => return Err("the connection ended".to_string()),
+            Some(in_use) = webcam_rx.recv() => {
+                let quality = Quality::pick(in_use, remote);
+                if asked != Some(quality) {
+                    asked = Some(quality);
+                    log::info!("[CameraRx] asking {target} for {} quality", quality.as_str());
+                    let body = json!({ "type": "camera_quality", "level": quality.as_str() });
+                    let _ = manager.send_link_packet(target, LinkPacket::new("link.remotecontrol.signal", body)).await;
+                }
+            }
+            _ = ended_rx.recv() => return Err("the connection ended".into()),
         }
     }
 }
@@ -414,12 +472,11 @@ impl<T> Reorder<T> {
     /// Gives up on the gap once it has been waited for long enough (or too much piles up behind it).
     fn expire(&mut self, now: Instant, ready: &mut Vec<(T, bool)>) {
         let overdue = self.gap_since.is_some_and(|since| now.duration_since(since) >= REORDER_HOLD);
-        if overdue || self.held.len() > REORDER_MAX_PACKETS {
-            if let Some(&first) = self.held.keys().next() {
+        if (overdue || self.held.len() > REORDER_MAX_PACKETS)
+            && let Some(&first) = self.held.keys().next() {
                 self.next = Some(first);
                 self.release(now, true, ready);
             }
-        }
     }
 
     /// When the gap being waited on is to be given up, if one is open.
@@ -563,7 +620,8 @@ fn has_keyframe(unit: &[u8]) -> bool {
 
 /// Decodes pictures and sends each to the camera. When several are waiting, all are decoded (later ones
 /// depend on earlier ones) but only the newest is drawn, so a slow moment never turns into lasting delay.
-fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Status>) {
+fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Status>, webcam: mpsc::UnboundedSender<bool>) {
+    let mut reported: Option<bool> = None;
     let api = match crate::core::openh264_lib::load_api(&config_dir) {
         Ok(api) => api,
         Err(e) => return status.fail(format!("the H.264 component could not be loaded: {e}")),
@@ -584,11 +642,8 @@ fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Sta
 
     while let Ok(first) = pictures.recv() {
         let mut batch = vec![first];
-        loop {
-            match pictures.try_recv() {
-                Ok(next) => batch.push(next),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
+        while let Ok(next) = pictures.try_recv() {
+            batch.push(next);
         }
         let last = batch.len() - 1;
         for (index, picture) in batch.iter().enumerate() {
@@ -599,19 +654,22 @@ fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Sta
                     // Every picture is decoded (later ones depend on it), but turning it into a camera
                     // frame is only worth it while some program is reading the camera.
                     let to_camera = vcam::want_native_frame();
+                    if reported != Some(to_camera) {
+                        reported = Some(to_camera);
+                        let _ = webcam.send(to_camera);
+                    }
                     let to_preview = last_preview.elapsed() >= PREVIEW_INTERVAL && preview_wanted();
                     if to_camera || to_preview {
                         rgb.resize(width * height * 3, 0);
                         yuv.write_rgb8(&mut rgb);
                         compose_bgr(&rgb, width as u32, height as u32, &mut bgr, compose_now());
-                        if to_camera {
-                            if let Err(e) = vcam::send_bgr_frame(&bgr) {
+                        if to_camera
+                            && let Err(e) = vcam::send_bgr_frame(&bgr) {
                                 errors += 1;
                                 if errors <= 3 {
                                     log::warn!("[CameraRx] frame not sent: {e}");
                                 }
                             }
-                        }
                         if to_preview {
                             last_preview = Instant::now();
                             publish_preview(&bgr, &mut jpeg);
@@ -622,7 +680,7 @@ fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Sta
                     }
                     shown += 1;
                     busy += started.elapsed();
-                    if shown % 150 == 0 {
+                    if shown.is_multiple_of(150) {
                         log::info!("[CameraRx] {width}x{height}: {:?} per picture over the last 150", busy / 150);
                         busy = Duration::ZERO;
                     }
@@ -686,7 +744,7 @@ pub fn compose_bgr(rgb: &[u8], sw: u32, sh: u32, out: &mut [u8], compose: Compos
     for y in 0..vh {
         let row = &pixels[origin + y * stride..origin + y * stride + vw * 3];
         let out_row = &mut out[(vy0 as usize + y) * canvas_w * 3..(vy0 as usize + y + 1) * canvas_w * 3];
-        for (i, px) in row.chunks_exact(3).enumerate() {
+        for (i, px) in row.as_chunks::<3>().0.iter().enumerate() {
             let x = vx0 as usize + i;
             // Mirroring flips the whole frame, like the canvas did.
             let x = if compose.mirror { canvas_w - 1 - x } else { x };
@@ -703,7 +761,7 @@ mod tests {
     use super::*;
 
     fn frame_of(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
-        std::iter::repeat(color).take((width * height) as usize).flatten().collect()
+        std::iter::repeat_n(color, (width * height) as usize).flatten().collect()
     }
 
     fn set(rgb: &mut [u8], width: u32, x: u32, y: u32, color: [u8; 3]) {
@@ -718,6 +776,15 @@ mod tests {
     fn at(out: &[u8], x: u32, y: u32) -> [u8; 3] {
         let i = ((y * WIDTH + x) * 3) as usize;
         [out[i], out[i + 1], out[i + 2]]
+    }
+
+    #[test]
+    fn the_phone_sends_1080p_only_to_a_webcam_in_use_at_home() {
+        assert_eq!(Quality::pick(true, false), Quality::High);
+        assert_eq!(Quality::pick(false, false), Quality::Standard, "the preview alone cannot show more than 720p");
+        assert_eq!(Quality::pick(true, true), Quality::Away, "through Tailscale data matters more than size");
+        assert_eq!(Quality::pick(false, true), Quality::Away);
+        assert_eq!([Quality::High, Quality::Standard, Quality::Away].map(Quality::as_str), ["high", "standard", "away"]);
     }
 
     #[test]

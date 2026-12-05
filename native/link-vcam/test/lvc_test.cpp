@@ -21,7 +21,7 @@
 #pragma comment(lib, "strmiids.lib")
 
 static const wchar_t kName[] = L"Link Virtual Camera";
-constexpr int kW = 1280, kH = 720;
+constexpr int kW = 1920, kH = 1080;
 
 static int ListMediaFoundation() {
     IMFAttributes* attrs = nullptr;

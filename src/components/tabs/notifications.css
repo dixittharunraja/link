@@ -1,0 +1,47 @@
+/* Notifications tab. Classes are prefixed tab-notif-; these values used to be inline styles. */
+.tab-content.tab-notif {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.notif-card.tab-notif-item {
+  margin-bottom: 12px;
+  min-width: 0;
+}
+
+.tab-notif-source {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.tab-notif-title {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.tab-notif-text {
+  font-size: 13px;
+  margin-top: 2px;
+  color: var(--text-color);
+  overflow-wrap: anywhere;
+}
+
+.flex-row.tab-notif-reply {
+  margin-top: 10px;
+}
+
+/* index.css styles text inputs with a three-part selector, so the smaller size needs !important. */
+.tab-notif-input {
+  flex-grow: 1;
+  min-width: 0;
+  font-size: 12px !important;
+  padding: 6px 10px !important;
+}
+
+.tab-notif-send {
+  font-size: 12px;
+  padding: 6px 12px;
+  flex-shrink: 0;
+}

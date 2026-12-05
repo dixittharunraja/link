@@ -14,7 +14,7 @@ public class LinkAccessibilityService extends AccessibilityService {
     public static final int DIRECTION_LEFT = 2;
     public static final int DIRECTION_RIGHT = 3;
 
-    private static LinkAccessibilityService instance;
+    private static volatile LinkAccessibilityService instance;
 
     public static LinkAccessibilityService getInstance() {
         return instance;
@@ -47,6 +47,8 @@ public class LinkAccessibilityService extends AccessibilityService {
     // do. The desktop UI only offers D-pad controls for TV targets, so there is no fallback for
     // older phones.
     public void moveFocus(int direction) {
+        // Below API 33 the action ids are unknown and performGlobalAction would just return false.
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return;
         int action;
         switch (direction) {
             case DIRECTION_UP: action = AccessibilityService.GLOBAL_ACTION_DPAD_UP; break;
@@ -59,6 +61,7 @@ public class LinkAccessibilityService extends AccessibilityService {
     }
 
     public void clickFocused() {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU) return;
         performGlobalAction(AccessibilityService.GLOBAL_ACTION_DPAD_CENTER);
     }
 
@@ -143,6 +146,9 @@ public class LinkAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused == null) return;
             try {
+                // Fresh, not cached: see LinkRemoteInput.injectText.
+                focused.refresh();
+                if (focused.isShowingHintText()) return;
                 CharSequence existingText = focused.getText();
                 if (existingText == null || existingText.length() == 0) return;
                 
@@ -217,6 +223,7 @@ public class LinkAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused == null) return;
             try {
+                focused.refresh();
                 CharSequence text = focused.getText();
                 action.run(focused, text == null ? "" : text.toString());
             } finally {

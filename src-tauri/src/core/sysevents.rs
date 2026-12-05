@@ -84,6 +84,8 @@ mod imp {
         if SINK.set(tx).is_err() {
             return;
         }
+        // SAFETY: the window class, the window and its message loop all live on this one thread, and
+        // every pointer handed to Win32 points into the closure's own locals, which outlive the loop.
         let spawned = std::thread::Builder::new().name("link-sysevents".into()).spawn(|| unsafe {
             let class: Vec<u16> = "LinkSystemEvents\0".encode_utf16().collect();
             let instance = GetModuleHandleW(std::ptr::null());

@@ -6,6 +6,8 @@ pub const PACKET_TYPE_HEARTBEAT: &str = "link.heartbeat";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LinkPacket {
+    // A packet without an id is tolerated (the phone does the same; fixtures/protocol/contract.json).
+    #[serde(default)]
     pub id: i64,
     #[serde(rename = "type")]
     pub packet_type: String,
@@ -87,7 +89,11 @@ impl PacketStreamReader {
                 continue;
             }
 
-            if let Ok(packet) = serde_json::from_slice::<LinkPacket>(trimmed) {
+            // Every handler reads fields from an object body; anything else is dropped, as the phone does
+            // (LinkPacket.parse; fixtures/protocol/contract.json).
+            if let Ok(packet) = serde_json::from_slice::<LinkPacket>(trimmed)
+                && packet.body.is_object()
+            {
                 packets.push(packet);
             }
         }

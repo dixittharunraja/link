@@ -14,6 +14,7 @@ fn device(id: &str, name: &str, pem_body: &str) -> TrustedDevice {
         paired_at: 1_700_000_000_000,
         ip_address: Some("192.168.1.20".into()),
         tailscale_ip: None,
+        device_type: None,
     }
 }
 

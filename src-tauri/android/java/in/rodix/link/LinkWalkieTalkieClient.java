@@ -1,7 +1,11 @@
 package in.rodix.link;
 
-// Walkie Talkie guest signaling client. Joins with the guest PIN flow (computing the PIN from the
-// host's certificate, or using the host's "pin" message if that fails). Once admitted it only
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
+// Walkie Talkie guest signaling client. Joins with the guest PIN flow (computing the PIN from the TLS
+// session, see LinkGuestCode). Once admitted it only
 // exchanges the opaque {type, body} signaling messages that paired devices send over the main
 // connection; the audio itself is WebRTC.
 
@@ -17,7 +21,6 @@ import java.security.PrivateKey;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 
-import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 
 public class LinkWalkieTalkieClient {
@@ -73,17 +76,10 @@ public class LinkWalkieTalkieClient {
             return;
         }
 
-        final SSLContext sslContext;
-        try {
-            sslContext = LinkTransport.buildSslContext(myCert, myKey);
-        } catch (Exception e) {
-            listener.onError("Failed to connect: " + e.getMessage());
-            return;
-        }
         final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(hosts.size());
 
         for (final String singleHost : hosts) {
-            new Thread(new Runnable() {
+            LinkExecutors.startLoop("link-walkietalkieclient", new Runnable() {
                 @Override
                 public void run() {
                     try {
@@ -105,14 +101,9 @@ public class LinkWalkieTalkieClient {
 
                             @Override
                             public void onOpen(ServerHandshake handshakedata) {
-                                if (!LinkGuestAccess.verifyHost(scan, this)) {
-                                    fail(LinkGuestAccess.MISMATCH);
-                                    try { close(); } catch (Exception ignored) {}
-                                    return;
-                                }
                                 synchronized (LinkWalkieTalkieClient.this) {
                                     if (resolved || generation.get() != attempt) {
-                                        try { close(); } catch (Exception ignored) {}
+                                        LinkQuiet.bestEffort(() -> close());
                                         return;
                                     }
                                     resolved = true;
@@ -157,14 +148,14 @@ public class LinkWalkieTalkieClient {
                             public void onError(Exception ex) {
                                 if (client != this) {
                                     Log.w(TAG, "Could not reach " + singleHost + ": " + ex);
-                                    fail(ex.getMessage());
+                                    fail(LinkGuestAccess.errorText(ex));
                                     return;
                                 }
                                 Log.e(TAG, "onError", ex);
-                                listener.onError(ex.getMessage());
+                                listener.onError(LinkGuestAccess.errorText(ex));
                             }
                         };
-                        ws.setSocketFactory(sslContext.getSocketFactory());
+                        ws.setSocketFactory(LinkGuestAccess.socketFactory(myCert, myKey, scan));
                         pendingClients.add(ws);
                         ws.connect();
                     } catch (Exception e) {
@@ -176,11 +167,11 @@ public class LinkWalkieTalkieClient {
                         listener.onError("Failed to connect: " + e.getMessage());
                     }
                 }
-            }).start();
+            });
         }
 
         // An address that never answers would otherwise leave the screen on "Connecting..." forever.
-        new Thread(new Runnable() {
+        LinkExecutors.startLoop("link-walkietalkieclient", new Runnable() {
             @Override
             public void run() {
                 try {
@@ -195,14 +186,14 @@ public class LinkWalkieTalkieClient {
                 closePending(null);
                 listener.onError("Connection timed out");
             }
-        }).start();
+        });
     }
 
     /** Closes every connection attempt still waiting, except `keep`. */
     private void closePending(WebSocketClient keep) {
         for (WebSocketClient c : pendingClients) {
             if (c != keep) {
-                try { c.close(); } catch (Exception ignored) {}
+                LinkQuiet.close(c);
             }
         }
         pendingClients.clear();
@@ -223,9 +214,12 @@ public class LinkWalkieTalkieClient {
         try {
             Socket socket = client.getSocket();
             if (socket instanceof SSLSocket) {
-                Certificate[] chain = ((SSLSocket) socket).getSession().getPeerCertificates();
-                if (chain.length > 0) {
-                    String pin = LinkVerification.computeCode(myCert.getPublicKey().getEncoded(), chain[0].getPublicKey().getEncoded(), "");
+                java.security.cert.X509Certificate leaf = LinkPinning.peerLeafOrNull(socket);
+                if (leaf != null) {
+                    // From this TLS session (see LinkGuestCode). The handshake is done, so the export cannot fail; were it
+                    // to, show a code that matches nothing rather than fall back to the one the host sends.
+                    String pin = LinkGuestCode.of((javax.net.ssl.SSLSocket) socket);
+                    if (pin == null) pin = "--------";
                     pinComputedLocally = true;
                     listener.onPinComputed(pin);
                 }
@@ -242,11 +236,15 @@ public class LinkWalkieTalkieClient {
             if ("admitted".equals(type)) {
                 listener.onAdmitted();
             } else if ("pin".equals(type) && !pinComputedLocally) {
-                listener.onPinComputed(obj.optString("code"));
+                // A code the host sends cannot prove there is nobody in between (a relay would send a matching one),
+                // so it is never shown; only one derived from this TLS session is (LinkGuestCode).
+                listener.onPinComputed("--------");
             } else {
                 listener.onSignal(type, obj.optString("body", "{}"));
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // A malformed message from the host is dropped; the session carries on.
+        }
     }
 
     public void send(String type, String bodyJson) {
@@ -256,7 +254,9 @@ public class LinkWalkieTalkieClient {
             wrapped.put("type", type);
             wrapped.put("body", new JSONObject(bodyJson));
             client.send(wrapped.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The host may already have gone; WebRTC signalling is retried by the caller.
+        }
     }
 
     public void disconnect() {
@@ -264,7 +264,7 @@ public class LinkWalkieTalkieClient {
         generation.incrementAndGet();
         closePending(null);
         if (client != null) {
-            try { client.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(client);
             client = null;
         }
     }

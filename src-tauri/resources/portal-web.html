@@ -306,10 +306,10 @@
       <button id="btn-connect">Connect</button>
     </div>
 
-    <!-- Step 2: PIN Confirm -->
+    <!-- Step 2: compare the code -->
     <div class="section" id="sec-pin">
       <div class="pin-box">
-        <div class="pin-title">Confirm PIN on Target Device</div>
+        <div class="pin-title">Check the code on the other device</div>
         <div class="pin-code" id="pin-display">--- ---</div>
       </div>
       <div class="status-msg">Waiting for host to accept connection...</div>
@@ -332,6 +332,13 @@
 
       <div class="file-list" id="file-list"></div>
       <div class="status-msg" id="upload-status"></div>
+
+      <!-- Temporary: watch the host's screen live (WebRTC) -->
+      <div class="downloads-section" id="screen-section">
+        <button id="btn-screen" class="download-btn" style="padding: 8px 14px; font-size: 13px;">Watch screen</button>
+        <div class="status-msg" id="screen-status"></div>
+        <video id="screen-video" autoplay playsinline muted controls style="display: none; width: 100%; max-height: 80vh; background: #000; border-radius: 8px;"></video>
+      </div>
 
       <!-- Downloads Available List -->
       <div class="downloads-section" id="downloads-container" style="display: none;">
@@ -395,6 +402,8 @@
           secUpload.classList.add('active');
           subtitle.textContent = 'Two-way files sharing active.';
           broadcastAvailableFiles();
+        } else if (msg.type === 'screen-signal') {
+          onScreenSignal(msg.body || {});
         } else if (msg.type === 'received') {
           uploadStatus.innerHTML = '<span class="status-success">✓ File transferred successfully!</span>';
         } else if (msg.type === 'downloads-available') {
@@ -418,7 +427,62 @@
       };
     });
 
+    // ---- Temporary screen streaming: the host offers a WebRTC video track, this page answers ----
+    const btnScreen = document.getElementById('btn-screen');
+    const screenStatus = document.getElementById('screen-status');
+    const screenVideo = document.getElementById('screen-video');
+    let screenPc = null;
+
+    function stopScreen(notify) {
+      if (screenPc) { try { screenPc.close(); } catch (e) {} screenPc = null; }
+      screenVideo.srcObject = null;
+      screenVideo.style.display = 'none';
+      btnScreen.textContent = 'Watch screen';
+      screenStatus.textContent = '';
+      if (notify && ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'screen-stop' }));
+    }
+
+    btnScreen.addEventListener('click', () => {
+      if (screenPc) return stopScreen(true);
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      screenPc = new RTCPeerConnection({ iceServers: [] });
+      screenPc.ontrack = (e) => {
+        screenVideo.srcObject = e.streams[0] || new MediaStream([e.track]);
+        screenVideo.style.display = 'block';
+        screenStatus.textContent = '';
+      };
+      screenPc.onicecandidate = (e) => {
+        if (!e.candidate || !ws) return;
+        const { candidate, sdpMid, sdpMLineIndex } = e.candidate;
+        ws.send(JSON.stringify({ type: 'screen-signal', body: { type: 'webrtc_candidate', candidate: { candidate, sdpMid, sdpMLineIndex } } }));
+      };
+      screenPc.onconnectionstatechange = () => {
+        if (screenPc && (screenPc.connectionState === 'failed' || screenPc.connectionState === 'closed')) {
+          stopScreen(true);
+          screenStatus.textContent = 'Screen stream ended.';
+        }
+      };
+      btnScreen.textContent = 'Stop screen';
+      screenStatus.textContent = 'Starting screen stream...';
+      ws.send(JSON.stringify({ type: 'screen-request', viewport: { width: Math.round(screen.width * devicePixelRatio), height: Math.round(screen.height * devicePixelRatio) } }));
+    });
+
+    async function onScreenSignal(body) {
+      if (body.type === 'unavailable') {
+        stopScreen(false);
+        screenStatus.textContent = 'The host cannot stream its screen right now (video encoder not ready).';
+      } else if (body.type === 'webrtc_offer' && screenPc) {
+        await screenPc.setRemoteDescription({ type: 'offer', sdp: body.sdp });
+        const answer = await screenPc.createAnswer();
+        await screenPc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: 'screen-signal', body: { type: 'webrtc_answer', sdp: answer.sdp } }));
+      } else if (body.type === 'webrtc_candidate' && screenPc && body.candidate) {
+        screenPc.addIceCandidate(body.candidate).catch(() => {});
+      }
+    }
+
     function resetUI() {
+      stopScreen(false);
       if (ws) {
         try { ws.close(); } catch(e) {}
         ws = null;

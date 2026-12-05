@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { link } from '../bridge/link';
 
 // The encoder is only needed when a code is actually drawn, so it is loaded then, outside the startup bundle.
 type QRCodeLib = typeof import('qrcode');
@@ -134,16 +135,16 @@ export function useHostQrCode(
     const ip = (localIdentity?.ipAddresses && localIdentity.ipAddresses.length > 0)
       ? localIdentity.ipAddresses.join(',')
       : (localIdentity?.ipAddress || '127.0.0.1');
-    const api = window.link;
+    const api = link;
     let cancelled = false;
     let fingerprint = '';
     const draw = async (token: string) => {
       const url = await toolQrDataUrl(ip, port, fingerprint, token);
       if (!cancelled) setQrDataUrl(url);
     };
-    (async () => {
+    void (async () => {
       try {
-        if (!api?.openGuestQr) {
+        if (!api.openGuestQr) {
           // A build without verified codes: a plain address code, verified by comparing PINs.
           const url = await createLinkQrDataUrl(ip, port);
           if (!cancelled) setQrDataUrl(url);
@@ -157,12 +158,13 @@ export function useHostQrCode(
       }
     })();
     const renew = setInterval(() => {
-      api?.refreshGuestQr?.(port).then((token) => { if (token && fingerprint) void draw(token); }).catch(() => {});
+      // A code that fails to draw lands in the catch too; the current one stays up until it expires.
+      api.refreshGuestQr(port).then((token) => (token && fingerprint ? draw(token) : undefined)).catch(() => {});
     }, 30000);
     return () => {
       cancelled = true;
       clearInterval(renew);
-      void api?.closeGuestQr?.(port);
+      void api.closeGuestQr(port);
     };
   }, [hosting, localIdentity, port]);
 

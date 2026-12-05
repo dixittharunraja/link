@@ -6,8 +6,8 @@ import app.tauri.plugin.JSObject;
 // listener, all-files access, Do Not Disturb, battery optimization, accessibility), each checked and
 // opened from the UI, plus immersive mode, gesture exclusion and moving the app to the background.
 final class LinkSystemSettings extends LinkFeature {
-    LinkSystemSettings(LinkPlugin plugin) {
-        super(plugin);
+    LinkSystemSettings(LinkCore core) {
+        super(core);
     }
 
     @LinkMethod
@@ -26,7 +26,7 @@ final class LinkSystemSettings extends LinkFeature {
             getActivity().startActivity(intent);
         } else {
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            getActivity().startActivity(intent);
         }
         call.resolve();
     }
@@ -56,7 +56,7 @@ final class LinkSystemSettings extends LinkFeature {
         try {
             android.content.Intent intent = new android.content.Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS");
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            getActivity().startActivity(intent);
             call.resolve();
         } catch (Exception e) {
             call.reject("Failed to open notification settings: " + e.getMessage());
@@ -65,11 +65,13 @@ final class LinkSystemSettings extends LinkFeature {
 
     // MANAGE_EXTERNAL_STORAGE ("All files access"): on Android 11+ scoped storage returns empty
     // java.io.File listings outside the app's own collections. It cannot be requested at runtime;
-    // the user enables it on a dedicated Settings screen.
+    // the user enables it on a dedicated Settings screen. Android 10 has no such screen: there the
+    // legacy READ/WRITE_EXTERNAL_STORAGE runtime grant (with requestLegacyExternalStorage) does it.
     @LinkMethod
     public void checkAllFilesAccess(LinkCall call) {
         boolean enabled = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R
-                || android.os.Environment.isExternalStorageManager();
+                ? getPermissionState("storage") == app.tauri.PermissionState.GRANTED
+                : android.os.Environment.isExternalStorageManager();
         JSObject data = new JSObject();
         data.put("enabled", enabled);
         call.resolve(data);
@@ -77,22 +79,36 @@ final class LinkSystemSettings extends LinkFeature {
 
     @LinkMethod
     public void requestAllFilesAccess(LinkCall call) {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R) {
+            if (getPermissionState("storage") == app.tauri.PermissionState.GRANTED) {
+                call.resolve();
+            } else {
+                requestPermissionForAlias("storage", call.invoke(), "onStoragePermissionResult");
+            }
+            return;
+        }
         try {
             android.content.Intent intent = new android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             intent.setData(android.net.Uri.parse("package:" + getContext().getPackageName()));
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            getActivity().startActivity(intent);
             call.resolve();
         } catch (Exception e) {
             try {
                 android.content.Intent fallback = new android.content.Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
                 fallback.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(fallback);
+                getActivity().startActivity(fallback);
                 call.resolve();
             } catch (Exception e2) {
                 call.reject("Failed to open all-files-access settings: " + e2.getMessage());
             }
         }
+    }
+
+    // Called through LinkCore's @PermissionCallback of the same name (Android 10 only). The UI
+    // re-reads checkAllFilesAccess afterwards, so a denial needs no separate error.
+    void onStoragePermissionResult(app.tauri.plugin.Invoke invoke) {
+        new LinkCall(invoke).resolve();
     }
 
     @LinkMethod
@@ -102,7 +118,7 @@ final class LinkSystemSettings extends LinkFeature {
             android.net.Uri uri = android.net.Uri.fromParts("package", getContext().getPackageName(), null);
             intent.setData(uri);
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            getActivity().startActivity(intent);
             call.resolve();
         } catch (Exception e) {
             call.reject("Failed to open app settings: " + e.getMessage());
@@ -128,24 +144,24 @@ final class LinkSystemSettings extends LinkFeature {
                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
 
                 try {
-                    getContext().startActivity(intent);
+                    getActivity().startActivity(intent);
                 } catch (android.content.ActivityNotFoundException e) {
                     // Fall back to the general battery optimization list.
                     android.content.Intent fallback = new android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
                     fallback.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    getContext().startActivity(fallback);
+                    getActivity().startActivity(fallback);
                 }
             } else {
                 // Revoking or viewing: the list screen, which takes no package URI.
                 android.content.Intent intent = new android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
                 try {
-                    getContext().startActivity(intent);
+                    getActivity().startActivity(intent);
                 } catch (android.content.ActivityNotFoundException e) {
                     android.content.Intent fallback = new android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
                     fallback.setData(android.net.Uri.parse("package:" + getContext().getPackageName()));
                     fallback.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    getContext().startActivity(fallback);
+                    getActivity().startActivity(fallback);
                 }
             }
         } catch (Exception e) {
@@ -177,7 +193,7 @@ final class LinkSystemSettings extends LinkFeature {
         try {
             android.content.Intent intent = new android.content.Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
             intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            getActivity().startActivity(intent);
         } catch (Exception e) {
             android.util.Log.e(TAG, "Failed to launch accessibility settings", e);
         }

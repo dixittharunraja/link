@@ -1,5 +1,9 @@
 package in.rodix.link;
 
+import in.rodix.link.util.LinkQuiet;
+import in.rodix.link.util.LinkExecutors;
+import in.rodix.link.crypto.LinkGuestCode;
+
 // Portal Mode, Android side: a TLS WebSocket server implementing the wire protocol of desktop's
 // core/portal.rs. After admission (PIN confirmation for unknown guests, immediate for paired
 // devices), each file is a {"type":"file-info"} message followed by binary frames totalling
@@ -7,14 +11,13 @@ package in.rodix.link;
 // carries batch-info and the downloads-available/request-download messages for pulling files
 // from this device. Admitted peers are never added to the paired-device mesh.
 //
-// Received files are written sequentially to <external storage>/Link/<relative path> and then
+// Received files are written sequentially to <external storage>/Link/Downloads/<relative path> and then
 // passed to the media scanner so they show up in file managers.
 
 import android.content.ContentValues;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Build;
-import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Log;
 
@@ -41,7 +44,6 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -124,9 +126,8 @@ public class LinkFileTransferServer extends WebSocketServer {
 
     private final Context context;
     private final Listener listener;
-    private final byte[] myPublicKeyDer;
-    private final ExecutorService executor = Executors.newCachedThreadPool();
-    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService executor = LinkExecutors.newServerPool("link-file-transfer-server", 16);
+    private final ScheduledExecutorService scheduler = LinkExecutors.newScheduler("link-file-transfer-server-timer");
 
     private final Map<String, TokenEntry> validTokens = new ConcurrentHashMap<>();
     private final Map<String, PendingGuest> pendingGuests = new ConcurrentHashMap<>();
@@ -135,6 +136,8 @@ public class LinkFileTransferServer extends WebSocketServer {
     private final Map<WebSocket, String> connIds = new ConcurrentHashMap<>();
     private final java.util.Map<WebSocket, String> guestTokens = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<WebSocket, byte[]> peerKeysByConn = new ConcurrentHashMap<>();
+    // The guest code of each connection's TLS session, exported once the handshake is done (see LinkGuestCode).
+    private final Map<WebSocket, String> guestCodesByConn = new ConcurrentHashMap<>();
     private final Map<WebSocket, String> remoteAddrByConn = new ConcurrentHashMap<>();
     private final Map<String, SSLEngine> pendingEngines = new ConcurrentHashMap<>();
     private final java.util.Set<WebSocket> firstMessageHandled = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -167,7 +170,9 @@ public class LinkFileTransferServer extends WebSocketServer {
                     if (nameIdx >= 0) name = cursor.getString(nameIdx);
                     if (sizeIdx >= 0) size = cursor.getLong(sizeIdx);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+                // The provider gave no metadata; the defaults above (uri name, unknown size) are used.
+            }
             availableDownloads.add(new SharedFileEntry("file-" + java.util.UUID.randomUUID().toString().substring(0, 8), name, size, uri));
         }
         broadcastDownloadsAvailable();
@@ -189,29 +194,29 @@ public class LinkFileTransferServer extends WebSocketServer {
             String text = packet.toString();
             for (WebSocket ws : admittedConnections.values()) {
                 if (ws.isOpen()) {
-                    try { ws.send(text); } catch (Exception ignored) {}
+                    LinkQuiet.bestEffort(() -> ws.send(text));
                 }
             }
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // Guests may already have gone; the list is re-sent on the next change.
+        }
     }
 
     public void requestDownload(String connId, String fileId) {
         WebSocket ws = admittedConnections.get(connId);
         if (ws != null && ws.isOpen()) {
-            try {
-                ws.send(new JSONObject().put("type", "request-download").put("fileId", fileId).toString());
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> ws.send(new JSONObject().put("type", "request-download").put("fileId", fileId).toString()));
         }
     }
 
     private void handleDownloadRequest(WebSocket conn, String fileId) {
         for (SharedFileEntry entry : availableDownloads) {
             if (entry.id.equals(fileId)) {
-                new Thread(() -> {
+                LinkExecutors.startLoop("link-portal-server-download-stream", () -> {
                     sendOneFile(conn, context, entry.uri, 0, 1);
-                    try { conn.send(new JSONObject().put("type", "received").toString()); } catch (Exception ignored) {}
+                    LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "received").toString()));
                     listener.onSendComplete();
-                }, "link-portal-server-download-stream").start();
+                });
                 break;
             }
         }
@@ -232,7 +237,9 @@ public class LinkFileTransferServer extends WebSocketServer {
             obj.put("type", "admitted");
             obj.put("deviceName", deviceName);
             conn.send(obj.toString());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // The guest may already have disconnected; nothing to undo.
+        }
         if (!availableDownloads.isEmpty()) {
             broadcastDownloadsAvailable();
         }
@@ -250,7 +257,7 @@ public class LinkFileTransferServer extends WebSocketServer {
         PendingGuest pending = pendingGuests.remove(connId);
         if (pending != null) {
             if (pending.timeoutFuture != null) pending.timeoutFuture.cancel(false);
-            try { pending.conn.close(4007, "rejected by host"); } catch (Exception ignored) {}
+            LinkQuiet.close(pending.conn, 4007, "rejected by host");
         }
     }
 
@@ -264,21 +271,6 @@ public class LinkFileTransferServer extends WebSocketServer {
         return (pending != null && pending.deviceName != null && !pending.deviceName.trim().isEmpty()) ? pending.deviceName : "Guest";
     }
 
-    private class ClientAuthSSLFactory extends DefaultSSLWebSocketServerFactory {
-        ClientAuthSSLFactory(SSLContext sslContext) {
-            super(sslContext);
-        }
-
-        @Override
-        public ByteChannel wrapChannel(SocketChannel channel, SelectionKey key) throws java.io.IOException {
-            SSLEngine engine = sslcontext.createSSLEngine();
-            engine.setUseClientMode(false);
-            engine.setWantClientAuth(true); // so onOpen() can reject a missing cert with code 4001
-            String k = channel.socket().getRemoteSocketAddress().toString();
-            pendingEngines.put(k, engine);
-            return new org.java_websocket.SSLSocketChannel2(channel, engine, exec, key);
-        }
-    }
 
     // Applies the app-wide blocklist to the connecting IP and, for token joins, the device ID.
     public interface BlockChecker {
@@ -297,14 +289,14 @@ public class LinkFileTransferServer extends WebSocketServer {
         super(new InetSocketAddress(port));
         // The Web Portal may have just released this port; without this the bind fails with "Address already in use".
         setReuseAddr(true);
-        this.context = context;
+        // Application context: this object outlives the activity in a static field (see its owner).
+        this.context = context.getApplicationContext();
         this.deviceName = deviceName;
         this.listener = listener;
         this.blockChecker = blockChecker;
-        this.myPublicKeyDer = cert.getPublicKey().getEncoded();
 
-        SSLContext sslContext = LinkTransport.buildSslContext(cert, key);
-        setWebSocketFactory(new ClientAuthSSLFactory(sslContext));
+        SSLContext sslContext = LinkPinning.context(cert, key, LinkPinning.presented());
+        setWebSocketFactory(new LinkTlsWsFactory(sslContext, pendingEngines, false));
         setConnectionLostTimeout(20);
     }
 
@@ -339,6 +331,7 @@ public class LinkFileTransferServer extends WebSocketServer {
             try {
                 conn.close();
             } catch (Exception ignored) {
+                // The connection is already closing; this only makes sure it is.
             }
         }
     }
@@ -431,16 +424,16 @@ public class LinkFileTransferServer extends WebSocketServer {
             java.lang.reflect.Method getSocketMethod = conn.getClass().getMethod("getSocket");
             java.net.Socket socket = (java.net.Socket) getSocketMethod.invoke(conn);
             if (socket != null) socket.setTcpNoDelay(true);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+            // Not a plain socket (or no such method): Nagle stays on, which only adds latency.
+        }
 
         SocketAddress addr = conn.getRemoteSocketAddress();
         SSLEngine engine = addr != null ? pendingEngines.remove(addr.toString()) : null;
         byte[] peerPublicKeyDer;
         try {
             if (engine == null) throw new SSLPeerUnverifiedException("no engine for connection");
-            Certificate[] chain = engine.getSession().getPeerCertificates();
-            if (chain.length == 0) throw new SSLPeerUnverifiedException("empty chain");
-            peerPublicKeyDer = chain[0].getPublicKey().getEncoded();
+            peerPublicKeyDer = LinkPinning.peerLeaf(engine.getSession()).getPublicKey().getEncoded();
         } catch (SSLPeerUnverifiedException e) {
             conn.close(4001, "no client certificate presented");
             return;
@@ -461,6 +454,8 @@ public class LinkFileTransferServer extends WebSocketServer {
         String connId = UUID.randomUUID().toString();
         connIds.put(conn, connId);
         peerKeysByConn.put(conn, peerPublicKeyDer);
+        String guestCode = LinkGuestCode.of(engine);
+        if (guestCode != null) guestCodesByConn.put(conn, guestCode);
         remoteAddrByConn.put(conn, remoteAddress);
     }
 
@@ -521,18 +516,20 @@ public class LinkFileTransferServer extends WebSocketServer {
             LinkPairingWindow.Admission admission = LinkGuestAccess.admit(getPort(), guestTokens.remove(conn));
             if (LinkGuestAccess.refuses(admission)) {
                 if (admission == LinkPairingWindow.Admission.CONFLICT) LinkGuestAccess.reportConflict(deviceName);
-                try { conn.close(4007, "refused"); } catch (Exception ignored) {}
+                LinkQuiet.close(conn, 4007, "refused");
                 return;
             }
-            String pin = LinkVerification.computeCode(myPublicKeyDer, peerPublicKeyDer, "");
+            String pin = guestCodesByConn.get(conn);
+            if (pin == null) {
+                conn.close(4002, "invalid certificate");
+                return;
+            }
             ScheduledFuture<?> timeoutFuture = scheduler.schedule(() -> {
                 pendingGuests.remove(connId);
-                try { conn.close(4006, "confirmation timed out"); } catch (Exception ignored) {}
+                LinkQuiet.close(conn, 4006, "confirmation timed out");
             }, GUEST_CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             pendingGuests.put(connId, new PendingGuest(conn, pin, timeoutFuture, remoteAddress != null ? remoteAddress : "unknown", deviceName));
-            try {
-                conn.send(new JSONObject().put("type", "pin").put("code", pin).toString());
-            } catch (Exception ignored) {}
+            LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "pin").put("code", pin).toString()));
             listener.onGuestPinPending(connId, admission == LinkPairingWindow.Admission.QR ? "" : pin, remoteAddress != null ? remoteAddress : "unknown", deviceName);
         } else {
             conn.close(4004, "unknown join type");
@@ -573,7 +570,7 @@ public class LinkFileTransferServer extends WebSocketServer {
             return;
         }
 
-        // Drop empty, "." and ".." segments so the path cannot escape the Link folder.
+        // Drop empty, "." and ".." segments so the path cannot escape the save folder.
         String[] parts = name.split("[/\\\\]");
         java.util.List<String> cleanParts = new java.util.ArrayList<>();
         for (String part : parts) {
@@ -604,7 +601,7 @@ public class LinkFileTransferServer extends WebSocketServer {
     }
 
     private ActiveTransfer openDestination(String safeName, String relativeSubdir, long size) throws Exception {
-        File dir = new File(Environment.getExternalStorageDirectory(), "Link" + relativeSubdir);
+        File dir = new File(LinkShare.saveDir(), relativeSubdir);
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
         File destFile = new File(dir, safeName);
@@ -657,7 +654,7 @@ public class LinkFileTransferServer extends WebSocketServer {
                     if (batchDone) batchStates.remove(conn);
                 }
                 if (batchDone) {
-                    try { conn.send(new JSONObject().put("type", "received").toString()); } catch (Exception ignored) {}
+                    LinkQuiet.bestEffort(() -> conn.send(new JSONObject().put("type", "received").toString()));
                 }
             }
         } catch (Exception e) {
@@ -666,8 +663,16 @@ public class LinkFileTransferServer extends WebSocketServer {
         }
     }
 
+    // wrapChannel() keeps an engine per accepted socket until onOpen() claims it. A socket that fails
+    // the TLS or WebSocket handshake never opens, so its entry is dropped here instead of piling up.
+    private void forgetEngine(WebSocket conn) {
+        SocketAddress addr = conn != null ? conn.getRemoteSocketAddress() : null;
+        if (addr != null) pendingEngines.remove(addr.toString());
+    }
+
     @Override
     public void onClose(WebSocket conn, int code, String reason, boolean remote) {
+        forgetEngine(conn);
         String connId = connIds.remove(conn);
         if (connId != null) {
             admittedConnections.remove(connId);
@@ -676,17 +681,19 @@ public class LinkFileTransferServer extends WebSocketServer {
         }
         guestTokens.remove(conn);
         peerKeysByConn.remove(conn);
+        guestCodesByConn.remove(conn);
         remoteAddrByConn.remove(conn);
         firstMessageHandled.remove(conn);
         batchStates.remove(conn);
         ActiveTransfer transfer = activeTransfers.remove(conn);
         if (transfer != null) {
-            try { transfer.out.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(transfer.out);
         }
     }
 
     @Override
     public void onError(WebSocket conn, Exception ex) {
+        forgetEngine(conn);
         Log.e(TAG, "Portal Transfer server error", ex);
         listener.onError(ex != null ? ex.getMessage() : "Unknown server error");
     }
@@ -712,12 +719,12 @@ public class LinkFileTransferServer extends WebSocketServer {
     public void stop() throws InterruptedException {
         for (PendingGuest p : pendingGuests.values()) {
             if (p.timeoutFuture != null) p.timeoutFuture.cancel(false); // null for a trusted guest
-            try { p.conn.close(1000, "receiver stopped"); } catch (Exception ignored) {}
+            LinkQuiet.close(p.conn, 1000, "receiver stopped");
         }
         pendingGuests.clear();
         validTokens.clear();
         for (ActiveTransfer t : activeTransfers.values()) {
-            try { t.out.close(); } catch (Exception ignored) {}
+            LinkQuiet.close(t.out);
         }
         activeTransfers.clear();
         batchStates.clear();

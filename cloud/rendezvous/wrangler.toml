@@ -1,0 +1,12 @@
+name = "link-rendezvous"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+[[durable_objects.bindings]]
+name = "DEVICES"
+class_name = "Device"
+
+# SQLite-backed Durable Objects are the kind the Workers free plan allows.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Device"]
