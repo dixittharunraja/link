@@ -120,7 +120,7 @@ dependencies = [
  "hex",
  "if-addrs",
  "image",
- "libloading 0.8.9",
+ "libloading 0.9.1",
  "log",
  "mdns-sd",
  "openh264",
