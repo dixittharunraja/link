@@ -86,7 +86,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
       - uses: dtolnay/rust-toolchain@stable
       # The Gradle project includes the Tauri Android library from the tauri crate; `tauri android build` normally
       # writes the two files that point at it. Fetching the crate and writing them is enough for the JVM tests,
