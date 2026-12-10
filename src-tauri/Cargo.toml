@@ -53,7 +53,7 @@ hex = "0.4"
 uuid = { version = "1", features = ["v4", "fast-rng"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "crypto"] }
 chrono = { version = "0.4", features = ["serde"] }
-dirs = "6.0"
+dirs = "7.0"
 # "all": TcpKeepalive::with_retries on Android as well (transport.rs).
 socket2 = { version = "0.5", features = ["all"] }
 if-addrs = "0.15"
