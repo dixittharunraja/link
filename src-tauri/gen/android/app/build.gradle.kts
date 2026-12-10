@@ -118,22 +118,22 @@ rust {
 
 dependencies {
     implementation("androidx.webkit:webkit:1.14.0")
-    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.activity:activity-ktx:1.10.1")
-    implementation("com.google.android.material:material:1.12.0")
+    implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
     // QR scanning (LinkPlugin.scanQr): Google Play services' scanner, the same reader as the system camera's. The
     // web view has no barcode reader of its own; without Play services the page's camera scanner is used instead.
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     // Generates the self-signed certificate for the TLS identity; Android's java.security has no
     // certificate builder.
-    testImplementation("org.bouncycastle:bcpkix-jdk18on:1.79")
-    implementation("org.java-websocket:Java-WebSocket:1.5.7")
+    testImplementation("org.bouncycastle:bcpkix-jdk18on:1.87")
+    implementation("org.java-websocket:Java-WebSocket:1.6.0")
     // The generated Kotlin bindings (uniffi.app_lib) reach the Rust core through JNA.
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
     // Local tests (app/src/test): plain JVM, plus Robolectric where real Android behaviour is needed.
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.robolectric:robolectric:4.16.1")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.5.0")
     // The real org.json for local tests: android.jar only has stubs, and the dispatch tests send
     // real packets.
