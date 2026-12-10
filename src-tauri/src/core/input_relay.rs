@@ -2,14 +2,13 @@ use crate::error::LinkError;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use socket2::{Domain, Socket, Type};
 use tokio::net::UdpSocket;
 
 use crate::core::handlers::line_permissions;
 use crate::core::input_crypto::{key_id_of, InputKey, ReplayWindow};
-use crate::core::plugins::input;
 use crate::core::transport::DeviceManager;
 
 // Low-latency path for phone input: one command line per UDP datagram (commands such as "move dx dy",
@@ -177,7 +176,12 @@ impl DeviceManager {
         raw.bind(&SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), INPUT_RELAY_PORT).into())?;
         let socket = UdpSocket::from_std(raw.into())?;
         log::info!("Input relay listening on UDP port {}", INPUT_RELAY_PORT);
+        self.serve_input_relay(socket);
+        Ok(())
+    }
 
+    /// Opens and acts on the input datagrams arriving on `socket` (the fixed port, or a test's own).
+    pub(crate) fn serve_input_relay(self: &Arc<Self>, socket: UdpSocket) {
         let manager = self.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 2048];
@@ -202,7 +206,6 @@ impl DeviceManager {
                 }
             }
         });
-        Ok(())
     }
 
     /// Every token a UDP input datagram may currently be sealed with: paired sessions', admitted
@@ -210,6 +213,7 @@ impl DeviceManager {
     async fn live_input_tokens(&self) -> Vec<String> {
         let mut tokens: Vec<String> = self.net.active_peers.read().await.values().filter(|p| p.trusted).map(|p| p.input_token.clone()).collect();
         tokens.extend(self.input_guest_tokens());
+        #[cfg(desktop)]
         tokens.extend(self.joystick_tokens());
         tokens
     }
@@ -241,9 +245,10 @@ impl DeviceManager {
     }
 
     async fn input_sender(&self, ip: &str, token: &str) -> Option<InputSender> {
+    // Keyed by the token: devices reached over the internet all show at the tunnel's address.
     if let Ok(cache) = self.net.input_relay.senders.lock()
-        && let Some((cached_token, sender, at)) = cache.get(ip)
-            && cached_token == token && at.elapsed() < SENDER_TTL {
+        && let Some((cached_ip, sender, at)) = cache.get(token)
+            && (matches!(sender, InputSender::Paired(_)) || cached_ip == ip) && at.elapsed() < SENDER_TTL {
                 return Some(sender.clone());
             }
     let found = self.resolve_input_sender(ip, token).await;
@@ -251,7 +256,7 @@ impl DeviceManager {
         if cache.len() >= 64 {
             cache.retain(|_, (_, _, at)| at.elapsed() < SENDER_TTL);
         }
-        cache.insert(ip.to_string(), (token.to_string(), sender.clone(), std::time::Instant::now()));
+        cache.insert(token.to_string(), (ip.to_string(), sender.clone(), std::time::Instant::now()));
     }
     found
     }
@@ -259,12 +264,14 @@ impl DeviceManager {
     async fn resolve_input_sender(&self, ip: &str, token: &str) -> Option<InputSender> {
         let (paired, why) = {
             let peers = self.net.active_peers.read().await;
-            let paired = peers.values().find(|p| p.trusted && p.input_token == token && p.ip == ip).map(|p| p.device_id.clone());
+            // The token's key sealed the line, so it names the device; the address is not checked (every
+            // device reached over the internet shows at the tunnel's).
+            let paired = peers.values().find(|p| p.trusted && p.input_token == token).map(|p| p.device_id.clone());
             // Only worked out for the log line below, when the line is refused.
             let why = if paired.is_some() {
                 ""
-            } else if let Some(p) = peers.values().find(|p| p.input_token == token) {
-                if !p.trusted { "the token's device is not paired" } else { "the token's device is connected from another address" }
+            } else if peers.values().any(|p| p.input_token == token) {
+                "the token's device is not paired"
             } else if peers.values().any(|p| p.ip == ip) {
                 "a connected device sent an unknown or old token"
             } else {
@@ -296,7 +303,8 @@ impl DeviceManager {
     }
 
     pub(crate) async fn handle_input_line(&self, ip: &str, token: &str, line: &str) {
-        // Controller state goes straight to the joystick helper, which checks its own tokens.
+        // Controller state goes straight to the joystick helper, which checks its own tokens (a PC hosts them).
+        #[cfg(desktop)]
         if let Some(state) = line.strip_prefix("js ") {
             self.joystick_state(ip, token, state).await;
             return;
@@ -312,7 +320,7 @@ impl DeviceManager {
         for (slot, word) in words.iter_mut().zip(line.split_whitespace()) {
             *slot = word;
         }
-        let num = |i: usize| words[i].parse::<f64>().ok();
+        let num = |i: usize| words[i].parse::<f64>().ok().filter(|v| v.is_finite());
         let presenting = needs == ["presenter"];
 
         if let InputSender::Paired(id) = &sender {
@@ -334,36 +342,63 @@ impl DeviceManager {
             // Handed to the dot's own task: opening its window can take a while, and this runs on the
             // one task that receives every phone's input.
             "pmove" => {
-                if let (Some(dx), Some(dy)) = (num(1), num(2)) {
-                    effects.presenter_move(self.app_handle().await.as_ref(), dx, dy);
+                let step = |i: usize| crate::core::input_line::presenter_step(words[i]);
+                if let (Some(dx), Some(dy)) = (step(1), step(2)) {
+                    effects.presenter_move(self, dx, dy);
                 }
             }
-            "pstop" => effects.presenter_stop(self.app_handle().await.as_ref()),
+            "pstop" => effects.presenter_stop(self),
             "dig" => {
                 let (Some(x), Some(y)) = (num(1), num(2)) else { return };
                 let touching = words[3] == "true";
                 let (width, height) = self.digitizer_size().await;
-                let (screen_w, screen_h) = input::screen_size();
+                let screen = self.screen_size().unwrap_or(crate::core::platform::ScreenSize { width: 1920.0, height: 1080.0 });
+                let (screen_w, screen_h) = (screen.width, screen.height);
                 let rx = (x / width.max(1.0)).clamp(0.0, 1.0);
                 let ry = (y / height.max(1.0)).clamp(0.0, 1.0);
-                effects.input(&format!("setpos {} {}", (rx * screen_w).round(), (ry * screen_h).round()));
-                effects.input(&format!("touch {}", touching));
+                effects.input(self, &format!("setpos {} {}", (rx * screen_w).round(), (ry * screen_h).round()));
+                effects.input(self, &format!("touch {}", touching));
             }
             // special / move / click / hold / release / scroll / key / unicode / undo / redo
-            _ => effects.input(line),
+            _ => effects.input(self, line),
         }
+    }
+
+    /// The platform's screen in pixels; None when it does not know (or its adapter failed).
+    pub(crate) fn screen_size(&self) -> Option<crate::core::platform::ScreenSize> {
+        let controls = self.platform().controls.clone();
+        crate::core::platform::guarded(|| controls.screen_size()).flatten()
+    }
+
+    /// Where input for `device_id` goes and the token it is sealed with: a paired device's own token, else the
+    /// host this device joined as a guest when `device_id` is its address (with or without a port).
+    pub(crate) async fn input_target(&self, device_id: &str) -> Result<(SocketAddr, String), LinkError> {
+        let paired = self.net.active_peers.read().await.get(device_id).map(|peer| peer.peer_input_token.clone());
+        if let Some(token) = paired {
+            let token = token.ok_or_else(|| format!("Device {} has not enabled input yet", device_id))?;
+            let to = self.endpoint(device_id, crate::core::internet::Service::InputRelay).await;
+            return Ok((to.ok_or_else(|| format!("Device {} is not connected", device_id))?, token));
+        }
+        let host = device_id.parse::<SocketAddr>().map(|a| a.ip()).or_else(|_| device_id.parse()).map_err(|_| format!("Device {} is not connected", device_id))?;
+        let token = self.guest_session_token(&host.to_string()).ok_or_else(|| format!("Device {} is not connected", device_id))?;
+        Ok((SocketAddr::new(host, INPUT_RELAY_PORT), token))
     }
 
     /// Sends one input line to a paired phone's input relay (desktop acting as the controller),
     /// sealed with the token the phone issued for this connection.
     pub async fn send_input_line(&self, device_id: &str, line: &str) -> Result<(), LinkError> {
-        let (ip, token, live) = {
-            let peers = self.net.active_peers.read().await;
-            let peer = peers.get(device_id).ok_or_else(|| format!("Device {} is not connected", device_id))?;
-            let token = peer.peer_input_token.clone().ok_or_else(|| format!("Device {} has not enabled input yet", device_id))?;
-            let live: Vec<String> = peers.values().filter_map(|p| p.peer_input_token.clone()).collect();
-            (peer.ip.clone(), token, live)
-        };
+        let (to, token) = self.input_target(device_id).await?;
+        self.send_sealed_to(to, &token, line).await
+    }
+
+    /// Seals `line` with `token` and sends it to the input relay at `to`.
+    pub(crate) async fn send_sealed_to(&self, to: SocketAddr, token: &str, line: &str) -> Result<(), LinkError> {
+        // Every token this device still sends with (paired devices', a joined guest host's, a joystick host's),
+        // so pruning the counters never restarts one a receiver still holds.
+        let mut live: Vec<String> = self.net.active_peers.read().await.values().filter_map(|p| p.peer_input_token.clone()).collect();
+        live.extend(self.joined_guest_token());
+        live.extend(self.joystick_client_token());
+        live.push(token.to_string());
         let socket = match self.net.input_relay.send_socket.get() {
             Some(s) => s,
             None => {
@@ -371,8 +406,8 @@ impl DeviceManager {
                 self.net.input_relay.send_socket.get_or_init(|| bound)
             }
         };
-        let datagram = InputKey::derive(&token).seal(self.net.input_relay.next_send_counter(&token, &live), line);
-        socket.send_to(&datagram, (ip.as_str(), INPUT_RELAY_PORT)).map_err(LinkError::other)?;
+        let datagram = InputKey::derive(token).seal(self.net.input_relay.next_send_counter(token, &live), line);
+        socket.send_to(&datagram, to).map_err(LinkError::other)?;
         Ok(())
     }
 }

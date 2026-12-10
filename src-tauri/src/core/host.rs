@@ -3,16 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tauri::Emitter;
 
 use crate::core::packet::LinkPacket;
-use crate::core::{camera_rx, openh264_lib, rtc_share};
+#[cfg(desktop)]
+use crate::core::camera_rx;
+use crate::core::rtc_share;
+use crate::core::platform::VideoSource;
 use crate::core::permissions::PermissionStore;
-use crate::core::plugins::media::{self, Session};
-use crate::core::plugins::power::{self, Battery};
-use crate::core::plugins::volume::{self, Sink};
-use crate::core::plugins::{clipboard, location, screensaver};
-use crate::core::sysevents;
+use crate::core::platform::{Battery, Session, Sink};
 use crate::core::transport::DeviceManager;
 
 // The rest of DeviceManager's hosting, by area: what this PC streams (screens.rs) and the system state it
@@ -47,8 +45,9 @@ pub struct PluginState {
     // their own monitor when others come and go, so nobody else's windows move.
     pub(crate) screens: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicU32>>,
     // The virtual monitor each phone switched on; dropping a lease removes only that phone's monitor.
-    pub(crate) display_leases: std::collections::HashMap<String, crate::core::display_helper::DisplayLease>,
+    pub(crate) display_leases: std::collections::HashMap<String, Box<dyn std::any::Any + Send>>,
     // Phones whose camera this PC receives natively for the virtual webcam (see camera_rx.rs).
+    #[cfg(desktop)]
     pub(crate) camera_rx: std::collections::HashMap<String, CameraRx>,
     // When the UI was last asked to download the H.264 component, so a viewer's retries do not stack prompts.
     pub(crate) h264_prompted_at: Option<std::time::Instant>,
@@ -62,12 +61,16 @@ pub struct PluginState {
     // newest per sink is applied, and one reply goes out once the drag settles (apply_volume_requests).
     pub(crate) volume_pending: std::collections::HashMap<String, VolumeRequest>,
     pub(crate) volume_worker: bool,
-    // The Windows change subscriptions for volume and media, alive only while a paired device is
-    // connected (refresh_state_watchers), and where they deliver (set once by start_watchers).
-    pub(crate) volume_watch: Option<volume::Watcher>,
-    pub(crate) media_watch: Option<media::Watcher>,
-    pub(crate) volume_events: Option<tokio::sync::mpsc::UnboundedSender<()>>,
-    pub(crate) media_events: Option<tokio::sync::mpsc::UnboundedSender<Vec<Session>>>,
+    // Whether the platform is reporting device changes (only while a paired device is connected, core/device.rs).
+    pub(crate) device_watching: bool,
+    // The lock state last told to paired devices.
+    pub(crate) locked: Option<bool>,
+    // Apps whose notification icon each device already got on its current connection.
+    pub(crate) icons_sent: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// The notifications that were shown (not secret), so only their removals are forwarded.
+    pub(crate) mirrored_notifications: std::collections::HashSet<String>,
+    // This phone's call, as told to paired devices (core/device.rs).
+    pub(crate) call: crate::core::device::CallTrack,
     // Set by a media control until the state that follows it has been sent (see media_control_sent);
     // the number tells a later control's wait apart from an earlier one's.
     pub(crate) media_control: Option<u64>,
@@ -100,11 +103,16 @@ pub(crate) struct Capture {
     handle: tokio::task::AbortHandle,
     started: std::time::Instant,
     display: crate::core::rtc_share::Display,
+    /// What it streams (a phone steers only its shared screen, never its camera).
+    source: VideoSource,
+    /// Set once the picture started (on a phone: after its user agreed); until then no tap may land.
+    live: Arc<std::sync::atomic::AtomicBool>,
     // Where this phone's WebRTC answer and ICE candidates go.
     signals: tokio::sync::mpsc::UnboundedSender<crate::core::rtc_share::Signal>,
 }
 
 /// A running native camera session from one phone.
+#[cfg(desktop)]
 pub(crate) struct CameraRx {
     handle: tokio::task::AbortHandle,
     // Where the phone's WebRTC offer and ICE candidates go.
@@ -113,6 +121,16 @@ pub(crate) struct CameraRx {
 }
 
 impl PluginState {
+    #[cfg(desktop)]
+    fn receives_camera(&self, device_id: &str) -> bool {
+        self.camera_rx.contains_key(device_id)
+    }
+
+    #[cfg(mobile)]
+    fn receives_camera(&self, _device_id: &str) -> bool {
+        false
+    }
+
     /// Ends a phone's screen-share session and gives its screen up. Only this phone's virtual
     /// monitor is switched off, so the other phones' screens are left exactly as they are.
     fn drop_capture(&mut self, device_id: &str) {
@@ -188,13 +206,11 @@ impl DeviceManager {
     }
 
     async fn emit(&self, event: &str, payload: Value) {
-        if let Some(app) = self.app_handle().await {
-            let _ = app.emit(event, payload);
-        }
+        crate::core::events::emit(event, payload);
     }
 
     pub(crate) async fn toast(&self, title: &str, body: &str) {
-        self.effects().toast(self.app_handle().await.as_ref(), title, body);
+        self.effects().toast(title, body);
     }
 
     // These read the peer table directly, not connected_peers (which also takes the plugin state's
@@ -208,7 +224,7 @@ impl DeviceManager {
         self.net.active_peers.read().await.values().find(|p| p.trusted && p.ip == ip).map(|p| p.device_id.clone())
     }
 
-    async fn broadcast_permitted(&self, key: &str, packet: impl Fn() -> LinkPacket) {
+    pub(crate) async fn broadcast_permitted(&self, key: &str, packet: impl Fn() -> LinkPacket) {
         for id in self.paired_peer_ids().await {
             if self.allowed(&id, key) {
                 let _ = self.send_link_packet(&id, packet()).await;
@@ -216,7 +232,7 @@ impl DeviceManager {
         }
     }
 
-    async fn broadcast_paired(&self, packet: impl Fn() -> LinkPacket) {
+    pub(crate) async fn broadcast_paired(&self, packet: impl Fn() -> LinkPacket) {
         for id in self.paired_peer_ids().await {
             let _ = self.send_link_packet(&id, packet()).await;
         }
@@ -236,7 +252,8 @@ impl DeviceManager {
 
     /// Tells one peer which of this device's features it may currently use.
     pub async fn push_capabilities(&self, device_id: &str) {
-        let capabilities = self.permissions().lock().map(|p| p.effective(device_id)).unwrap_or_default();
+        let implemented = self.implemented_keys().await;
+        let capabilities = self.permissions().lock().map(|p| p.effective(device_id, &implemented)).unwrap_or_default();
         let _ = self.send_link_packet(device_id, LinkPacket::new("link.capabilities", json!({ "capabilities": capabilities }))).await;
     }
 
@@ -246,12 +263,14 @@ impl DeviceManager {
         }
     }
 
+    #[cfg(desktop)]
     pub(crate) fn command_list_packet(&self) -> LinkPacket {
         let list = self.stores.run_commands.lock().map(|c| c.all()).unwrap_or_default();
         LinkPacket::new("link.runcommand", json!({ "commandList": serde_json::to_string(&list).unwrap_or_default(), "canAddCommand": false }))
     }
 
     /// Re-sends the command whitelist to every peer allowed to see it (after the user edits it).
+    #[cfg(desktop)]
     pub async fn broadcast_command_list(&self) {
         self.broadcast_permitted("runcommand", || self.command_list_packet()).await;
     }
@@ -270,24 +289,27 @@ impl DeviceManager {
         }
         self.push_capabilities(device_id).await;
         self.push_input_token(device_id).await;
+        // The platform reports changes while a paired device is connected.
+        self.refresh_device_watch().await;
+        // A new connection gets each app's notification icon again.
+        self.plugin_state.lock().await.icons_sent.remove(device_id);
         // The loopback transport tests (tests/transport_tls.rs) pair two in-process devices; they must not
-        // start this PC's audio, display or location readers.
-        if cfg!(test) {
-            return;
+        // keep this PC's display awake.
+        if !cfg!(test) {
+            self.refresh_screensaver().await;
         }
-        // The volume and media watchers do not run while nothing is paired and connected: this starts
-        // them (with the display setting) and reads volume and media fresh, since nothing was heard.
-        self.refresh_screensaver().await;
-        if self.allowed(device_id, "systemvolume") {
-            self.refresh_volume().await;
+        // Read fresh (nothing was heard while no device was connected) and only for this device: the others
+        // hear of a change through the platform's reports.
+        let sinks = if self.allowed(device_id, "systemvolume") { self.effects().volume_sinks(self).await } else { Vec::new() };
+        let sessions = if self.allowed(device_id, "mpris") { self.effects().media_sessions(self).await } else { Vec::new() };
+        {
+            let mut state = self.plugin_state.lock().await;
+            if !sinks.is_empty() && !state.volume_worker {
+                state.volume = sinks.clone();
+            }
+            state.media = sessions.clone();
         }
-        if self.allowed(device_id, "mpris") {
-            self.refresh_media().await;
-        }
-        let (battery, sinks, sessions) = {
-            let state = self.plugin_state.lock().await;
-            (state.battery, state.volume.clone(), state.media.clone())
-        };
+        let battery = self.read_device(|d| d.battery()).await;
         if let Some(b) = battery {
             let _ = self.send_link_packet(device_id, battery_packet(b)).await;
         }
@@ -298,20 +320,32 @@ impl DeviceManager {
             let _ = self.send_link_packet(device_id, media_packet(&sessions)).await;
         }
         if self.allowed(device_id, "clipboard") {
-            let (content, timestamp) = clipboard::snapshot();
+            let current = self.read_device(|d| d.clipboard()).await;
+            let (content, timestamp) = self.features.clipboard.snapshot(current);
             let _ = self
                 .send_link_packet(device_id, LinkPacket::new("link.clipboard.connect", json!({ "content": content, "timestamp": timestamp })))
                 .await;
         }
+        if self.allowed(device_id, "flashlight")
+            && let Some(on) = self.read_device(|d| d.torch()).await
+        {
+            let _ = self.send_link_packet(device_id, crate::core::device::torch_packet(on)).await;
+        }
+        if self.allowed(device_id, "dnd")
+            && let Some(dnd) = self.read_device(|d| d.dnd()).await
+        {
+            let _ = self.send_link_packet(device_id, crate::core::device::dnd_packet(dnd)).await;
+        }
+        // Only a PC hosts a command list; a phone just asks for the peer's.
+        #[cfg(desktop)]
         if self.allowed(device_id, "runcommand") {
             let _ = self.send_link_packet(device_id, self.command_list_packet()).await;
         }
-        // Mesh case: the peer may host its own command list.
         let _ = self.send_link_packet(device_id, LinkPacket::new("link.runcommand.request", json!({ "requestCommandList": true }))).await;
         // "Last seen": a device allowed to locate this one gets the newest remembered position, so it
         // still has one if this laptop is later lost. Last, and with a short timeout: this is not a search.
         if self.allowed(device_id, "location")
-            && let Ok(Ok(fix)) = tokio::task::spawn_blocking(|| location::locate(Duration::from_secs(6 * 3600), Duration::from_secs(3), false)).await
+            && let Ok(fix) = self.effects().locate(self, Duration::from_secs(6 * 3600), Duration::from_secs(3), false).await
         {
             let _ = self.send_link_packet(device_id, LinkPacket::new("link.location", fix)).await;
         }
@@ -356,7 +390,7 @@ impl DeviceManager {
         self.net.input_relay.forget_input_senders();
         match key {
             "remotecontrol" => {
-                self.stop_screen_share(device_id).await;
+                self.end_stream_for_revoke(device_id, |source| matches!(source, VideoSource::Screen { .. })).await;
                 self.kick_paired_input_guest(device_id, &["remotecontrol", "extendscreen"]).await;
             }
             "remoteinput" => {
@@ -367,7 +401,9 @@ impl DeviceManager {
                 self.release_presenter(device_id).await;
                 self.kick_paired_input_guest(device_id, &["presenter"]).await;
             }
+            #[cfg(desktop)]
             "joystick" => self.kick_paired_joystick(device_id).await,
+            "camera" => self.end_stream_for_revoke(device_id, |source| matches!(source, VideoSource::Camera { .. })).await,
             _ => return,
         }
         self.clear_input_activity(device_id).await;
@@ -412,7 +448,7 @@ impl DeviceManager {
         let live = {
             let state = self.plugin_state.lock().await;
             state.captures.contains_key(device_id)
-                || state.camera_rx.contains_key(device_id)
+                || state.receives_camera(device_id)
                 || state.input_activity.iter().any(|((id, _), at)| id == device_id && at.elapsed() < INPUT_LIVE_WINDOW)
         };
         live || self.audio_sink_serves(device_id)
@@ -420,8 +456,8 @@ impl DeviceManager {
 
     pub async fn clear_input_activity(&self, device_id: &str) {
         let mut state = self.plugin_state.lock().await;
+        // Input only: a stream ends where its own switch, stop or kick says so, not when a touchpad or presenter stops.
         state.input_activity.retain(|(id, _), _| id != device_id);
-        state.drop_capture(device_id);
         if state.presenter.as_ref().is_some_and(|c| c.key == device_id) {
             state.presenter = None;
         }

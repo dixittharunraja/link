@@ -9,7 +9,7 @@ export function errorMessage(err: unknown, fallback = 'unknown error'): string {
   return fallback;
 }
 
-/** The codes native code rejects with (core/error.rs on the desktop, LinkErrorCode.java on the phone). */
+/** The codes native code rejects with (core/error.rs). */
 export type LinkErrorCode = 'cancelled' | 'version' | 'unsupported' | 'permissionDenied' | 'notFound' | 'refused' | 'unreachable' | 'other';
 
 const CODES: readonly string[] = ['cancelled', 'version', 'unsupported', 'permissionDenied', 'notFound', 'refused', 'unreachable', 'other'];

@@ -3,7 +3,7 @@ package in.rodix.link;
 // Starts Link without a screen after the phone boots, or after Link is updated, so paired devices can
 // reach it again without the user opening the app first. Only with "Start with the phone" on (the
 // default) and at least one paired device: with nothing to connect to, there is no reason to run.
-// LinkForegroundService starts LinkCore. Both broadcasts are allowed to start a foreground service from
+// LinkForegroundService starts the core. Both broadcasts are allowed to start a foreground service from
 // the background, and the service's base type (connectedDevice) may be started from boot.
 public class LinkBootReceiver extends android.content.BroadcastReceiver {
     private static final String TAG = "LinkBootReceiver";
@@ -17,8 +17,8 @@ public class LinkBootReceiver extends android.content.BroadcastReceiver {
             return;
         }
         try {
-            if (!LinkSettings.startsAtBoot(context)) return;
-            if (LinkTrustStore.getInstance(context).list().isEmpty()) return;
+            LinkRustCore.start(context);
+            if (!LinkRustCore.startsAtBoot()) return;
             androidx.core.content.ContextCompat.startForegroundService(
                 context, new android.content.Intent(context, LinkForegroundService.class));
         } catch (Exception e) {

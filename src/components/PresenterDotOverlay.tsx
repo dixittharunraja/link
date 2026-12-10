@@ -7,7 +7,7 @@ const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 // each move or stop through this ref.
 export type PresenterMoveHandler = (dx: number, dy: number, stop: boolean) => void;
 
-// Matches HIDE_AFTER in src-tauri/src/core/presenter.rs: the dot hides shortly after motion stops
+// Matches HIDE_AFTER_MS in src-tauri/src/core/platform/windows/presenter.rs: the dot hides shortly after motion stops
 // and reappears on the next move.
 const PRESENTER_HIDE_DELAY_MS = 500;
 
@@ -17,7 +17,7 @@ interface PresenterDotOverlayProps {
 }
 
 // Android's in-app fallback dot (when Link may not draw over other apps): a bare dot with no chrome.
-// The desktop draws its own in a native click-through window (core/presenter.rs); here the dot
+// The desktop draws its own in a native click-through window (core/platform/windows/presenter.rs); here the dot
 // renders in the app's WebView with pointer-events: none so it never blocks touches.
 const PresenterDotOverlay: React.FC<PresenterDotOverlayProps> = ({ moveHandlerRef, onClose }) => {
   const posRef = useRef({ x: 0.5, y: 0.5 });

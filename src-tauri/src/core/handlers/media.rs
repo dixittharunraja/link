@@ -35,7 +35,7 @@ pub(super) async fn on_volume(manager: &Arc<DeviceManager>, device_id: &str, kin
         Some(sink) => manager.queue_volume_request(sink, percent, request.muted).await,
         // No change asked for: the current state.
         None => {
-            let sinks = manager.effects().volume_sinks().await;
+            let sinks = manager.effects().volume_sinks(manager).await;
             let _ = manager.send_link_packet(device_id, crate::core::host::volume_packet(&sinks)).await;
         }
     }
@@ -46,7 +46,7 @@ pub(super) async fn on_mpris(manager: &Arc<DeviceManager>, kind: &str, body: &Va
     match request.action {
         Some(action) => {
             manager.media_control_sent().await;
-            manager.effects().media_control(request.player, action).await;
+            manager.effects().media_control(manager, request.player, action).await;
         }
         None => manager.broadcast_media().await,
     }

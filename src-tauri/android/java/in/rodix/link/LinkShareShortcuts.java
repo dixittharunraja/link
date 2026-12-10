@@ -37,8 +37,8 @@ final class LinkShareShortcuts {
     public static void refreshShortcutsIfChanged(Context context, LinkDeviceManager dm) {
         StringBuilder signature = new StringBuilder();
         java.util.Map<String, String> liveTypes = knownTypes(context, dm);
-        for (LinkTrustStore.TrustedDevice d : dm.getTrustStore().list()) {
-            signature.append(d.deviceId).append('=').append(d.deviceName).append('=').append(typeFor(context, liveTypes, d.deviceId)).append(';');
+        for (uniffi.app_lib.PairedDevice d : dm.paired()) {
+            signature.append(d.getDeviceId()).append('=').append(d.getDeviceName()).append('=').append(typeFor(context, liveTypes, d.getDeviceId())).append(';');
         }
         String now = signature.toString();
         if (now.equals(publishedSignature)) return;
@@ -59,17 +59,17 @@ final class LinkShareShortcuts {
             if (max <= 0) max = 4;
             int rank = 0;
             java.util.Map<String, String> liveTypes = knownTypes(app, dm);
-            for (LinkTrustStore.TrustedDevice d : dm.getTrustStore().list()) {
+            for (uniffi.app_lib.PairedDevice d : dm.paired()) {
                 if (list.size() >= max) break;
-                androidx.core.graphics.drawable.IconCompat icon = deviceIcon(typeFor(app, liveTypes, d.deviceId));
-                String label = (d.deviceName != null && !d.deviceName.isEmpty() ? d.deviceName : "Device") + " (Link)";
+                androidx.core.graphics.drawable.IconCompat icon = deviceIcon(typeFor(app, liveTypes, d.getDeviceId()));
+                String label = (d.getDeviceName() != null && !d.getDeviceName().isEmpty() ? d.getDeviceName() : "Device") + " (Link)";
                 Intent intent = new Intent(app, ShareActivity.class).setAction(Intent.ACTION_SEND);
                 androidx.core.app.Person person = new androidx.core.app.Person.Builder()
                         .setName(label)
-                        .setKey(SHORTCUT_PREFIX + d.deviceId)
+                        .setKey(SHORTCUT_PREFIX + d.getDeviceId())
                         .setIcon(icon)
                         .build();
-                list.add(new androidx.core.content.pm.ShortcutInfoCompat.Builder(app, SHORTCUT_PREFIX + d.deviceId)
+                list.add(new androidx.core.content.pm.ShortcutInfoCompat.Builder(app, SHORTCUT_PREFIX + d.getDeviceId())
                         .setShortLabel(label)
                         .setLongLabel(label)
                         .setLongLived(true)
@@ -97,12 +97,13 @@ final class LinkShareShortcuts {
         android.content.SharedPreferences prefs = context.getApplicationContext().getSharedPreferences(TYPES_PREFS, Context.MODE_PRIVATE);
         android.content.SharedPreferences.Editor edit = null;
         java.util.Map<String, String> live = new java.util.HashMap<>();
-        for (LinkDeviceManager.ConnectedPeerInfo info : dm.connectedPeers()) {
-            if (!info.trusted || info.identity == null || info.identity.deviceType == null || info.identity.deviceType.isEmpty()) continue;
-            live.put(info.identity.deviceId, info.identity.deviceType);
-            if (!info.identity.deviceType.equals(prefs.getString(info.identity.deviceId, null))) {
+        for (uniffi.app_lib.ConnectedPeer peer : dm.connectedPeers()) {
+            String id = peer.getDeviceId(), type = peer.getDeviceType();
+            if (!peer.getTrusted() || type.isEmpty()) continue;
+            live.put(id, type);
+            if (!type.equals(prefs.getString(id, null))) {
                 if (edit == null) edit = prefs.edit();
-                edit.putString(info.identity.deviceId, info.identity.deviceType);
+                edit.putString(id, type);
             }
         }
         if (edit != null) edit.apply();

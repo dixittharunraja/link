@@ -16,14 +16,18 @@ const SIGNAL: &str = "link.remotecontrol.signal";
 
 pub(super) const ROUTES: &[Route] = &[Route { packet_type: SIGNAL, gate: Gate::Paired, denied: Denied::Drop, handler: Handler::RemoteControlSignal, to_ui: false }];
 
-/// A viewer asking for this screen. The UI sees it too.
+/// A viewer asking for this screen.
 pub(super) const REQUEST: Route = Route {
     packet_type: SIGNAL,
     gate: Gate::Permission("remotecontrol"),
     denied: Denied::Reply(denied),
     handler: Handler::ScreenShareRequest,
-    to_ui: true,
+    // The handler says whether the UI sees it (see DeviceManager::on_screen_request).
+    to_ui: false,
 };
+
+/// A viewer asking for this phone's camera: its own switch.
+pub(super) const CAMERA_REQUEST: Route = Route { gate: Gate::Permission("camera"), ..REQUEST };
 
 fn denied(_: &Value) -> LinkPacket {
     LinkPacket::new(SIGNAL, json!({ "type": "denied" }))
@@ -31,7 +35,10 @@ fn denied(_: &Value) -> LinkPacket {
 
 /// The request route for a signal that is a request.
 pub(super) fn refine(route: Route, body: &Value) -> Route {
-    if route.packet_type == SIGNAL && body.get("type").and_then(Value::as_str) == Some("request") { REQUEST } else { route }
+    if route.packet_type != SIGNAL || body.get("type").and_then(Value::as_str) != Some("request") {
+        return route;
+    }
+    if body.get("source").and_then(Value::as_str) == Some("camera") { CAMERA_REQUEST } else { REQUEST }
 }
 
 /// Returns whether a session here took the signal; otherwise it is the UI's.
@@ -45,9 +52,12 @@ pub(super) async fn on_signal(manager: &Arc<DeviceManager>, device_id: &str, bod
             manager.forward_rtc_signal(device_id, body).await || camera
         }
         Some("stop") => {
-            manager.stop_screen_share(device_id).await;
-            manager.clear_input_activity(device_id).await;
-            // The UI also needs to see it.
+            // On a phone, while it streams to someone, only that viewer may end it. Another device's stop (a PC
+            // this phone watches, ending its own stream) still reaches the UI, which tells the two apart.
+            if !manager.hosting_another(device_id).await {
+                manager.stop_screen_share(device_id).await;
+                manager.clear_input_activity(device_id).await;
+            }
             false
         }
         _ => false,

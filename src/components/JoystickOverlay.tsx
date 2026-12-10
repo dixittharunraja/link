@@ -7,6 +7,8 @@ import { useJoystickSession } from './joystick/useJoystickSession';
 import { ClassicLayout, CustomLayout, DrivingLayout, SystemControls } from './joystick/PadLayouts';
 import { JoystickSettingsModal } from './joystick/JoystickSettingsModal';
 import type { Skin } from './joystick/PadControls';
+import { TurboBits } from './joystick/TouchButton';
+import type { TurboSettings } from '../types/joystick';
 import './joystick/joystick.css';
 import '../i18n/en/tools';
 
@@ -19,6 +21,9 @@ interface JoystickOverlayProps {
   // Global rather than per-layout: it is a preference about the phone, not a control scheme.
   haptics: boolean;
   onHapticsChange: (haptics: boolean) => void;
+  // Global too: which buttons repeat while held, and how fast.
+  turbo: TurboSettings;
+  onTurboChange: (turbo: TurboSettings) => void;
   // 'classic', 'driving', or a customPresets[].id.
   layout: JoystickLayout;
   onLayoutChange: (layout: JoystickLayout) => void;
@@ -41,13 +46,13 @@ interface JoystickOverlayProps {
 
 /** The full-screen touch gamepad a phone shows while it controls a PC. */
 const JoystickOverlay: React.FC<JoystickOverlayProps> = ({
-  host, skin, onSkinChange, haptics, onHapticsChange, layout, onLayoutChange, modes, onModesChange,
+  host, skin, onSkinChange, haptics, onHapticsChange, turbo, onTurboChange, layout, onLayoutChange, modes, onModesChange,
   customPresets, onCreatePreset, onDeletePreset, onRenamePreset, onUpdatePreset, onClose, onDisconnected,
 }) => {
   const { className, transformDelta } = useLandscapeOrientation();
   const [editing, setEditing] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const pad = useJoystickSession({ host, haptics, editing, onClose, onDisconnected });
+  const pad = useJoystickSession({ host, haptics, turbo, editing, onClose, onDisconnected });
 
   // Keeps the touch controls' raw-to-visual mapping in sync with the current landscape orientation.
   useEffect(() => {
@@ -92,13 +97,15 @@ const JoystickOverlay: React.FC<JoystickOverlayProps> = ({
         onOpenSettings={() => setSettingsOpen(true)}
       />
 
-      {activePreset ? (
-        <CustomLayout {...layoutProps} preset={activePreset} editing={editing} onPlacementChange={setPlacement} />
-      ) : layout === 'driving' ? (
-        <DrivingLayout {...layoutProps} />
-      ) : (
-        <ClassicLayout {...layoutProps} />
-      )}
+      <TurboBits.Provider value={turbo.buttons}>
+        {activePreset ? (
+          <CustomLayout {...layoutProps} preset={activePreset} editing={editing} onPlacementChange={setPlacement} />
+        ) : layout === 'driving' ? (
+          <DrivingLayout {...layoutProps} />
+        ) : (
+          <ClassicLayout {...layoutProps} />
+        )}
+      </TurboBits.Provider>
 
       {settingsOpen && (
         <JoystickSettingsModal
@@ -106,6 +113,8 @@ const JoystickOverlay: React.FC<JoystickOverlayProps> = ({
           onSkinChange={onSkinChange}
           haptics={haptics}
           onHapticsChange={onHapticsChange}
+          turbo={turbo}
+          onTurboChange={onTurboChange}
           layout={layout}
           onLayoutChange={onLayoutChange}
           modes={modes}

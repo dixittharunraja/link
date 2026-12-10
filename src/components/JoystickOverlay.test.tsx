@@ -28,6 +28,8 @@ function renderPad(over: Partial<Props> = {}) {
     onSkinChange: vi.fn(),
     haptics: false,
     onHapticsChange: vi.fn(),
+    turbo: { buttons: 0, speed: 'normal' },
+    onTurboChange: vi.fn(),
     layout: 'classic',
     onLayoutChange: vi.fn(),
     modes: { ...DEFAULT_ACTIVE_MODES },
@@ -52,7 +54,7 @@ function lastState(): number[] {
   });
   const call = fakeLink.mock('sendJoystickState').mock.lastCall;
   if (!call) throw new Error('no state sent');
-  return call.slice(1) as number[];
+  return call.slice(1, 8) as number[];
 }
 
 const press = (el: Element) => fireEvent.touchStart(el, { changedTouches: [{ identifier: 9, clientX: 0, clientY: 0 }] });
@@ -126,12 +128,6 @@ describe('JoystickOverlay input mapping', () => {
     expect(lastState()[4]).toBe(0);
     press(screen.getByText('RT'));
     expect(lastState()[5]).toBe(255);
-  });
-
-  it('vibrates on button presses when haptics are on', () => {
-    renderPad({ haptics: true });
-    press(screen.getByText('A'));
-    expect(fakeLink.mock('vibrate')).toHaveBeenCalledWith(60, 15);
   });
 
   it('uses shape labels for the other skin', () => {
@@ -253,7 +249,7 @@ describe('Joystick settings', () => {
   it('changes skin, haptics, layout and trigger and stick modes', async () => {
     const { user, dialog, props } = await openSettings();
     const d = within(dialog);
-    await user.click(d.getByRole('button', { name: 'Shapes' }));
+    await user.click(d.getByRole('button', { name: 'PlayStation' }));
     expect(props.onSkinChange).toHaveBeenCalledWith('ps');
     await user.click(d.getByRole('button', { name: 'On' }));
     expect(props.onHapticsChange).toHaveBeenCalledWith(true);
@@ -269,6 +265,17 @@ describe('Joystick settings', () => {
     expect(props.onModesChange).toHaveBeenCalledWith({ rsSensitivity: 80 });
     await user.click(d.getByRole('button', { name: '+ New preset' }));
     expect(props.onCreatePreset).toHaveBeenCalled();
+  });
+
+  it('sets buttons to turbo and marks them on the pad', async () => {
+    const { user, dialog, props, view } = await openSettings({ turbo: { buttons: BTN.A, speed: 'normal' } });
+    const turbo = within(within(dialog).getByRole('group', { name: 'Turbo' }));
+    expect(turbo.getByRole('button', { name: 'A' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(turbo.getByRole('button', { name: 'RB' }));
+    expect(props.onTurboChange).toHaveBeenCalledWith({ buttons: BTN.A | BTN.RB, speed: 'normal' });
+    await user.click(within(dialog).getByRole('button', { name: 'Fast' }));
+    expect(props.onTurboChange).toHaveBeenCalledWith({ buttons: BTN.A, speed: 'fast' });
+    expect(view.container.querySelectorAll('.jo-turbo-badge')).toHaveLength(1);
   });
 
   it('shows sensitivity rows for pedal triggers and the wheel', async () => {

@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useLandscapeOrientation } from '../hooks/useLandscapeOrientation';
 import { useSoftKeyboard } from '../hooks/useSoftKeyboard';
 import { IS_ANDROID, IS_TV } from '../utils/platform';
@@ -12,6 +12,7 @@ import { useTitleBarInset } from './remoteView/useTitleBarInset';
 import { useViewerStream } from './remoteView/useViewerStream';
 import { useViewportSize } from './remoteView/useViewportSize';
 import { useWindowFullscreen } from './remoteView/useWindowFullscreen';
+import { link } from '../bridge/link';
 import type { RemoteControlInput } from '../types/link';
 import './remoteView/remoteView.css';
 
@@ -61,6 +62,15 @@ const RemoteControlViewer: React.FC<RemoteControlViewerProps> = ({
   const viewport = useViewportSize();
   const titleBarInset = useTitleBarInset();
   const softKeyboard = useSoftKeyboard();
+  const { setKeyboard } = softKeyboard;
+
+  // The host says when one of its text fields gains or loses focus: the phone's keyboard follows.
+  useEffect(() => {
+    if (!isLocalMobile) return undefined;
+    return link.onRemoteControlSignal((srcId, signal) => {
+      if (srcId === deviceId && signal?.type === 'textFocus') setKeyboard(signal.focused === true);
+    });
+  }, [isLocalMobile, deviceId, setKeyboard]);
 
   // Which way the picture is laid out on the phone (mirroring and the second screen alike):
   // - The menu's switch (viewMode) decides once the user has used it.

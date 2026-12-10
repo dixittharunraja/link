@@ -6,7 +6,7 @@
 
 <!-- Many Link features need two real devices. Say which devices and OS versions you used. -->
 
-- [ ] `npx tsc --noEmit -p .`, `npm run lint` and `npm test` pass
+- [ ] `npm run typecheck`, `npm run lint` and `npm test` pass
 - [ ] `cargo test --lib --manifest-path src-tauri/Cargo.toml` passes (if Rust changed)
 - [ ] Tried on a real device (if the phone app or a device feature changed)
 

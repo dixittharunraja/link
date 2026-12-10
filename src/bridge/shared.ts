@@ -21,9 +21,6 @@ export function createTypedHub(attach: (eventName: string, dispatch: (data: unkn
   };
 }
 
-/** A subscription to an event this platform never fires. */
-export const noopUnsub = (_cb?: unknown): Unsubscribe => () => {};
-
 /** A request this platform accepts and has nothing to do for. */
 export const done = (): Promise<void> => Promise.resolve();
 
@@ -37,6 +34,29 @@ export class UnsupportedError extends Error {
 
 export const unsupported = <T = never>(feature: LinkFeature, message: string): Promise<T> =>
   Promise.reject(new UnsupportedError(feature, message));
+
+const ALL_FEATURES: readonly LinkFeature[] = [
+  'locationAccess', 'deviceApps', 'sharedFiles', 'immersiveMode', 'mouseRelay', 'joystickController', 'remoteMicHost',
+  'remoteControlHost', 'vibrate', 'recentPhotos', 'shareOffers', 'commands', 'virtualCamera', 'h264', 'driveMount',
+  'remoteMicListen', 'audioDevices', 'localOutputs', 'portalSaveDir', 'openAtLogin', 'joystickHost',
+] satisfies readonly LinkFeature[];
+
+/** How long the page waits for the capability report before starting without the optional screens. */
+const FEATURES_WAIT_MS = 3000;
+
+/** The optional screens this platform has, as the core reports them (app_features); none when it cannot say in time. */
+export async function loadFeatures(ask: () => Promise<unknown>): Promise<LinkFeature[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), FEATURES_WAIT_MS); });
+  try {
+    const reported = await Promise.race([ask(), late]);
+    return Array.isArray(reported) ? ALL_FEATURES.filter((f) => reported.includes(f)) : [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function supportsOf(features: readonly LinkFeature[]): (feature: LinkFeature) => boolean {
   const set = new Set(features);

@@ -33,24 +33,17 @@
     @android.webkit.JavascriptInterface <methods>;
 }
 
-# WebRTC (JNI looks up Java classes and members by name).
--keep class org.webrtc.** { *; }
--keep class io.getstream.webrtc.** { *; }
--dontwarn org.webrtc.**
-
 # Java-WebSocket: the socket is fetched reflectively (conn.getClass().getMethod("getSocket")).
 -keep class org.java_websocket.** { *; }
 -dontwarn org.java_websocket.**
 -dontwarn org.slf4j.**
 
-# BouncyCastle providers are loaded by name.
--keep class org.bouncycastle.** { *; }
--dontwarn org.bouncycastle.**
-
-# Shizuku binder/provider classes.
--keep class rikka.shizuku.** { *; }
--keep class dev.rikka.shizuku.** { *; }
--dontwarn rikka.**
+# The Rust core's Kotlin bindings (uniffi.app_lib) call it through JNA, which reaches its own classes
+# and the bindings' structures and callbacks by reflection.
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-keep class uniffi.** { *; }
+-dontwarn java.awt.**
 
 # Reflection on hidden Android APIs.
 -dontwarn android.hardware.input.**

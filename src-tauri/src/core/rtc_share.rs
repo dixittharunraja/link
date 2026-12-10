@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use image::imageops::FilterType;
-use crate::core::h264_encoder::H264Encoder;
 use rtc::interceptor::{Attribute, AttributedPacket, Interceptor, Packet, Slot, StreamInfo, TaggedPacket};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
@@ -45,6 +43,9 @@ use crate::core::transport::DeviceManager;
 /// and short edges, so a portrait screen gets the same detail as a landscape one.
 mod feedback;
 use feedback::{poll_feedback, read_feedback, Feedback, FeedbackForwarder};
+mod steering;
+pub(crate) use steering::Steering;
+use crate::core::platform::{Video, VideoFrame, VideoInput, VideoNews, VideoSource};
 
 const MAX_LONG_EDGE: u32 = 1920;
 const MAX_SHORT_EDGE: u32 = 1080;
@@ -62,14 +63,6 @@ const BITRATE_BPS_1080P: u32 = 8_000_000;
 const MAX_BITRATE_BPS: u32 = 12_000_000;
 /// The least the bitrate is cut to when the viewer reports loss: below this text turns to mush.
 const MIN_BITRATE_BPS: u32 = 1_000_000;
-/// How long the capture waits for the screen to change before it checks on the session.
-const CAPTURE_WAIT: Duration = Duration::from_millis(50);
-/// A still screen is sent again this often, so a viewer that lost a packet or just arrived catches
-/// up. Once the viewer is known to send feedback (it asks for lost packets and for a keyframe when
-/// it cannot decode), that is how it catches up, and the still screen is only sent now and then so
-/// the viewer can tell the stream is alive.
-const IDLE_REFRESH: Duration = Duration::from_millis(500);
-const IDLE_REFRESH_WITH_FEEDBACK: Duration = Duration::from_secs(5);
 /// A full picture (keyframe) this often lets a viewer that joins late, or loses packets, recover:
 /// often at the start, when the viewer is still connecting, and less often afterwards. A viewer
 /// that sends feedback asks for one itself when it needs it (PLI/FIR), so for it timed keyframes
@@ -83,6 +76,8 @@ const START_PHASE: Duration = Duration::from_secs(10);
 const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(250);
 /// How long to wait for ICE gathering before sending the offer with whatever was found.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the viewer has to answer the offer.
+const ANSWER_TIMEOUT: Duration = if cfg!(test) { Duration::from_secs(4) } else { Duration::from_secs(30) };
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 const H264_PAYLOAD_TYPE: u8 = 102;
 const OPUS_PAYLOAD_TYPE: u8 = 111;
@@ -96,6 +91,13 @@ pub enum Display {
     #[default]
     Primary,
     Extended,
+}
+
+impl Display {
+    /// The platform video source that shows this screen.
+    pub fn source(self) -> VideoSource {
+        VideoSource::Screen { extended: self == Display::Extended }
+    }
 }
 
 impl Display {
@@ -129,9 +131,45 @@ pub struct ExtraScreen {
     pub is_virtual: bool,
 }
 
+/// A monitor of this machine. Android captures its screen through platform::Video (LinkVideo.kt), so there it
+/// is a type with no values: nothing can hold one.
+#[cfg(desktop)]
+pub(crate) type Monitor = xcap::Monitor;
+#[cfg(mobile)]
+#[derive(Clone)]
+pub(crate) enum Monitor {}
+
+#[cfg(mobile)]
+impl Monitor {
+    fn all() -> Result<Vec<Monitor>, ()> {
+        Ok(Vec::new())
+    }
+    pub(crate) fn id(&self) -> Result<u32, ()> {
+        match *self {}
+    }
+    fn name(&self) -> Result<String, ()> {
+        match *self {}
+    }
+    fn is_primary(&self) -> Result<bool, ()> {
+        match *self {}
+    }
+    fn x(&self) -> Result<i32, ()> {
+        match *self {}
+    }
+    fn y(&self) -> Result<i32, ()> {
+        match *self {}
+    }
+    fn width(&self) -> Result<u32, ()> {
+        match *self {}
+    }
+    fn height(&self) -> Result<u32, ()> {
+        match *self {}
+    }
+}
+
 /// The monitors besides the main one that are on the desktop right now.
 pub fn extra_screens() -> Vec<ExtraScreen> {
-    xcap::Monitor::all()
+    Monitor::all()
         .unwrap_or_default()
         .into_iter()
         .filter(|m| !m.is_primary().unwrap_or(true))
@@ -161,8 +199,8 @@ pub fn rebind_virtual_screens(phones: &mut [(u32, bool)], screens: &[ExtraScreen
 }
 
 /// `screen` is the id of the extra monitor an extended session shows, so each phone has its own.
-pub(crate) fn pick_monitor(display: Display, screen: u32) -> Option<xcap::Monitor> {
-    let monitors = xcap::Monitor::all().ok()?;
+pub(crate) fn pick_monitor(display: Display, screen: u32) -> Option<Monitor> {
+    let monitors = Monitor::all().ok()?;
     match display {
         Display::Primary => {
             let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
@@ -179,6 +217,7 @@ pub fn fit_scale(width: u32, height: u32) -> f64 {
 }
 
 /// How much a screen is shrunk to fit `limit` (its long and short edges); 1.0 when it already fits.
+#[cfg(desktop)]
 pub fn fit_scale_within(width: u32, height: u32, limit: (u32, u32)) -> f64 {
     let (long, short) = (width.max(height).max(1) as f64, width.min(height).max(1) as f64);
     (limit.0 as f64 / long).min(limit.1 as f64 / short).min(1.0)
@@ -276,13 +315,40 @@ impl PeerConnectionEventHandler for Handler {
 /// the task is aborted.
 /// `screen` is shared with the host, which fills it in once this phone has a monitor of its own.
 /// `viewport` is the viewer's screen size (long edge, short edge), when it said.
-pub async fn run(manager: Arc<DeviceManager>, viewer: Viewer, display: Display, screen: Arc<AtomicU32>, viewport: Option<(u32, u32)>, mut signals: mpsc::UnboundedReceiver<Signal>) {
-    if let Err(e) = run_inner(&manager, &viewer, display, &screen, viewport, &mut signals).await {
+/// `started`, when given, hears whether the picture started (Err with the platform's reason).
+pub async fn run(
+    manager: Arc<DeviceManager>,
+    viewer: Viewer,
+    source: VideoSource,
+    screen: Arc<AtomicU32>,
+    viewport: Option<(u32, u32)>,
+    mut signals: mpsc::UnboundedReceiver<Signal>,
+    started: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+) {
+    if let Err(e) = run_inner(&manager, &viewer, source, &screen, viewport, &mut signals, started).await {
         log::warn!("[RemoteControl] screen share to {} ended: {}", viewer.label(), e);
     }
 }
 
-async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Display, screen: &Arc<AtomicU32>, viewport: Option<(u32, u32)>, signals: &mut mpsc::UnboundedReceiver<Signal>) -> Result<(), LinkError> {
+async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, source: VideoSource, screen: &Arc<AtomicU32>, viewport: Option<(u32, u32)>, signals: &mut mpsc::UnboundedReceiver<Signal>, started: Option<tokio::sync::oneshot::Sender<Result<(), String>>>) -> Result<(), LinkError> {
+    // The picture first: on a phone this is where its user agrees (or not), before any offer is made.
+    let video = manager.platform().video.clone();
+    let shares_audio = matches!(source, VideoSource::Screen { .. }) && !video.asks_before_sharing();
+    let limit = viewport.unwrap_or((MAX_LONG_EDGE, MAX_SHORT_EDGE));
+    let outcome = Stream::start(video, source, limit, screen.clone()).await;
+    if let Some(started) = started {
+        let _ = started.send(outcome.as_ref().map(drop).map_err(Clone::clone));
+    }
+    let mut stream = match outcome {
+        Ok(stream) => stream,
+        Err(reason) => {
+            // A refusal is final; anything else the viewer's next request may get past.
+            if matches!(reason.as_str(), "consent_denied" | "permission_denied") {
+                let _ = viewer.signal(manager, json!({ "type": "denied" })).await;
+            }
+            return Err(format!("the video did not start: {reason}").into());
+        }
+    };
     let video_codec = RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: MIME_TYPE_H264.to_owned(),
@@ -364,8 +430,8 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
     // The PC's sound goes with the picture for both remote control and the second screen, so a video or a
     // call on either can be heard on the phone. If capture cannot start, the picture still works.
     let mut audio = None;
-    {
-        match crate::core::plugins::loopback::start(None).await {
+    if shares_audio {
+        match crate::core::plugins::loopback::start(manager.platform().audio.clone(), crate::core::platform::CaptureSource::System, 2, None).await {
             Ok((capture, format, chunks)) => {
                 let audio_ssrc = rand_ssrc();
                 let audio_track = TrackLocalStaticSample::new(
@@ -408,15 +474,32 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
 
     // Wait for the viewer's answer, then start sending. Candidates that arrive first are held back
     // until the remote description is set.
+    // A viewer that never answers must not keep the picture (on a phone: projection, encoder, wake lock) going.
+    let answer_by = tokio::time::Instant::now() + ANSWER_TIMEOUT;
     let mut early_candidates = Vec::new();
     loop {
-        match signals.recv().await.ok_or("signalling closed before an answer arrived")? {
-            Signal::Answer(sdp) => {
-                let answer = RTCSessionDescription::answer(sdp).map_err(LinkError::other)?;
-                peer.set_remote_description(answer).await.map_err(LinkError::other)?;
-                break;
-            }
-            Signal::Candidate(c) => early_candidates.push(c),
+        tokio::select! {
+            _ = tokio::time::sleep_until(answer_by) => return Err("the viewer never answered".into()),
+            signal = signals.recv() => match signal.ok_or("signalling closed before an answer arrived")? {
+                Signal::Answer(sdp) => {
+                    let answer = RTCSessionDescription::answer(sdp).map_err(LinkError::other)?;
+                    peer.set_remote_description(answer).await.map_err(LinkError::other)?;
+                    break;
+                }
+                Signal::Candidate(c) => early_candidates.push(c),
+            },
+            news = stream.news.recv() => match news {
+                Some(VideoNews::Size(width, height)) => stream.size = Some((width, height)),
+                #[cfg(desktop)]
+                Some(VideoNews::Missing) => {}
+                Some(VideoNews::Ended(reason)) => {
+                    let _ = viewer.signal(manager, json!({ "type": "stop" })).await;
+                    return Err(format!("the source ended: {reason}").into());
+                }
+                #[cfg(desktop)]
+                Some(VideoNews::Failed(reason)) => return Err(format!("the encoder failed: {reason}").into()),
+                None => return Err("the video stream stopped".into()),
+            },
         }
     }
     for c in early_candidates {
@@ -460,41 +543,48 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
         None => None,
     };
 
-    // The GPU's encoder, or OpenH264 on a PC without one. The highest bitrate any picture may get;
-    // the real one is set once the picture's size is known, and follows the viewer's feedback (see
-    // Feedback). Keyframes are asked for explicitly (see Pipeline::run).
-    let encoder = H264Encoder::new(&manager.stores.config_dir, MAX_BITRATE_BPS, FRAME_RATE)?;
-
-    // Capturing and encoding wait for the screen on a thread of their own, so a frame is encoded the
-    // moment the screen changes; the finished frames come back here to be sent.
-    let (frames_tx, mut frames) = mpsc::channel::<EncodedFrame>(4);
-    let on_screen_missing = {
-        let (runtime, manager) = (tokio::runtime::Handle::current(), manager.clone());
-        move || {
-            let manager = manager.clone();
-            runtime.spawn(async move { manager.reclaim_extended_screen().await });
-        }
-    };
-    let pipeline = Pipeline {
-        encoder,
-        display,
-        screen: screen.clone(),
-        viewport,
-        frames: frames_tx,
-        on_screen_missing: Box::new(on_screen_missing),
-        feedback,
-        bitrate: None,
-    };
-    std::thread::Builder::new().name("screen-capture".into()).spawn(move || pipeline.run()).map_err(LinkError::other)?;
-
+    // Keyframes and the bitrate follow the viewer's feedback (Steering); the platform only encodes.
+    if let Some(bps) = stream.size.map(|size| feedback.bitrate(size)) {
+        stream.bitrate(bps);
+    }
+    stream.keyframe();
+    let mut steering = Steering::new(Instant::now());
+    let mut last_sent = Instant::now();
+    // A screen's viewer raises its keyboard while a text field here has focus.
+    let mut text_focus = matches!(source, VideoSource::Screen { .. }).then(crate::core::platform::os::watch_text_focus).flatten();
     loop {
+        let asked = feedback.keyframe_wanted.load(Ordering::Relaxed);
+        let settled = steering.settled(Instant::now(), feedback.seen.load(Ordering::Relaxed));
+        let check = tokio::time::Instant::from_std(steering.next_check(Instant::now(), settled, asked));
         tokio::select! {
-            frame = frames.recv() => {
-                let Some(frame) = frame else { return Err("screen capture stopped".into()) };
-                let sample = Sample { data: Bytes::from(frame.data), duration: frame.duration, ..Sample::new(Instant::now()) };
+            frame = stream.frames.recv() => {
+                let Some(frame) = frame else { return Err("the video stream stopped".into()) };
+                let duration = last_sent.elapsed().clamp(Duration::from_millis(1), Duration::from_secs(1));
+                last_sent = Instant::now();
+                let sample = Sample { data: Bytes::from(frame.data), duration, ..Sample::new(last_sent) };
                 if let Err(e) = track.sample_writer(ssrc, payload_type).write_sample(&sample).await {
                     return Err(e.to_string().into());
                 }
+            }
+            news = stream.news.recv() => match news {
+                Some(VideoNews::Size(width, height)) => stream.size = Some((width, height)),
+                Some(VideoNews::Ended(reason)) => {
+                    let _ = viewer.signal(manager, json!({ "type": "stop" })).await;
+                    return Err(format!("the source ended: {reason}").into());
+                }
+                #[cfg(desktop)]
+                Some(VideoNews::Missing) => {
+                    let manager = manager.clone();
+                    tokio::spawn(async move { manager.reclaim_extended_screen().await });
+                }
+                #[cfg(desktop)]
+                Some(VideoNews::Failed(reason)) => return Err(format!("the encoder failed: {reason}").into()),
+                None => return Err("the video stream stopped".into()),
+            },
+            _ = feedback.changed.notified() => {}
+            _ = tokio::time::sleep_until(check) => {}
+            Some(focused) = focus_change(&mut text_focus) => {
+                let _ = viewer.signal(manager, json!({ "type": "textFocus", "focused": focused })).await;
             }
             signal = signals.recv() => match signal {
                 Some(Signal::Candidate(c)) => { let _ = peer.add_ice_candidate(c).await; }
@@ -503,145 +593,90 @@ async fn run_inner(manager: &Arc<DeviceManager>, viewer: &Viewer, display: Displ
             },
             _ = ended_rx.recv() => return Ok(()),
         }
+        let asked = feedback.keyframe_wanted.load(Ordering::Relaxed);
+        let now = Instant::now();
+        let settled = steering.settled(now, feedback.seen.load(Ordering::Relaxed));
+        if steering.keyframe(now, settled, asked, stream.input.take_dropped()) {
+            feedback.keyframe_wanted.store(false, Ordering::Relaxed);
+            stream.keyframe();
+        }
+        if let Some(size) = stream.size
+            && let Some(bps) = steering.bitrate(feedback.bitrate(size), size) {
+                stream.bitrate(bps);
+            }
     }
 }
 
-/// One encoded picture, and how long after the previous one it was made (for the RTP timestamps).
-struct EncodedFrame {
-    data: Vec<u8>,
-    duration: Duration,
+/// The next text-focus change, or never when focus is not watched (or the watcher stopped).
+async fn focus_change(watch: &mut Option<crate::core::platform::TextFocus>) -> Option<bool> {
+    match watch {
+        Some(watch) => watch.changes.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
-/// Everything the capture thread owns.
-struct Pipeline {
-    encoder: H264Encoder,
-    display: Display,
-    screen: Arc<AtomicU32>,
-    viewport: Option<(u32, u32)>,
-    frames: mpsc::Sender<EncodedFrame>,
-    /// Called when the monitor this session streams cannot be found (it was probably renumbered).
-    on_screen_missing: Box<dyn Fn() + Send>,
-    feedback: Arc<Feedback>,
-    /// The bitrate the encoder was last given, and for which picture size (the encoder starts over
-    /// with its configured bitrate whenever the size changes).
-    bitrate: Option<(u32, (u32, u32))>,
+/// A running platform video stream; stopped when dropped.
+struct Stream {
+    video: Arc<dyn Video>,
+    id: u32,
+    input: Arc<VideoInput>,
+    frames: mpsc::Receiver<VideoFrame>,
+    news: mpsc::UnboundedReceiver<VideoNews>,
+    /// The picture's size, once the platform said.
+    size: Option<(u32, u32)>,
 }
 
-impl Pipeline {
-    /// Captures, encodes and queues pictures until the session ends (its receiving end is dropped).
-    fn run(mut self) {
-        use crate::core::screen_capture::Next;
-        let mut capture = crate::core::screen_capture::Subscription::default();
-        let mut yuv = crate::core::screen_capture::I420::default();
-        let (started, mut last_sent, mut last_keyframe) = (Instant::now(), Instant::now(), Instant::now());
-        let (mut missing, mut need_keyframe, mut counted, mut window_start) = (0u32, false, 0u32, Instant::now());
-        let mut busy = Duration::ZERO;
-        while !self.frames.is_closed() {
-            let screen = self.screen.load(Ordering::Relaxed);
-            let settled = started.elapsed() >= START_PHASE && self.feedback.seen.load(Ordering::Relaxed);
-            let asked = self.feedback.keyframe_wanted.load(Ordering::Relaxed) && last_keyframe.elapsed() >= KEYFRAME_REQUEST_GAP;
-            match capture.next(self.display, screen, CAPTURE_WAIT) {
-                Next::Fresh => {}
-                Next::Missing => {
-                    // An extended screen that has gone missing was probably renumbered by Windows
-                    // while another phone's monitor came or went; find this phone's monitor again.
-                    missing += 1;
-                    if self.display == Display::Extended && missing % 15 == 0 {
-                        (self.on_screen_missing)();
-                    }
-                    continue;
-                }
-                Next::Idle => {
-                    // Nothing changed. Now and then send the screen again anyway, and at once when
-                    // the viewer asked for a keyframe.
-                    let refresh = if settled { IDLE_REFRESH_WITH_FEEDBACK } else { IDLE_REFRESH };
-                    if last_sent.elapsed() < refresh && !asked {
-                        continue;
-                    }
-                }
+/// Stream ids, unique in the process so a screen and a camera stream never share one.
+static NEXT_STREAM: AtomicU32 = AtomicU32::new(1);
+
+impl Stream {
+    /// Starts the platform's stream of `source` within `limit` (long and short edges). Err with the platform's reason.
+    async fn start(video: Arc<dyn Video>, source: VideoSource, limit: (u32, u32), screen: Arc<AtomicU32>) -> Result<Self, String> {
+        let (frames_tx, frames) = mpsc::channel(4);
+        let (news_tx, news) = mpsc::unbounded_channel();
+        let input = Arc::new(VideoInput::new(frames_tx, news_tx, screen));
+        let id = NEXT_STREAM.fetch_add(1, Ordering::Relaxed);
+        let (adapter, into) = (video.clone(), input.clone());
+        let started = crate::core::platform::blocking(move || {
+            let refused = adapter.video_start(id, source, limit.0, limit.1, FRAME_RATE as u32, MAX_BITRATE_BPS, into.clone());
+            // The session ended while the user was being asked: nothing will stop this stream but us.
+            if refused.is_none() && into.closed() {
+                adapter.video_stop(id);
             }
-            missing = 0;
-            let work = Instant::now();
-            let interval = match (started.elapsed() < START_PHASE, settled) {
-                (true, _) => KEYFRAME_INTERVAL_AT_START,
-                (false, true) => KEYFRAME_INTERVAL_WITH_FEEDBACK,
-                (false, false) => KEYFRAME_INTERVAL,
-            };
-            if asked {
-                self.feedback.keyframe_wanted.store(false, Ordering::Relaxed);
-                need_keyframe = true;
-            }
-            if need_keyframe || last_keyframe.elapsed() >= interval {
-                self.encoder.force_keyframe();
-                last_keyframe = Instant::now();
-                need_keyframe = false;
-            }
-            let data = match capture.with_frame(|frame| self.encode(frame, &mut yuv)) {
-                Some(Ok(Some(data))) => data,
-                // No encoder left (the hardware one failed and OpenH264 is not installed): the
-                // session ends, and the viewer's next request asks for the download.
-                Some(Err(e)) => {
-                    log::warn!("[RemoteControl] screen sharing stopped: {e}");
-                    return;
-                }
-                _ => continue,
-            };
-            busy += work.elapsed();
-            counted += 1;
-            if window_start.elapsed() >= Duration::from_secs(5) {
-                log::info!(
-                    "[RemoteControl] {} frames in {:.1}s, {:?} to convert and encode each ({}), {} kbit/s allowed",
-                    counted,
-                    window_start.elapsed().as_secs_f32(),
-                    busy / counted.max(1),
-                    self.encoder.name(),
-                    self.bitrate.map_or(0, |(bps, _)| bps / 1000)
-                );
-                (counted, busy, window_start) = (0, Duration::ZERO, Instant::now());
-            }
-            let duration = last_sent.elapsed().clamp(Duration::from_millis(1), Duration::from_secs(1));
-            last_sent = Instant::now();
-            // A queue that is full means the network is behind. Dropping a picture breaks the ones
-            // that follow it, so the next one is a keyframe, and the viewer is never made to wait.
-            if let Err(mpsc::error::TrySendError::Full(_)) = self.frames.try_send(EncodedFrame { data, duration }) {
-                need_keyframe = true;
-            }
+            refused
+        })
+        .await;
+        match started {
+            Some(None) => Ok(Self { video, id, input, frames, news, size: None }),
+            Some(Some(reason)) => Err(reason),
+            None => Err("the video adapter failed".into()),
         }
     }
 
-    /// Scales the picture to what the viewer can show and encodes it as H.264 (Annex B). None when
-    /// it produced nothing to send; an error when there is no encoder left.
-    fn encode(&mut self, frame: crate::core::screen_capture::Frame<'_>, yuv: &mut crate::core::screen_capture::I420) -> Result<Option<Vec<u8>>, LinkError> {
-        let limit = self.viewport.unwrap_or((MAX_LONG_EDGE, MAX_SHORT_EDGE));
-        let scale = fit_scale_within(frame.width, frame.height, limit);
-        // H.264 4:2:0 needs even dimensions.
-        let width = ((frame.width as f64 * scale).round() as u32).max(2) & !1;
-        let height = ((frame.height as f64 * scale).round() as u32).max(2) & !1;
-        if scale >= 1.0 {
-            // Already small enough: converted straight from the captured picture, dropping a last
-            // odd row or column, and only the rows that changed.
-            let rows = frame.changed.start as usize..frame.changed.end as usize;
-            yuv.fill(frame.bgra, frame.width as usize * 4, width as usize, height as usize, Some(rows));
-        } else {
-            // Resizing treats the four channels alike, so BGRA comes out as BGRA.
-            let Some(source) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(frame.width, frame.height, frame.bgra) else { return Ok(None) };
-            let resized = image::imageops::resize(&source, width, height, FilterType::Triangle);
-            yuv.fill(resized.as_raw(), width as usize * 4, width as usize, height as usize, None);
+    fn keyframe(&self) {
+        if crate::core::platform::guarded(|| self.video.video_keyframe(self.id)).is_none() {
+            log::warn!("[RemoteControl] the video adapter failed to make a keyframe");
         }
-        let bytes = self.encoder.encode(&*yuv)?;
-        self.follow_bitrate((width, height));
-        Ok((!bytes.is_empty()).then_some(bytes))
     }
 
-    /// Gives the encoder the bitrate this picture size and the viewer's feedback allow, when that
-    /// changed.
-    fn follow_bitrate(&mut self, size: (u32, u32)) {
-        let wanted = self.feedback.bitrate(size);
-        if self.bitrate.is_some_and(|(bps, at)| at == size && bps.abs_diff(wanted) < wanted / 50) {
-            return;
+    fn bitrate(&self, bps: u32) {
+        if crate::core::platform::guarded(|| self.video.video_bitrate(self.id, bps)).is_none() {
+            log::warn!("[RemoteControl] the video adapter failed to set the bitrate");
         }
-        self.encoder.set_bitrate(wanted);
-        self.bitrate = Some((wanted, size));
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // Stopping may wait for the platform's threads, so not on an async worker.
+        let (video, id) = (self.video.clone(), self.id);
+        let stop = move || {
+            let _ = crate::core::platform::guarded(|| video.video_stop(id));
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(stop)),
+            Err(_) => stop(),
+        }
     }
 }
 
@@ -814,38 +849,4 @@ mod pipeline_tests {
         assert_eq!(fit_scale_within(1280, 720, (2560, 1440)), 1.0);
     }
 
-    /// Needs a desktop, and a GPU encoder or the downloaded H.264 library: captures, converts and
-    /// encodes the real screen and prints how long that takes.
-    #[test]
-    #[ignore]
-    fn the_real_screen_is_captured_and_encoded() {
-        let config_dir = std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("Link");
-        let encoder = H264Encoder::new(&config_dir, MAX_BITRATE_BPS, FRAME_RATE).expect("no H.264 encoder");
-        let (tx, _rx) = mpsc::channel(4);
-        let mut pipeline = Pipeline {
-            encoder,
-            display: Display::Primary,
-            screen: Arc::new(AtomicU32::new(0)),
-            viewport: Some((2340, 1080)),
-            frames: tx,
-            on_screen_missing: Box::new(|| {}),
-            feedback: Arc::new(Feedback::default()),
-            bitrate: None,
-        };
-        let mut capture = crate::core::screen_capture::Subscription::default();
-        let mut yuv = crate::core::screen_capture::I420::default();
-        let (mut grab, mut encode, mut bytes, mut frames) = (Duration::ZERO, Duration::ZERO, 0usize, 0u32);
-        while frames < 30 {
-            let t = Instant::now();
-            capture.next(Display::Primary, 0, Duration::from_millis(100));
-            grab += t.elapsed();
-            let t = Instant::now();
-            if let Some(data) = capture.with_frame(|frame| pipeline.encode(frame, &mut yuv)).expect("no picture").expect("no encoder") {
-                bytes += data.len();
-            }
-            encode += t.elapsed();
-            frames += 1;
-        }
-        println!("{}: per frame: capture {:?}, convert+encode {:?}, {} bytes", pipeline.encoder.name(), grab / frames, encode / frames, bytes / frames as usize);
-    }
 }

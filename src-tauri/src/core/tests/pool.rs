@@ -102,9 +102,9 @@ fn blocked_devices_and_unreadable_certificates_are_not_added() {
 fn an_empty_or_malformed_list_changes_nothing() {
     let dir = TempDir::new("pool-empty");
     let mut store = TrustStore::new(dir.path());
-    let before = store.compute_pool_hash();
+    let before: Vec<String> = store.list().into_iter().map(|d| d.device_id).collect();
     learn(&mut store, &[json!({}), json!({ "deviceId": "" }), json!("text"), json!(null)], &[], "lap", "phone1", "10.0.0.2", &never_blocked);
-    assert_eq!(store.compute_pool_hash(), before);
+    assert_eq!(store.list().into_iter().map(|d| d.device_id).collect::<Vec<_>>(), before);
 }
 
 fn entry_at(id: &str, body: &str, paired_at: i64) -> serde_json::Value {
@@ -313,4 +313,14 @@ fn a_listed_type_fills_in_an_unknown_one_but_never_replaces_a_known_one_or_takes
     assert_eq!(store.get("tv1").unwrap().device_type.as_deref(), Some("tv"), "a newly learned device keeps its type");
     assert_eq!(store.get("tab1").unwrap().device_type.as_deref(), Some("tablet"), "the device's own word wins");
     assert_eq!(store.get("odd1").unwrap().device_type, None);
+}
+
+#[test]
+fn a_pool_list_drops_malformed_ids() {
+    use crate::core::pool::well_formed;
+    let good = "0123456789abcdef0123456789abcdef";
+    let list = vec![json!({ "deviceId": good }), json!({ "deviceId": "!".repeat(40) }), json!({ "deviceId": "../x" })];
+    let kept = well_formed(list);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0]["deviceId"], good);
 }

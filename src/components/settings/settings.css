@@ -524,11 +524,39 @@
   margin-top: 8px;
 }
 
-/* Accent colour: the hue slider (Reset sits on the title line). */
+/* Accent colour: a swatch on Change, and once opened the hue slider with Reset beside it. */
 .set-accent {
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 12px;
   min-width: 0;
+}
+
+/* Reset as a round icon button beside the slider. */
+.set-accent-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.set-accent-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.set-accent-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent-solid);
+  box-shadow: 0 0 0 2px var(--card-bg), 0 0 0 3px color-mix(in srgb, var(--text-color) 25%, transparent);
 }
 
 /* The hue slider: a rainbow track at this theme's accent lightness, and a thumb in the chosen colour. Scoped
@@ -536,8 +564,8 @@
 .set-accent input.set-accent-slider {
   -webkit-appearance: none;
   appearance: none;
-  width: 100%;
-  min-width: 200px;
+  flex: 1;
+  min-width: 0;
   height: 14px;
   margin: 0;
   border-radius: 999px;

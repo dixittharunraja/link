@@ -1,9 +1,8 @@
-use crate::core::mdns::{epoch_at, instance_id, instance_of_fullname, pick_ipv4, trusted_instances};
+use crate::core::mdns::{instance_id, instance_of_fullname, pick_ipv4, trusted_instances};
 use std::net::Ipv4Addr;
 
 // Vector computed independently of this code (Node crypto):
 //   sha256(b"link-mdns-v1" + b"device-1" + 8-byte big-endian 123456).hexdigest()[:16]
-// The Android core (LinkMdns.java) must produce the same text.
 #[test]
 fn instance_id_matches_the_independent_vector() {
     assert_eq!(instance_id("device-1", 123456), "c021ed360f28d6bb");
@@ -19,12 +18,6 @@ fn instance_id_is_16_hex_and_rotates_hourly() {
     assert_eq!(a, instance_id("device-1", 10));
 }
 
-#[test]
-fn epoch_changes_on_the_hour() {
-    assert_eq!(epoch_at(3599), 0);
-    assert_eq!(epoch_at(3600), 1);
-    assert_eq!(epoch_at(7199), 1);
-}
 
 #[test]
 fn trusted_instances_cover_the_neighbouring_hours_only() {

@@ -71,7 +71,7 @@ fn local_subnets() -> Vec<(u32, u32)> {
 }
 
 fn local_addresses() -> HashSet<IpAddr> {
-    local_ip_address::list_afinet_netifas().unwrap_or_default().into_iter().map(|(_, ip)| ip).filter(|ip| !ip.is_loopback()).collect()
+    crate::core::identity::interfaces().into_iter().map(|(_, ip)| ip).filter(|ip| !ip.is_loopback()).collect()
 }
 
 struct Backoff {
@@ -116,8 +116,9 @@ impl DeviceManager {
                 // A gap well past the planned wait means the machine slept; its connections died with it.
                 let slept = last_tick.elapsed() > wait + TICK * 3;
                 last_tick = Instant::now();
-                if current != addresses || slept {
-                    log::info!("Network changed (woke from sleep: {}); redialling paired devices", slept);
+                let told = manager.discovery.take_network_news();
+                if current != addresses || slept || told {
+                    log::info!("Network changed (woke from sleep: {slept}, told by the host: {told}); redialling paired devices");
                     addresses = current;
                     crate::core::identity::note_local_addresses(&addresses);
                     sweep_gap = SWEEP_FIRST_GAP;
@@ -132,10 +133,7 @@ impl DeviceManager {
                     manager.discovery.network_changed();
                     // The UI shows this device's addresses (in the pairing and tool QR codes); without
                     // this a code drawn before the change keeps pointing at addresses that are gone.
-                    if let Some(app) = manager.app_handle.read().await.as_ref() {
-                        use tauri::Emitter;
-                        let _ = app.emit("local-addresses-changed", ());
-                    }
+                    crate::core::events::emit("local-addresses-changed", serde_json::Value::Null);
                     manager.probe_connections().await;
                     // The rendezvous connection and any tunnel ran over the old network.
                     manager.net.internet.restart();

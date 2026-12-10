@@ -73,6 +73,7 @@ fn rendezvous_signals_are_read_as_the_contract_says() {
             let kind = match signal.kind {
                 SignalKind::Offer => "offer",
                 SignalKind::Answer => "answer",
+                SignalKind::Restart => "restart",
             };
             assert_eq!(kind, case["kind"].as_str().unwrap(), "{name}");
             assert_eq!(signal.session, case["session"].as_str().unwrap(), "{name}");

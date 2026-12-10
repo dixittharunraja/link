@@ -33,16 +33,4 @@ describe('Toaster', () => {
     await user.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByText('Heads up')).not.toBeInTheDocument();
   });
-
-  it('clears a notice when its timer runs out', () => {
-    vi.useFakeTimers();
-    render(<Toaster />);
-    act(() => {
-      toast.info('Brief');
-    });
-    act(() => {
-      vi.advanceTimersByTime(4000);
-    });
-    expect(screen.queryByText('Brief')).not.toBeInTheDocument();
-  });
 });

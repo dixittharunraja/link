@@ -33,10 +33,11 @@ fn a_swipe_scrolls_what_is_under_the_finger_and_the_content_follows_it() {
 }
 
 #[test]
-fn text_is_sent_as_utf16_units_so_any_character_can_be_typed() {
+fn text_is_sent_as_characters_so_any_one_can_be_typed() {
     assert_eq!(lines(&json!({ "action": "text", "text": "Hi" })), ["unicode 72", "unicode 105"]);
-    // An emoji outside the basic plane is two UTF-16 units (a surrogate pair).
-    assert_eq!(lines(&json!({ "action": "text", "text": "😀" })), ["unicode 55357", "unicode 56832"]);
+    // An emoji outside the basic plane is one character, not a surrogate pair.
+    assert_eq!(lines(&json!({ "action": "text", "text": "😀" })), ["unicode 128512"]);
+    assert_eq!(crate::core::input_line::parse("unicode 128512"), Some(crate::core::input_line::InputEvent::Text { text: "😀".into() }));
 }
 
 #[test]

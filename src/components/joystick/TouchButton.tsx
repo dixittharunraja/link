@@ -1,7 +1,12 @@
-import React, { useRef, useState } from 'react';
+import React, { createContext, useContext, useRef, useState } from 'react';
+
+/** The button bits set to turbo, so their buttons can show it. */
+export const TurboBits = createContext(0);
 
 interface TouchButtonProps {
   children: React.ReactNode;
+  /** The button bit this sends; a turbo one gets a small "T". */
+  bit?: number;
   onDown: () => void;
   onUp: () => void;
   round?: boolean;
@@ -12,7 +17,8 @@ interface TouchButtonProps {
 }
 
 /** A digital button (D-pad direction, face button, shoulder, Start/Select). */
-export const TouchButton: React.FC<TouchButtonProps> = ({ children, onDown, onUp, round, className, style }) => {
+export const TouchButton: React.FC<TouchButtonProps> = ({ children, bit = 0, onDown, onUp, round, className, style }) => {
+  const turbo = (useContext(TurboBits) & bit) !== 0;
   const pressedRef = useRef(false);
   // pressedRef guards against a duplicate touchstart; this state drives the pressed highlight,
   // without which a registered tap feels like a miss.
@@ -40,6 +46,7 @@ export const TouchButton: React.FC<TouchButtonProps> = ({ children, onDown, onUp
       onTouchCancel={up}
     >
       {children}
+      {turbo && <span className="jo-turbo-badge" aria-hidden="true">T</span>}
     </div>
   );
 };

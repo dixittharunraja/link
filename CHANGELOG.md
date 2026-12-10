@@ -5,8 +5,23 @@ a minor release may change things in ways that are not backward compatible.
 
 ## Unreleased
 
+### Added
+
+- Joystick turbo (Joystick settings > Turbo): choose which of A, B, X, Y, LB and RB repeat on their own while
+  held, at 5, 10 or 15 presses a second. The PC does the repeating, so it stays even over Wi-Fi. Turbo buttons
+  show a small "T". A PC on an older Link holds them down instead.
+- Play on more outputs (Audio Sink, on the PC): the PC's sound plays on several of its own outputs at once,
+  such as two or three Bluetooth headphones, with no phones needed. Each output has its own delay, to line
+  them up, and its own volume. Small clock differences between outputs are corrected as it plays.
+- Volume slider on the phone's PC touchpad (Remote input): it moves the PC's own volume, on the speaker
+  its sound plays through, the same as the phone's volume slider from the PC.
+
 ### Changed
 
+- Scanning a QR code on a phone now uses the phone's own scanner (Google Play services), so codes read at
+  once, as with the camera app, and no camera permission is needed. Everywhere else (PCs, TVs, phones without
+  Play services) Link's own camera view now uses a much faster, more tolerant QR decoder.
+- Joystick button labels are now called "Xbox" and "PlayStation" (were "Letters" and "Shapes").
 - Connect over the internet (Settings > Network & privacy, off by default): away from home, paired devices
   connect straight to each other, end-to-end encrypted, with no Tailscale and no relay. Link's rendezvous server
   only introduces them and never sees what they send; you can run your own (cloud/rendezvous) and enter its
@@ -32,7 +47,7 @@ a minor release may change things in ways that are not backward compatible.
   with a new one-time token instead of up to 30 seconds later.
 - Pairing and the tools now both say "code" for the characters you compare on the two screens (tools
   used to say "PIN").
-- A calmer, simpler look shared with the Screentime app: borderless rounded cards, pill buttons and switches,
+- A calmer, simpler look: borderless rounded cards, pill buttons and switches,
   small section labels, a floating tab bar on the phone, and a softer palette in both themes.
 - Turning a permission on for a paired device no longer asks again in a Windows dialog.
 - After pairing, the new device's permission switches open at once, set to Recommended (calls, notifications,

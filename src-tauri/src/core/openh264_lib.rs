@@ -16,10 +16,16 @@ use serde_json::{json, Value};
 
 /// The version Link is built against; the Rust bindings must match the library's interface.
 pub const VERSION: &str = "2.7.0";
-const FILE_NAME: &str = "openh264-2.7.0-win64.dll";
-const SOURCE_URL: &str = "https://ciscobinary.openh264.org/openh264-2.7.0-win64.dll.bz2";
-/// SHA-256 of the decompressed DLL, as published for this release (the openh264 crate carries the same list).
-const SHA256_HEX: &str = "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288";
+
+/// One of Cisco's builds of [VERSION]: each OS names its own in `platform::os::OPENH264`.
+pub struct Build {
+    pub file_name: &'static str,
+    pub source_url: &'static str,
+    /// SHA-256 of the decompressed library, as published for this release (the openh264 crate carries the same list).
+    pub sha256_hex: &'static str,
+}
+
+const UNSUPPORTED: &str = "The H.264 video component is not available for this platform.";
 /// Size limits that stop a wrong or hostile response from filling the disk.
 const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LIBRARY_BYTES: u64 = 8 * 1024 * 1024;
@@ -27,8 +33,9 @@ const MAX_LIBRARY_BYTES: u64 = 8 * 1024 * 1024;
 /// The error returned when something needs the library and it is not installed yet.
 pub const NOT_INSTALLED: &str = "The H.264 video component is not installed.";
 
-pub fn library_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("components").join(FILE_NAME)
+/// Where this platform's build goes; None where Cisco has none.
+pub fn library_path(config_dir: &Path) -> Option<PathBuf> {
+    crate::core::platform::os::OPENH264.as_ref().map(|build| config_dir.join("components").join(build.file_name))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -44,14 +51,14 @@ static VERIFIED: std::sync::Mutex<Option<(PathBuf, u64, std::time::SystemTime)>>
 
 /// True when the library is on disk and is exactly the file Cisco published.
 pub fn is_installed(config_dir: &Path) -> bool {
-    let path = library_path(config_dir);
+    let (Some(path), Some(build)) = (library_path(config_dir), crate::core::platform::os::OPENH264.as_ref()) else { return false };
     let Ok(meta) = std::fs::metadata(&path) else { return false };
     let stamp = meta.modified().ok().map(|modified| (meta.len(), modified));
     if let (Some((len, modified)), Ok(verified)) = (stamp, VERIFIED.lock())
         && verified.as_ref().is_some_and(|(p, l, m)| *p == path && *l == len && *m == modified) {
             return true;
         }
-    let ok = std::fs::read(&path).map(|bytes| sha256_hex(&bytes) == SHA256_HEX).unwrap_or(false);
+    let ok = std::fs::read(&path).map(|bytes| sha256_hex(&bytes) == build.sha256_hex).unwrap_or(false);
     if let (true, Some((len, modified)), Ok(mut verified)) = (ok, stamp, VERIFIED.lock()) {
         *verified = Some((path, len, modified));
     }
@@ -60,7 +67,7 @@ pub fn is_installed(config_dir: &Path) -> bool {
 
 pub fn status(config_dir: &Path) -> Value {
     json!({
-        "supported": cfg!(all(windows, target_arch = "x86_64")),
+        "supported": crate::core::platform::os::OPENH264.is_some(),
         "installed": is_installed(config_dir),
         "version": VERSION,
         "source": "ciscobinary.openh264.org",
@@ -68,19 +75,26 @@ pub fn status(config_dir: &Path) -> Value {
 }
 
 /// Downloads, unpacks and verifies the library. Blocking; call it from a worker thread.
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub fn install(config_dir: &Path) -> Result<(), LinkError> {
     use std::io::Read;
 
+    let (Some(path), Some(build)) = (library_path(config_dir), crate::core::platform::os::OPENH264.as_ref()) else {
+        return Err(UNSUPPORTED.into());
+    };
     if is_installed(config_dir) {
         return Ok(());
     }
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(90)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(std::sync::Arc::new(crate::core::transport::tls::crypto_provider()))
+                .build(),
+        )
         .build()
         .into();
-    let mut response = agent.get(SOURCE_URL).call().map_err(|e| format!("Could not download the video component from Cisco: {e}"))?;
+    let mut response = agent.get(build.source_url).call().map_err(|e| format!("Could not download the video component from Cisco: {e}"))?;
     let compressed = response
         .body_mut()
         .with_config()
@@ -96,36 +110,30 @@ pub fn install(config_dir: &Path) -> Result<(), LinkError> {
     if library.len() as u64 > MAX_LIBRARY_BYTES {
         return Err("The downloaded file is larger than expected, so it was rejected.".into());
     }
-    if sha256_hex(&library) != SHA256_HEX {
+    if sha256_hex(&library) != build.sha256_hex {
         return Err("The downloaded file does not match Cisco's published checksum, so it was rejected.".into());
     }
 
-    let path = library_path(config_dir);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("Could not create the components folder: {e}"))?;
     }
     // Written beside the final name and renamed, so a half-written file is never mistaken for the library.
-    let partial = path.with_extension("dll.part");
+    let partial = path.with_file_name(format!("{}.part", build.file_name));
     std::fs::write(&partial, &library).map_err(|e| format!("Could not save the video component: {e}"))?;
     std::fs::rename(&partial, &path).map_err(|e| format!("Could not save the video component: {e}"))?;
     Ok(())
 }
 
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-pub fn install(_config_dir: &Path) -> Result<(), LinkError> {
-    Err("The H.264 video component is only available for 64-bit Windows.".into())
-}
-
 /// Loads the library for the encoder. The openh264 crate checks the file against its own list of Cisco's
 /// published hashes as well, on top of the check above.
 pub fn load_api(config_dir: &Path) -> Result<openh264::OpenH264API, LinkError> {
-    if !is_installed(config_dir) {
+    let Some(path) = library_path(config_dir).filter(|_| is_installed(config_dir)) else {
         return Err(NOT_INSTALLED.into());
-    }
-    (openh264::OpenH264API::from_blob_path(library_path(config_dir)).map_err(|e| format!("Could not load the video component: {e}"))).map_err(crate::error::LinkError::from)
+    };
+    (openh264::OpenH264API::from_blob_path(path).map_err(|e| format!("Could not load the video component: {e}"))).map_err(crate::error::LinkError::from)
 }
 
-#[cfg(all(test, windows, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use openh264::encoder::{Encoder, EncoderConfig};
@@ -153,7 +161,7 @@ mod tests {
         } // dropping the encoder unloads the DLL; Windows will not let a loaded DLL be replaced
 
         // A file that is not Cisco's must be refused.
-        std::fs::write(library_path(&dir), b"not the real library").unwrap();
+        std::fs::write(library_path(&dir).expect("a build for this platform"), b"not the real library").unwrap();
         assert!(!is_installed(&dir));
         assert_eq!(load_api(&dir).err().map(|e| e.message).as_deref(), Some(NOT_INSTALLED));
 

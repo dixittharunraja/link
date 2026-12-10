@@ -1,6 +1,5 @@
 package in.rodix.link;
 
-import in.rodix.link.security.LinkShareUris;
 
 import android.content.ClipData;
 import android.content.Intent;
@@ -13,7 +12,7 @@ import androidx.activity.OnBackPressedCallback;
 
 public class MainActivity extends TauriActivity {
     private WebView webView;
-    // The running activity, for LinkRemoteInput to offer typed text to the page (null when not in front).
+    // The running activity, for RemoteTyping to offer typed text to the page (null when not in front).
     // Set in onResume and cleared in onPause, so it never outlives the visible activity.
     @android.annotation.SuppressLint("StaticFieldLeak")
     private static volatile MainActivity sForeground;
@@ -27,6 +26,8 @@ public class MainActivity extends TauriActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        // Before Tauri (super.onCreate): Tauri then runs on the core's runtime.
+        LinkRustCore.start(this);
         EdgeToEdge.enable(this);
         super.onCreate(savedInstanceState);
 
@@ -69,9 +70,9 @@ public class MainActivity extends TauriActivity {
         java.util.List<String> uris = new java.util.ArrayList<>();
         for (int i = 0; i < clip.getItemCount(); i++) {
             Uri uri = clip.getItemAt(i).getUri();
-            // This activity is exported: anyone can send ACTION_SHARED_FILES here, so the same rule
-            // as ShareActivity applies (no file: URIs, nothing from Link's own providers).
-            if (!LinkShareUris.acceptable(uri, getPackageName())) continue;
+            // This activity is exported: anyone can send ACTION_SHARED_FILES here. Only another app's documents
+            // are taken; the core refuses Link's own (core/picked.rs) when they are sent.
+            if (uri == null || !"content".equalsIgnoreCase(uri.getScheme())) continue;
             try {
                 // Only some providers allow it; when they do the files stay readable after this screen is gone.
                 getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -80,7 +81,7 @@ public class MainActivity extends TauriActivity {
             }
             uris.add(uri.toString());
         }
-        LinkCore.deliverSharedFiles(uris);
+        LinkPlugin.deliverSharedFiles(uris);
     }
 
     // A TV remote's Back arrives as a key event that the WebView consumes itself (stepping back through
@@ -155,7 +156,7 @@ public class MainActivity extends TauriActivity {
             };
             if (!java.util.Arrays.equals(next, sInsets)) {
                 sInsets = next;
-                LinkCore.emitSystemInsets(next);
+                LinkPlugin.systemInsetsChanged(next);
             }
             // The WebView still gets them for its own handling (the keyboard, the display cutout).
             return androidx.core.view.ViewCompat.onApplyWindowInsets(v, windowInsets);

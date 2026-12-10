@@ -18,6 +18,9 @@ pub const FS_PORT: u16 = crate::core::transport::LINK_PORT + 2;
 
 // A request that gets no answer (dropped packet, dozing radio) must fail instead of hanging the UI.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+// Connecting and the TLS and WebSocket handshakes, together. A peer that drops packets (a firewall, a
+// stale address) would otherwise leave the file list loading for minutes.
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 const CONNECTION_CLOSED: &str = "File system connection closed";
 
@@ -59,17 +62,26 @@ fn reply_of(message: serde_json::Value, data: Option<Vec<u8>>) -> Result<FsReply
 }
 
 impl FsClient {
-    async fn connect(host: &str, manager: &DeviceManager) -> Result<Arc<Self>, LinkError> {
-        let stream = TcpStream::connect((host, FS_PORT)).await.map_err(|e| format!("Connect error: {}", e))?;
-        let url = format!("wss://{}:{}/fs", host, FS_PORT);
-        let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
-            url.as_str(),
-            stream,
-            None,
-            Some(Connector::Rustls(manager.tls_client_config())),
-        )
-        .await
-        .map_err(|e| format!("File system handshake failed: {}", e))?;
+    /// Connects to the file server at `addr`, which must present the certificate pinned as `pinned` (its
+    /// fingerprint): over the internet, whoever relays the tunnel could otherwise answer in the device's place.
+    pub(super) async fn connect(addr: std::net::SocketAddr, manager: &DeviceManager, pinned: &str) -> Result<Arc<Self>, LinkError> {
+        let handshake = async {
+            let stream = TcpStream::connect(addr).await.map_err(|e| format!("Connect error: {}", e))?;
+            let url = format!("wss://{addr}/fs");
+            tokio_tungstenite::client_async_tls_with_config(url.as_str(), stream, None, Some(Connector::Rustls(manager.tls_client_config())))
+                .await
+                .map_err(|e| format!("File system handshake failed: {}", e))
+        };
+        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, handshake)
+            .await
+            .map_err(|_| format!("No answer from {addr}"))??;
+        let presented = match socket.get_ref() {
+            tokio_tungstenite::MaybeTlsStream::Rustls(tls) => tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(c.as_ref()))),
+            _ => None,
+        };
+        if presented.as_deref() != Some(pinned) {
+            return Err("The file server is not the paired device".into());
+        }
 
         let (mut sink, mut source) = socket.split();
         let (tx, mut rx) = mpsc::channel::<Message>(64);
@@ -167,13 +179,18 @@ impl FsClient {
 impl DeviceManager {
     /// The phone's file server may still be starting (first launch, or right after the app was
     /// restarted), so a refused connection or failed handshake is retried briefly before giving up.
-    async fn connect_with_retry(&self, host: &str) -> Result<Arc<FsClient>, LinkError> {
+    async fn connect_with_retry(&self, addr: std::net::SocketAddr, pinned: &str) -> Result<Arc<FsClient>, LinkError> {
         let mut last = String::new();
+        let started = std::time::Instant::now();
         for attempt in 0..4u32 {
+            // A server that is starting refuses at once; one that never answered is not starting, so do not wait on it again.
+            if started.elapsed() >= CONNECT_TIMEOUT {
+                break;
+            }
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
             }
-            match FsClient::connect(host, self).await {
+            match FsClient::connect(addr, self, pinned).await {
                 Ok(client) => return Ok(client),
                 Err(e) => last = e.message,
             }
@@ -186,11 +203,13 @@ impl DeviceManager {
         let client = match existing {
             Some(client) => client,
             None => {
-                let (host, _) = self
-                    .peer_endpoint(device_id)
+                // The device's own address on the LAN, or a local door into the internet tunnel.
+                let addr = self
+                    .endpoint(device_id, crate::core::internet::Service::Files)
                     .await
                     .ok_or_else(|| format!("Device {} is not connected or not paired", device_id))?;
-                let client = self.connect_with_retry(&host).await?;
+                let (_, pinned) = self.peer_endpoint(device_id).await.ok_or_else(|| format!("Device {} is not connected or not paired", device_id))?;
+                let client = self.connect_with_retry(addr, &pinned).await?;
                 self.fs_clients().lock().await.insert(key.to_string(), client.clone());
                 client
             }

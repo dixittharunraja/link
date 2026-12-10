@@ -1,5 +1,4 @@
 use crate::error::LinkError;
-use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +13,7 @@ use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::core::platform::{Storage, StorageRoot};
 use crate::core::transport::DeviceManager;
 
 // Serves this PC's files to paired devices that hold the "fileaccess" permission. The wire protocol
@@ -27,10 +27,8 @@ use crate::core::transport::DeviceManager;
 //                                                                 stat -> name / isDirectory / size / mtime
 //   binary reply    u32 big-endian header length, JSON header { id, success: true }, raw bytes (read, thumbnail)
 //
-// The phone listens on a fixed port. This PC binds its listener on first use and hands the port out
-// through the one remaining control packet, link.fs.request { action: "open" } -> { port }, which also
-// registers the asking device's pinned certificate: a connection is served only when its client
-// certificate is that pin and the device is still connected, and every request is checked against the
+// Every device listens on the fixed port fs_client::FS_PORT. A connection is served only when its client
+// certificate is the pin of a paired device that is connected now, and every request is checked against that
 // device's fileaccess permission.
 
 const MAX_READ: usize = 8 * 1024 * 1024;
@@ -60,7 +58,7 @@ pub fn show_drive(letter: &str) {
     }
 }
 
-fn is_mounted_drive(letter: char) -> bool {
+pub(crate) fn is_mounted_drive(letter: char) -> bool {
     MOUNTED_DRIVES.lock().is_ok_and(|drives| drives.contains(&letter.to_ascii_uppercase()))
 }
 
@@ -112,19 +110,33 @@ fn appdata_at(path: &[String]) -> Option<usize> {
     path.iter().position(|p| p == "appdata")
 }
 
-/// This app's own folders: the trust store, permissions and the device's private key live in the
-/// first; the web view's storage in the others. A paired device must never read or change them.
-fn own_dirs() -> Vec<String> {
-    let mut dirs = vec![crate::core::identity::get_config_dir()];
+/// This app's own folders: the trust store, permissions and the device's private key live in the core's data
+/// folder; thumbnails and opened documents in its cache; the web view's storage in the others. A paired device
+/// must never read or change them, and the UI may not send them.
+pub(crate) fn own_dirs(data_dir: &Path, cache_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![data_dir.to_path_buf(), cache_dir.to_path_buf()];
+    dirs.extend([data_dir, cache_dir].into_iter().filter_map(android_app_root));
     for base in [dirs::data_dir(), dirs::data_local_dir()].into_iter().flatten() {
         dirs.push(base.join("in.rodix.link"));
     }
-    dirs.into_iter().map(|d| parts(&d).join("\\")).collect()
+    dirs
+}
+
+/// The app's private folder on a phone (/data/user/N/<app> or /data/data/<app>) when `path` lies inside one.
+fn android_app_root(path: &Path) -> Option<PathBuf> {
+    let parts: Vec<String> = path.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).filter(|p| !p.is_empty() && *p != "/").collect();
+    let depth = match parts.as_slice() {
+        ["data", "user", _, _, ..] => 4,
+        ["data", "data", _, ..] => 3,
+        _ => return None,
+    };
+    Some(PathBuf::from(format!("/{}", parts[..depth].join("/"))))
 }
 
 /// Credential stores, this app's own data and operating-system folders: no remote device may read or
 /// write them. `path` is already resolved (see check_path).
-fn is_sensitive(path: &Path) -> bool {
+fn is_sensitive(path: &Path, own: &[PathBuf]) -> bool {
     let p = parts(path);
     if p.is_empty() {
         return false;
@@ -138,18 +150,22 @@ fn is_sensitive(path: &Path) -> bool {
     if roots.iter().any(|r| within(&p, r)) {
         return true;
     }
-    is_secret_store(path)
+    is_secret_store(path, own)
 }
 
 /// This app's own data and the places that hold credentials and keys (the part of is_sensitive that is
 /// about secrets rather than system folders). Also used for files the local UI asks to send
 /// (core/picked.rs). `path` must already be resolved.
-pub(crate) fn is_secret_store(path: &Path) -> bool {
+pub(crate) fn is_secret_store(path: &Path, own: &[PathBuf]) -> bool {
     let p = parts(path);
     if p.is_empty() {
         return false;
     }
-    if own_dirs().iter().any(|d| within(&p, d)) {
+    if own.iter().any(|d| within(&p, &parts(d).join("\\"))) {
+        return true;
+    }
+    // Apps' private folders on a phone's shared storage.
+    if has_run(&p, &["android", "data"]) || has_run(&p, &["android", "obb"]) {
         return true;
     }
     if p.len() >= 2 && ["$recycle.bin", "system volume information", "recovery"].contains(&p[1].as_str()) {
@@ -252,46 +268,6 @@ fn on_path(p: &[String]) -> bool {
     })
 }
 
-// DOS device names reach a device, not a file, whatever folder or extension they carry.
-fn is_device_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_ascii_lowercase();
-    matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" | "clock$")
-        || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
-}
-
-/// Refuses path forms that bypass ordinary path handling: \\?\ and \\.\ prefixes, UNC shares, device
-/// names, alternate data streams ("file.txt:stream"), and anything not rooted at a drive.
-#[cfg(windows)]
-fn check_syntax(raw: &str) -> Result<(), LinkError> {
-    let bad = |why: &str| Err(format!("Access Denied: {why}.").into());
-    if raw.contains('\0') {
-        return bad("invalid path");
-    }
-    let unified = raw.replace('/', "\\");
-    if unified.starts_with("\\\\") {
-        return bad("network, device and raw paths are not served");
-    }
-    let bytes = unified.as_bytes();
-    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
-        return bad("the path must start with a drive, like C:\\");
-    }
-    if unified[2..].contains(':') {
-        return bad("alternate data streams are not served");
-    }
-    if unified.split('\\').skip(1).any(is_device_name) {
-        return bad("device names are not served");
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn check_syntax(raw: &str) -> Result<(), LinkError> {
-    if raw.contains('\0') || !raw.starts_with('/') {
-        return Err("Access Denied: invalid path.".into());
-    }
-    Ok(())
-}
-
 /// Drops the \\?\ prefix canonicalize puts on a local drive path; a path that cannot do without it
 /// (a network share reached through a link) is refused.
 fn local_form(real: PathBuf) -> Result<PathBuf, LinkError> {
@@ -307,8 +283,8 @@ fn local_form(real: PathBuf) -> Result<PathBuf, LinkError> {
 /// into a folder that is refused by name; when the path itself exists it is resolved too, and both
 /// forms must pass. The last component is kept as given, so deleting or renaming a link acts on the
 /// link, not on what it points to. `write` adds the write protections.
-pub(crate) fn check_path(raw: &str, write: bool) -> Result<PathBuf, LinkError> {
-    check_syntax(raw)?;
+fn check_path(raw: &str, write: bool, own: &[PathBuf]) -> Result<PathBuf, LinkError> {
+    crate::core::platform::os::path_syntax(raw)?;
     let lexical = normalize(raw);
     let (parent_real, leaf) = match (lexical.parent(), lexical.file_name()) {
         (Some(parent), Some(leaf)) => {
@@ -342,7 +318,7 @@ pub(crate) fn check_path(raw: &str, write: bool) -> Result<PathBuf, LinkError> {
     };
     let target = std::fs::canonicalize(&path).ok().map(local_form).transpose()?;
     let forms: Vec<&Path> = std::iter::once(path.as_path()).chain(target.as_deref()).collect();
-    if forms.iter().any(|p| is_sensitive(p)) {
+    if forms.iter().any(|p| is_sensitive(p, own)) {
         return Err("Access Denied: Path contains system-sensitive or credential data.".into());
     }
     if forms.iter().any(|p| is_on_mounted_drive(&p.to_string_lossy())) {
@@ -354,37 +330,40 @@ pub(crate) fn check_path(raw: &str, write: bool) -> Result<PathBuf, LinkError> {
     Ok(path)
 }
 
-#[cfg(windows)]
-fn drives() -> Vec<Value> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
-    // SAFETY: GetLogicalDrives takes no arguments and touches no memory of ours.
-    let mask = unsafe { GetLogicalDrives() };
-    (0..26u8)
-        .filter(|i| mask & (1 << i) != 0)
-        .filter_map(|i| {
-            let letter = (b'A' + i) as char;
-            if is_mounted_drive(letter) {
-                return None;
-            }
-            let root: Vec<u16> = format!("{}:\\", letter).encode_utf16().chain(std::iter::once(0)).collect();
-            // SAFETY: root is a NUL-terminated UTF-16 string that outlives the call.
-            let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-            if kind != DRIVE_FIXED && kind != DRIVE_REMOVABLE {
-                return None;
-            }
-            let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
-            // SAFETY: root is a NUL-terminated UTF-16 string and the three out pointers are valid, writable u64s for the call.
-            unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, &mut total_free) };
-            Some(json!({ "name": format!("{}:", letter), "path": format!("{}:\\", letter), "totalSpace": total, "freeSpace": free }))
-        })
-        .collect()
+/// What a paired device's requests may reach on this device: paths inside the storage volumes the platform
+/// reports (a PC's drives, a phone's internal storage and cards), never this app's own folders. A platform that
+/// reports no volume serves nothing.
+pub(crate) struct Scope {
+    roots: Vec<StorageRoot>,
+    // The roots resolved on disk, as check_path resolves the paths it compares with them.
+    real_roots: Vec<PathBuf>,
+    own: Vec<PathBuf>,
+    storage: Arc<dyn Storage>,
 }
 
-#[cfg(not(windows))]
-fn drives() -> Vec<Value> {
-    vec![json!({ "name": "/", "path": "/", "totalSpace": 0, "freeSpace": 0 })]
+impl Scope {
+    pub(crate) fn new(roots: Vec<StorageRoot>, own: Vec<PathBuf>, storage: Arc<dyn Storage>) -> Self {
+        let real_roots = roots.iter().filter_map(|r| std::fs::canonicalize(&r.path).ok().and_then(|p| local_form(p).ok())).collect();
+        Self { roots, real_roots, own, storage }
+    }
+
+    /// The scope for this device's file server now (the volumes are read once per connection).
+    pub(crate) async fn of(manager: &DeviceManager) -> Self {
+        let platform = manager.platform();
+        let storage = platform.storage.clone();
+        let reader = storage.clone();
+        let roots = crate::core::platform::blocking(move || reader.roots()).await.unwrap_or_default();
+        Self::new(roots, manager.own_dirs(), storage)
+    }
+
+    /// check_path, and the result must lie inside one of the volumes.
+    pub(crate) fn check(&self, raw: &str, write: bool) -> Result<PathBuf, LinkError> {
+        let path = check_path(raw, write, &self.own)?;
+        if !self.real_roots.iter().any(|root| path.starts_with(root)) {
+            return Err("Access Denied: That path is not on this device's storage.".into());
+        }
+        Ok(path)
+    }
 }
 
 fn millis(time: std::io::Result<std::time::SystemTime>) -> u64 {
@@ -400,7 +379,7 @@ fn number(body: &Value, key: &str) -> u64 {
 }
 
 /// What an action produced: reply fields for metadata, raw bytes for reads and thumbnails.
-enum Reply {
+pub(crate) enum Reply {
     Json(Value),
     Bytes(Vec<u8>),
 }
@@ -428,15 +407,23 @@ fn read_dir_page(path: &Path, offset: usize, limit: usize) -> std::io::Result<Va
 }
 
 /// Runs one file-system action. `data` is a write's bytes. Blocking I/O: call from a blocking thread.
-fn run(body: &Value, data: &[u8]) -> Result<Reply, LinkError> {
+pub(crate) fn run(scope: &Scope, body: &Value, data: &[u8]) -> Result<Reply, LinkError> {
     let action = s(body, "action");
     if action == "listRoots" {
-        return Ok(Reply::Json(json!({ "roots": drives() })));
+        let roots: Vec<Value> = scope
+            .roots
+            .iter()
+            .map(|r| json!({ "name": r.label, "path": r.path, "totalSpace": r.total_bytes, "freeSpace": r.free_bytes }))
+            .collect();
+        return Ok(Reply::Json(json!({ "roots": roots })));
+    }
+    if action == "recentPhotos" {
+        return Ok(Reply::Json(json!({ "photos": recent_photos(scope, body) })));
     }
     let writes = matches!(action, "create" | "delete" | "rename" | "write");
     // Every path is checked and resolved before anything touches it (check_path); the operation then
     // runs on the resolved path, not on the string the peer sent.
-    let path = check_path(s(body, "path"), writes)?;
+    let path = scope.check(s(body, "path"), writes)?;
     let io = |e: std::io::Error| e.to_string();
     let done = || Ok(Reply::Json(json!({})));
 
@@ -469,7 +456,11 @@ fn run(body: &Value, data: &[u8]) -> Result<Reply, LinkError> {
         "thumbnail" => {
             let max = number(body, "max").clamp(64, 4096) as u32;
             let quality = body.get("quality").and_then(|v| v.as_u64()).unwrap_or(70).clamp(30, 95) as u8;
-            crate::core::photos::thumbnail_jpeg(&path, max, quality).map(Reply::Bytes)
+            // The platform's decoder where it has one (a phone's, which reads HEIC); otherwise the core's.
+            match scope.storage.thumbnail(path.display().to_string(), max, quality) {
+                Some(jpeg) => Ok(Reply::Bytes(jpeg)),
+                None => crate::core::photos::thumbnail_jpeg(&path, max, quality).map(Reply::Bytes),
+            }
         }
         "create" => {
             if body.get("isDirectory").and_then(|v| v.as_bool()).unwrap_or(false) {
@@ -489,7 +480,7 @@ fn run(body: &Value, data: &[u8]) -> Result<Reply, LinkError> {
             done()
         }
         "rename" => {
-            let new_path = check_path(s(body, "newPath"), true)?;
+            let new_path = scope.check(s(body, "newPath"), true)?;
             std::fs::rename(&path, &new_path).map_err(io)?;
             done()
         }
@@ -503,22 +494,23 @@ fn run(body: &Value, data: &[u8]) -> Result<Reply, LinkError> {
     }
 }
 
-// ---- link.fs.request: where to connect ----
-
-/// Answers one link.fs.request packet ({ action: "open" } -> { port }). The caller spawns this.
-pub async fn handle_request(manager: Arc<DeviceManager>, device_id: String, body: Value) -> Value {
-    let request_id = body.get("requestId").cloned().unwrap_or(Value::Null);
-    let outcome = if !manager.allowed(&device_id, "fileaccess") {
-        Err("Permission denied: File access is disabled.".into())
-    } else if s(&body, "action") == "open" {
-        server_port(&manager, &device_id).await.map(|port| json!({ "port": port }))
-    } else {
-        Err(format!("Unknown file-system request: {}", s(&body, "action")).into())
-    };
-    match outcome {
-        Ok(result) => json!({ "requestId": request_id, "success": true, "result": result }),
-        Err(error) => json!({ "requestId": request_id, "success": false, "error": error.message }),
-    }
+/// The platform's newest photos (its media index), each one checked like any requested path and listed only
+/// if it is a visible image file: { path, name, size, modified (ms) }, newest first.
+fn recent_photos(scope: &Scope, body: &Value) -> Vec<Value> {
+    const MAX_RECENT_PHOTOS: u64 = 60;
+    let limit = number(body, "limit").clamp(1, MAX_RECENT_PHOTOS) as u32;
+    scope
+        .storage
+        .recent_photos(limit, number(body, "before"))
+        .into_iter()
+        .filter_map(|raw| {
+            let path = scope.check(&raw, false).ok()?;
+            let name = path.file_name()?.to_string_lossy().to_string();
+            let meta = std::fs::metadata(&path).ok().filter(|m| m.is_file())?;
+            (!name.starts_with('.') && crate::core::photos::is_image_name(&name))
+                .then(|| json!({ "path": path.display().to_string(), "name": name, "size": meta.len(), "modified": millis(meta.modified()) }))
+        })
+        .collect()
 }
 
 // ---- The file server ----
@@ -538,29 +530,43 @@ const FILE_SESSION: Duration = Duration::from_secs(15);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The file server one port serves for every device, and which certificate belongs to which device.
-/// Owned by DeviceManager (files.file_server).
+/// The file server's state. Owned by DeviceManager (files.file_server).
 #[derive(Default)]
 pub struct FileServer {
-    port: tokio::sync::Mutex<Option<u16>>,
-    // Certificate fingerprint -> device id, filled as devices are told the port.
-    peers: std::sync::Mutex<HashMap<String, String>>,
+    // When the CPU was last asked to stay up for a request.
+    awake_asked: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
-/// Port of the file server, started on first use. Registers `device_id` as allowed to connect.
-async fn server_port(manager: &Arc<DeviceManager>, device_id: &str) -> Result<u16, LinkError> {
-    let (_, pinned) = manager.peer_endpoint(device_id).await.ok_or_else(|| "Device is not connected".to_string())?;
-    if let Ok(mut peers) = manager.files.file_server.peers.lock() {
-        peers.retain(|_, id| id != device_id);
-        peers.insert(pinned, device_id.to_string());
+// A phone may sleep its CPU between a device's requests; each request keeps it up this long after (the shell's
+// lock times out by itself), asked at most this often.
+const ASK_AWAKE_EVERY: Duration = Duration::from_secs(10);
+
+impl FileServer {
+    fn keep_awake(&self, manager: &DeviceManager) {
+        let now = std::time::Instant::now();
+        let Ok(mut asked) = self.awake_asked.lock() else { return };
+        if asked.is_some_and(|at| now.duration_since(at) < ASK_AWAKE_EVERY) {
+            return;
+        }
+        *asked = Some(now);
+        let shell = manager.platform().shell.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shell.hold_awake(true)));
+        });
     }
-    let mut port = manager.files.file_server.port.lock().await;
-    if let Some(port) = *port {
-        return Ok(port);
-    }
-    let listener = TcpListener::bind("0.0.0.0:0").await.map_err(LinkError::other)?;
-    let bound = listener.local_addr().map_err(LinkError::other)?.port();
-    let manager = manager.clone();
+}
+
+/// Starts the file server on its fixed port (fs_client::FS_PORT), once, with the core's other services. It
+/// answers only paired, connected devices (by their pinned certificate), and every request checks the
+/// device's file access again.
+pub(crate) async fn start(manager: Arc<DeviceManager>) -> Result<(), LinkError> {
+    let listener = TcpListener::bind(("0.0.0.0", crate::core::fs_client::FS_PORT)).await.map_err(LinkError::other)?;
+    serve_on(manager, listener);
+    Ok(())
+}
+
+/// Serves file requests on `listener` (the fixed port, or a test's own).
+pub(crate) fn serve_on(manager: Arc<DeviceManager>, listener: TcpListener) {
     tokio::spawn(async move {
         let open = Arc::new(AtomicUsize::new(0));
         while let Ok((stream, _)) = listener.accept().await {
@@ -576,8 +582,17 @@ async fn server_port(manager: &Arc<DeviceManager>, device_id: &str) -> Result<u1
             });
         }
     });
-    *port = Some(bound);
-    Ok(bound)
+}
+
+/// The paired, connected device whose pinned certificate this is.
+async fn device_with(manager: &DeviceManager, fingerprint: &str) -> Option<String> {
+    let ids: Vec<String> = manager.net.active_peers.read().await.iter().filter(|(_, p)| p.trusted).map(|(id, _)| id.clone()).collect();
+    for id in ids {
+        if manager.peer_endpoint(&id).await.is_some_and(|(_, pinned)| pinned == fingerprint) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// Splits a binary request into its JSON header and payload.
@@ -618,11 +633,7 @@ async fn serve(manager: Arc<DeviceManager>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, manager.tls_acceptor().accept(stream)).await else { return };
     let Some(presented) = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| hex::encode(Sha256::digest(c.as_ref()))) else { return };
-    let Some(device_id) = manager.files.file_server.peers.lock().ok().and_then(|p| p.get(&presented).cloned()) else { return };
-    // Still connected, and still paired with this same certificate.
-    if manager.peer_endpoint(&device_id).await.map(|(_, pinned)| pinned) != Some(presented) {
-        return;
-    }
+    let Some(device_id) = device_with(&manager, &presented).await else { return };
     let config = WebSocketConfig::default().max_message_size(Some(MAX_HEADER + 2 * MAX_READ)).max_frame_size(Some(MAX_HEADER + 2 * MAX_READ));
     let Ok(Ok(socket)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::accept_async_with_config(tls, Some(config))).await else { return };
 
@@ -636,6 +647,7 @@ async fn serve(manager: Arc<DeviceManager>, stream: TcpStream) {
         }
     });
 
+    let scope = Arc::new(Scope::of(&manager).await);
     let slots = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     // Only requests count as activity: the client's keep-alive pings would hold an unused connection open forever.
     let mut deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
@@ -658,7 +670,7 @@ async fn serve(manager: Arc<DeviceManager>, stream: TcpStream) {
         };
         deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
         let Ok(slot) = slots.clone().acquire_owned().await else { break };
-        let (manager, device_id, tx) = (manager.clone(), device_id.clone(), tx.clone());
+        let (manager, device_id, tx, scope) = (manager.clone(), device_id.clone(), tx.clone(), scope.clone());
         tokio::spawn(async move {
             let id = header.get("id").cloned().unwrap_or(Value::Null);
             // A read's buffer counts against READ_BUDGET from before it is filled until its reply is written.
@@ -676,7 +688,8 @@ async fn serve(manager: Arc<DeviceManager>, stream: TcpStream) {
                 }
                 // Reading or writing files is a session: the heartbeat keeps the busy pace meanwhile.
                 manager.mark_session(&device_id, FILE_SESSION).await;
-                tokio::task::spawn_blocking(move || run(&header, &data[offset..])).await.unwrap_or_else(|e| Err(e.to_string().into()))
+                manager.files.file_server.keep_awake(&manager);
+                tokio::task::spawn_blocking(move || run(&scope, &header, &data[offset..])).await.unwrap_or_else(|e| Err(e.to_string().into()))
             };
             let _ = tx.send((reply_message(id, outcome), budget)).await;
             drop(slot);
@@ -711,8 +724,10 @@ mod tests {
         let file = dir.join("data.bin");
         let path = file.to_string_lossy().to_string();
         std::fs::write(&file, b"").unwrap();
-        run(&json!({ "action": "write", "path": path, "offset": 0 }), &[9u8, 8, 7, 6]).unwrap();
-        match run(&json!({ "action": "read", "path": path, "offset": 1, "length": 10 }), &[]).unwrap() {
+        let root = crate::core::platform::StorageRoot { path: dir.display().to_string(), label: String::new(), total_bytes: 0, free_bytes: 0 };
+        let scope = Scope::new(vec![root], vec![], Arc::new(crate::core::platform::NoStorage));
+        run(&scope, &json!({ "action": "write", "path": path, "offset": 0 }), &[9u8, 8, 7, 6]).unwrap();
+        match run(&scope, &json!({ "action": "read", "path": path, "offset": 1, "length": 10 }), &[]).unwrap() {
             Reply::Bytes(bytes) => assert_eq!(bytes, vec![8, 7, 6]),
             Reply::Json(_) => panic!("read must return bytes"),
         }

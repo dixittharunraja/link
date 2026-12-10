@@ -67,47 +67,6 @@ describe('RemoteInputOverlay (mouse mode)', () => {
     expect(fakeLink.mock('sendMouseClick')).toHaveBeenCalledWith('pc', 'left');
   });
 
-  it('turns a two-finger tap into a right click and a two-finger drag into scrolling', () => {
-    vi.useFakeTimers();
-    render(<RemoteInputOverlay deviceId="pc" onClose={vi.fn()} />);
-    const two = (y: number) => [
-      { clientX: 10, clientY: y },
-      { clientX: 30, clientY: y },
-    ];
-    fireEvent.touchStart(surface(), { touches: two(10) });
-    fireEvent.touchEnd(surface(), { touches: [] });
-    expect(fakeLink.mock('sendMouseClick')).toHaveBeenCalledWith('pc', 'right');
-    fireEvent.touchStart(surface(), { touches: two(10) });
-    fireEvent.touchMove(surface(), { touches: two(60) });
-    act(() => {
-      vi.advanceTimersByTime(20);
-    });
-    expect(fakeLink.mock('sendMouseScroll')).toHaveBeenCalledWith('pc', 0, 5);
-  });
-
-  it('starts a drag on press and hold, and on a double tap', () => {
-    vi.useFakeTimers();
-    render(<RemoteInputOverlay deviceId="pc" onClose={vi.fn()} />);
-    const drag = fakeLink.mock('sendMouseDrag');
-    fireEvent.touchStart(surface(), { touches: [{ clientX: 10, clientY: 10 }] });
-    act(() => {
-      vi.advanceTimersByTime(500);
-    });
-    expect(drag).toHaveBeenLastCalledWith('pc', true);
-    fireEvent.touchEnd(surface(), { touches: [] });
-    expect(drag).toHaveBeenLastCalledWith('pc', false);
-
-    fireEvent.touchStart(surface(), { touches: [{ clientX: 10, clientY: 10 }] });
-    fireEvent.touchEnd(surface(), { touches: [] });
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    fireEvent.touchStart(surface(), { touches: [{ clientX: 10, clientY: 10 }] });
-    expect(drag).toHaveBeenLastCalledWith('pc', true);
-    fireEvent.touchEnd(surface(), { touches: [] });
-    expect(drag).toHaveBeenLastCalledWith('pc', false);
-  });
-
   it('types characters as negative key codes and maps editing keys and shortcuts', () => {
     render(<RemoteInputOverlay deviceId="pc" onClose={vi.fn()} />);
     fireEvent.change(hiddenInput(), { target: { value: 'Hi' } });

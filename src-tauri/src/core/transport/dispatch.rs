@@ -7,7 +7,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use sha2::Digest;
-use tauri::Emitter;
 use tokio::sync::mpsc;
 
 use super::tls::der_to_pem;
@@ -34,6 +33,12 @@ impl DeviceManager {
                     pkt.body.get("deviceName").and_then(|v| v.as_str()).map(|n| crate::core::identity::received_device_name(n).unwrap_or_else(|| "Unknown device".into())),
                 ) {
                     let name = name.as_str();
+                    // The id keys the trust store, the permissions file and file names: a malformed one ends it.
+                    if !crate::core::identity::is_valid_device_id(dev_id) {
+                        log::warn!("{} sent a malformed device id; dropping the connection", remote_ip);
+                        link.shutdown.notify_one();
+                        return;
+                    }
                     // One connection is one device. A second identity naming another device would rebind this
                     // socket and leave the first device's session behind, so the connection is dropped instead.
                     if peer_dev_id.as_deref().is_some_and(|known| known != dev_id) {
@@ -66,9 +71,7 @@ impl DeviceManager {
                     };
                     if !pinned_matches {
                         log::warn!("{} at {} presented a certificate that differs from the one it was paired with; refusing it", dev_id, remote_ip);
-                        if let Some(app) = self.app_handle.read().await.as_ref() {
-                            let _ = app.emit("trust-mismatch", serde_json::json!({ "deviceId": dev_id }));
-                        }
+                        crate::core::events::emit("trust-mismatch", serde_json::json!({ "deviceId": dev_id }));
                         link.shutdown.notify_one();
                         return;
                     }
@@ -157,9 +160,7 @@ impl DeviceManager {
                         let _ = tx.send(LinkPacket::new(PACKET_TYPE_PAIR, body)).await;
                     }
 
-                    if let Some(app) = self.app_handle.read().await.as_ref() {
-                        let _ = app.emit("device-connected", connected);
-                    }
+                    crate::core::events::emit("device-connected", connected);
                     if is_trusted {
                         // Off the read loop: the full state is a dozen packets and some reads of this
                         // machine, and the peer's own packets should not wait behind them.
@@ -215,11 +216,9 @@ impl DeviceManager {
                     // Remembered (TrustStore::unpair), so the next pool list does not bring it back.
                     self.stores.trust_store.write().await.unpair(&dev_id);
                     self.forget_permissions(&dev_id);
-                    if let Some(app) = self.app_handle.read().await.as_ref() {
-                        let _ = app.emit("unpaired", serde_json::json!({
-                            "deviceId": dev_id,
-                        }));
-                    }
+                    crate::core::events::emit("unpaired", serde_json::json!({
+                        "deviceId": dev_id,
+                    }));
                 } else {
                     // A refusal. It only ends a pairing this side asked for: a device that has not heard of
                     // this one yet (it was offline while it was paired) must never undo a pairing by saying so.

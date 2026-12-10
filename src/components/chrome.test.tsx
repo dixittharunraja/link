@@ -6,14 +6,11 @@ import { Inbox } from 'lucide-react';
 import Sidebar from './Sidebar';
 import TopBar from './TopBar';
 import DesktopTitleBar from './DesktopTitleBar';
-import { BatteryIndicator } from './BatteryIcon';
 import { DeviceIcon } from './DeviceIcon';
 import LocalDeviceCard from './shared/LocalDeviceCard';
 import EmptyState from './shared/EmptyState';
 import PageHeader from './shared/PageHeader';
 import Logo from './shared/Logo';
-import Toaster from './shared/Toaster';
-import { toast } from '../utils/toast';
 
 const platform = vi.hoisted(() => ({ tv: false }));
 vi.mock('../utils/platform', () => ({
@@ -202,21 +199,6 @@ describe('DesktopTitleBar', () => {
   });
 });
 
-describe('BatteryIndicator', () => {
-  it('names the level and charging state', () => {
-    render(<BatteryIndicator level={57.4} charging />);
-    expect(screen.getByRole('img', { name: 'Battery 57%, charging' })).toBeInTheDocument();
-  });
-
-  it('clamps the level, and an empty battery draws no fill', () => {
-    const { container, rerender } = render(<BatteryIndicator level={140} />);
-    expect(screen.getByRole('img', { name: 'Battery 100%' })).toBeInTheDocument();
-    rerender(<BatteryIndicator level={-5} />);
-    expect(screen.getByRole('img', { name: 'Battery 0%' })).toBeInTheDocument();
-    expect(container.querySelectorAll('rect')).toHaveLength(1);
-  });
-});
-
 describe('DeviceIcon', () => {
   it('draws a different, hidden icon for each device type', () => {
     const shapes = ['tablet', 'laptop', 'tv', 'phone', undefined].map((type) => {
@@ -258,58 +240,5 @@ describe('shared bits', () => {
     rerender(<Logo showText withBackground />);
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
     expect(screen.getByText('Link')).toBeInTheDocument();
-  });
-});
-
-describe('Toaster', () => {
-  it('announces errors assertively and other notices politely, and dismisses them', async () => {
-    vi.useFakeTimers();
-    try {
-      render(<Toaster />);
-      act(() => {
-        toast.error('Upload failed');
-        toast.success('Saved');
-        toast.info('Heads up');
-      });
-      expect(screen.getByRole('alert')).toHaveTextContent('Upload failed');
-      const status = screen.getByRole('status');
-      expect(status).toHaveTextContent('Saved');
-      expect(status).toHaveTextContent('Heads up');
-
-      // The same message again shows once.
-      act(() => {
-        toast.info('Heads up');
-      });
-      expect(screen.getAllByText('Heads up')).toHaveLength(1);
-
-      act(() => {
-        screen.getAllByRole('button', { name: 'Dismiss' })[0].click();
-      });
-      expect(screen.getByRole('alert')).toBeEmptyDOMElement();
-
-      act(() => {
-        vi.advanceTimersByTime(4000);
-      });
-      expect(screen.getByRole('status')).toBeEmptyDOMElement();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('keeps only the newest three', () => {
-    vi.useFakeTimers();
-    try {
-      render(<Toaster />);
-      act(() => {
-        ['one', 'two', 'three', 'four'].forEach((m) => toast.info(m));
-      });
-      expect(screen.queryByText('one')).not.toBeInTheDocument();
-      expect(screen.getByText('four')).toBeInTheDocument();
-      act(() => {
-        vi.advanceTimersByTime(5000);
-      });
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

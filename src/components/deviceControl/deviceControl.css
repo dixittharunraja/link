@@ -40,30 +40,12 @@
   padding-bottom: 14px;
 }
 
-.dc-rename,
 .dc-title-wrap {
   display: flex;
   align-items: center;
   gap: 8px;
   flex: 1;
   min-width: 0;
-}
-
-.dc-header input.dc-rename-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]) {
-  font-size: 15px;
-  font-weight: 700;
-  padding: 4px 8px;
-  border-radius: 10px;
-  border: 1px solid var(--accent-color);
-  flex: 1;
-  min-width: 0;
-  width: 100%;
-}
-
-.dc-rename-save {
-  padding: 4px 10px;
-  font-size: 12px;
-  flex-shrink: 0;
 }
 
 .dc-title-row {
@@ -91,26 +73,6 @@
   font-size: 18px;
   font-weight: 700;
   margin: 0;
-}
-
-.dc-title--editable {
-  cursor: text;
-}
-
-.dc-rename-btn {
-  background: transparent !important;
-  border: none !important;
-  color: var(--text-muted) !important;
-  padding: 3px 5px;
-  cursor: pointer;
-  opacity: 0.75;
-  transition: opacity 0.15s;
-  display: flex;
-  align-items: center;
-}
-
-.dc-rename-btn:hover {
-  opacity: 1;
 }
 
 .dc-header-end {

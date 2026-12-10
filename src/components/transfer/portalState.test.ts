@@ -83,7 +83,7 @@ describe('portalReducer: sending', () => {
   it('connects, shows the PIN, sends with progress and ends', () => {
     let s = run([{ type: 'connecting' }, { type: 'pinComputed', pin: '5150' }]);
     expect(s).toMatchObject({ senderPhase: 'waiting-pin', pin: '5150' });
-    s = run([{ type: 'admitted' }, { type: 'fileStarted', index: 0, count: 1, name: 'big.iso', at: 9 }], s);
+    s = run([{ type: 'admitted' }, { type: 'fileStarted', name: 'big.iso', at: 9 }], s);
     expect(s).toMatchObject({ senderPhase: 'sending', senderPeerName: null, currentFile: { name: 'big.iso', startedAt: 9 } });
     s = run([{ type: 'sendProgress', sent: 1, total: 2 }], s);
     expect(s.sendProgress).toEqual({ sent: 1, total: 2 });
@@ -145,6 +145,6 @@ describe('portal helpers', () => {
     expect(portalView(run([{ type: 'pinComputed', pin: '1' }]))).toMatchObject({ isIdle: false, isConnecting: true });
     expect(portalView(run([{ type: 'guestPending', guest: { connId: 'g', pin: '1', remoteAddress: 'a' } }])).isIdle).toBe(false);
     expect(portalView(run([{ type: 'connectionAdmitted', connId: 'c', deviceName: 'd' }])).isConnected).toBe(true);
-    expect(portalView(run([{ type: 'fileStarted', index: 0, count: 1, name: 'n', at: 0 }])).isConnected).toBe(true);
+    expect(portalView(run([{ type: 'fileStarted', name: 'n', at: 0 }])).isConnected).toBe(true);
   });
 });

@@ -40,13 +40,10 @@ public class LinkSendClipboard extends Activity {
                 if (text != null) {
                     String content = text.toString();
                     Log.i(TAG, "Send Clipboard (trampoline) content length: " + content.length());
-                    LinkDeviceManager deviceManager = LinkRuntime.get().deviceManager;
-                    if (deviceManager != null) {
-                        for (String peerId : deviceManager.trustedConnectedDeviceIds()) {
-                            if (!LinkCore.isEnabled("Clipboard")) continue;
-                            if (!LinkDevicePermissions.canSendClipboardTo(context, peerId)) continue;
-                            deviceManager.sendTo(peerId, LinkClipboard.createClipboardPacket(content));
-                        }
+                    // The core sends it to the devices allowed to have it, while one is connected.
+                    uniffi.app_lib.DeviceWatch news = LinkPhoneNotifications.INSTANCE.getNews();
+                    if (news != null) {
+                        news.clipboard(content);
                         Toast.makeText(context, "Clipboard sent to connected devices", Toast.LENGTH_SHORT).show();
                     }
                 }

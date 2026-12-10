@@ -16,6 +16,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route { packet_type: "link.touchpad.request", gate: Gate::Permission("remoteinput"), denied: Denied::Drop, handler: Handler::Touchpad, to_ui: false },
     Route { packet_type: "link.digitizer.session", gate: Gate::Permission("remoteinput"), denied: Denied::Drop, handler: Handler::DigitizerSession, to_ui: false },
     Route { packet_type: "link.digitizer", gate: Gate::Permission("remoteinput"), denied: Denied::Drop, handler: Handler::Digitizer, to_ui: false },
+    Route { packet_type: "link.remoteinput.send", gate: Gate::Permission("remoteinput"), denied: Denied::Drop, handler: Handler::RemoteInput, to_ui: false },
     Route { packet_type: "link.presenter", gate: Gate::Permission("presenter"), denied: Denied::Drop, handler: Handler::Presenter, to_ui: false },
     Route { packet_type: "link.remotecontrol.input", gate: Gate::Permission("remotecontrol"), denied: Denied::Drop, handler: Handler::RemoteControlInput, to_ui: false },
 ];
@@ -114,7 +115,7 @@ pub(super) async fn on_touchpad(manager: &DeviceManager, device_id: &str, kind: 
     let Some(request) = parse::<TouchpadRequest>(kind, body) else { return };
     manager.note_input_activity(device_id, "touchpad").await;
     if let Some(line) = touchpad_line(&request) {
-        manager.effects().input(&line);
+        manager.effects().input(manager, &line);
     }
 }
 
@@ -124,7 +125,7 @@ pub(super) async fn on_digitizer_session(manager: &DeviceManager, device_id: &st
         manager.plugin_state.lock().await.digitizer = (session.width, session.height);
     } else {
         manager.plugin_state.lock().await.digitizer = (0.0, 0.0);
-        manager.effects().input("touch false");
+        manager.effects().input(manager, "touch false");
         manager.clear_input_activity(device_id).await;
     }
 }
@@ -133,15 +134,15 @@ pub(super) async fn on_digitizer(manager: &DeviceManager, device_id: &str, kind:
     let Some(event) = parse::<DigitizerEvent>(kind, body) else { return };
     manager.note_input_activity(device_id, "touchpad").await;
     if event.active == Some(false) {
-        manager.effects().input("touch false");
+        manager.effects().input(manager, "touch false");
         return;
     }
     let (width, height) = manager.plugin_state.lock().await.digitizer;
     if let Some(touching) = event.touching {
-        manager.effects().input(&format!("touch {}", touching));
+        manager.effects().input(manager, &format!("touch {}", touching));
     }
     if let (Some(x), Some(y), true) = (event.x, event.y, width > 0.0 && height > 0.0) {
-        manager.effects().input(&format!("abs {} {}", (x / width).clamp(0.0, 1.0), (y / height).clamp(0.0, 1.0)));
+        manager.effects().input(manager, &format!("abs {} {}", (x / width).clamp(0.0, 1.0), (y / height).clamp(0.0, 1.0)));
     }
 }
 
@@ -150,11 +151,16 @@ pub(super) async fn on_presenter(manager: &DeviceManager, device_id: &str, kind:
     let Some(PresenterBody { stop: true }) = parse(kind, body) else { return };
     if manager.claim_presenter(device_id, false).await {
         manager.clear_input_activity(device_id).await;
-        manager.effects().presenter_stop(manager.app_handle().await.as_ref());
+        manager.effects().presenter_stop(manager);
     }
 }
 
 pub(super) async fn on_remote_control_input(manager: &Arc<DeviceManager>, device_id: &str, body: &Value) {
+    // A phone is steered only by the device it chose to share its screen with, while it does; the switch alone
+    // is not enough. A PC takes input on the switch, as its remote control always has.
+    if manager.platform().video.asks_before_sharing() && !manager.shares_screen_with(device_id).await {
+        return;
+    }
     // On the second screen, a tap lands on that monitor rather than the main one.
     let screen = manager.plugin_state.lock().await.screens.get(device_id).map(|s| s.load(std::sync::atomic::Ordering::Relaxed));
     // A phone extending this PC is not remote-controlling it, and is listed as such.
@@ -164,7 +170,26 @@ pub(super) async fn on_remote_control_input(manager: &Arc<DeviceManager>, device
         _ => None,
     };
     for line in remote_control_lines(body) {
-        manager.effects().input(&place_on_monitor(line, monitor));
+        manager.effects().input(manager, &place_on_monitor(line, monitor));
+    }
+}
+
+/// Typing from another device: its text, then a key it names ("BACK", "VOLUME_UP") or numbers (a "special" code).
+pub(super) async fn on_remote_input(manager: &DeviceManager, device_id: &str, body: &Value) {
+    manager.note_input_activity(device_id, "touchpad").await;
+    if let Some(text) = body.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+        manager.effects().text(manager, text);
+    }
+    if let Some(line) = remote_key_line(body) {
+        manager.effects().input(manager, &line);
+    }
+}
+
+fn remote_key_line(body: &Value) -> Option<String> {
+    match body.get("specialKey").and_then(|v| v.as_str()).map(str::trim) {
+        Some(code) if code.parse::<i32>().is_ok() => Some(format!("special {code}")),
+        Some(name) if crate::core::input_line::key_for_name(name).is_some() => Some(format!("key {name}")),
+        _ => None,
     }
 }
 
@@ -189,7 +214,7 @@ pub(crate) fn remote_control_lines(body: &Value) -> Vec<String> {
         Some("text") => body
             .get("text")
             .and_then(|v| v.as_str())
-            .map(|t| t.encode_utf16().map(|unit| format!("unicode {}", unit)).collect())
+            .map(|t| t.chars().map(|c| format!("unicode {}", c as u32)).collect())
             .unwrap_or_default(),
         Some("key") => match body.get("key").and_then(|v| v.as_str()) {
             Some("BACKSPACE") => vec!["special 1".into()],

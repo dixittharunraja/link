@@ -37,9 +37,12 @@ export function useActiveTools(): ActiveTools {
     Promise.resolve(api.getPortalStatus())
       .then((s) => merge({ 'file-transfer': !!(s?.connected || s?.transferring || s?.webMode) }))
       .catch(ignore);
-    Promise.resolve(api.getJoystickStatus())
-      .then((s) => merge({ joystick: !!(s?.connectedControllers && s.connectedControllers.length > 0) }))
-      .catch(ignore);
+    // Only a PC hosts controllers; a phone is one.
+    if (api.supports('joystickHost')) {
+      Promise.resolve(api.getJoystickStatus())
+        .then((s) => merge({ joystick: !!(s?.connectedControllers && s.connectedControllers.length > 0) }))
+        .catch(ignore);
+    }
     // The input guest server hosts presenter, touchpad, remote control and extend screen. Unpaired guests and
     // paired devices driving this PC both count as a live session.
     Promise.resolve(api.getInputGuestStatus())

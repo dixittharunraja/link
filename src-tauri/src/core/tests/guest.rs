@@ -63,8 +63,7 @@ fn a_scanned_code_is_used_once_for_each_address_it_names() {
     assert!(hub.take_scan("172.16.0.9").is_none());
 }
 
-// Shared vector: LinkGuestCodeTest.java asserts the same exported bytes give the same code, and the same label,
-// so the two apps cannot drift apart.
+// A fixed vector, so a change to the code's derivation shows here before it reaches a guest.
 #[test]
 fn the_guest_code_is_the_first_four_exported_bytes_in_uppercase_hex() {
     let exported = [0xa7, 0x3c, 0x09, 0xf1, 0x5e, 0x00, 0xff, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01];

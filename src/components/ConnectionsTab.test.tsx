@@ -73,28 +73,36 @@ describe('ConnectionsTab', () => {
     expect(items.map((i) => within(i).getByRole('button', { name: /Open controls/ }).getAttribute('aria-label'))).toEqual([
       'Away phone, Connected remotely. Open controls',
       'Living room, Connected. Open controls',
-      'Pixel, Connected. Open controls',
+      'Pixel, Connected, Battery 64%, charging. Open controls',
       'Laptop, Offline. Open controls',
     ]);
-    expect(items[0]).toHaveTextContent('Connected remotely');
-    // A TV has no battery to show.
+    // Connected shows as the tile's dot; the line under the name says Remote, the battery, or the status.
+    expect(items[0]).toHaveTextContent('Remote');
+    expect(items[0]).not.toHaveTextContent('Connected');
+    expect(items[0].querySelector('.conn-peer-badge--remote')).not.toBeNull();
+    // A TV has no battery to show, so it says Connected.
     expect(within(items[1]).queryByRole('img', { name: /Battery/ })).not.toBeInTheDocument();
+    expect(items[1]).toHaveTextContent('Connected');
+    expect(items[2]).not.toHaveTextContent('Connected');
+    // Offline is a red dot alone, with no words.
+    expect(items[3].querySelector('.conn-peer-badge--offline')).not.toBeNull();
+    expect(items[3]).not.toHaveTextContent('Offline');
     expect(within(items[2]).getByRole('img', { name: 'Battery 64%, charging' })).toBeInTheDocument();
     // An offline device without a known address gets the one discovery heard, as its hover title.
-    expect(within(items[3]).getByTitle('10.0.0.8')).toHaveTextContent('Offline');
+    expect(within(items[3]).getByTitle('10.0.0.8')).toBeInTheDocument();
   });
 
   it('opens the device panel by click or keyboard, and Back closes it', async () => {
     const user = userEvent.setup();
     setup([pixel]);
-    await user.click(screen.getByRole('button', { name: 'Pixel, Connected. Open controls' }));
+    await user.click(screen.getByRole('button', { name: 'Pixel, Connected, Battery 64%, charging. Open controls' }));
     expect(await screen.findByRole('dialog', { name: 'Pixel' })).toBeInTheDocument();
     act(() => {
       expect(handleHardwareBack()).toBe(true);
     });
     expect(screen.queryByRole('dialog', { name: 'Pixel' })).not.toBeInTheDocument();
 
-    screen.getByRole('button', { name: 'Pixel, Connected. Open controls' }).focus();
+    screen.getByRole('button', { name: 'Pixel, Connected, Battery 64%, charging. Open controls' }).focus();
     await user.keyboard('{Enter}');
     expect(await screen.findByRole('dialog', { name: 'Pixel' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Close' }));
@@ -164,6 +172,35 @@ describe('ConnectionsTab', () => {
       handleHardwareBack();
     });
     expect(screen.queryByRole('dialog', { name: 'Pixel permissions' })).not.toBeInTheDocument();
+  });
+
+  it('renames a device in its row with Enter or Save, and Escape or Cancel keeps the old name', async () => {
+    const user = userEvent.setup();
+    const onRenameTrustedDevice = vi.fn();
+    setup([pixel], { onRenameTrustedDevice });
+    await user.click(screen.getByRole('button', { name: 'Rename Pixel' }));
+    const input = screen.getByRole('textbox', { name: 'New name for Pixel' });
+    expect(input).toHaveValue('Pixel');
+    expect(input).toHaveFocus();
+    await user.clear(input);
+    await user.type(input, '  Work phone {Enter}');
+    expect(onRenameTrustedDevice).toHaveBeenCalledWith('p1', 'Work phone');
+    expect(screen.queryByRole('textbox', { name: 'New name for Pixel' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Rename Pixel' }));
+    await user.type(screen.getByRole('textbox', { name: 'New name for Pixel' }), '!');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(onRenameTrustedDevice).toHaveBeenLastCalledWith('p1', 'Pixel!');
+
+    await user.click(screen.getByRole('button', { name: 'Rename Pixel' }));
+    await user.type(screen.getByRole('textbox', { name: 'New name for Pixel' }), 'x{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Rename Pixel' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    // An unchanged name is not sent either.
+    await user.click(screen.getByRole('button', { name: 'Rename Pixel' }));
+    await user.keyboard('{Enter}');
+    expect(onRenameTrustedDevice).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: /^Pixel, Connected/ })).toBeInTheDocument();
   });
 
   it('removes a device only after confirming', async () => {
@@ -343,22 +380,5 @@ describe('ConnectionsTab', () => {
     await user.click(screen.getByRole('button', { name: 'Close add device' }));
     expect(fakeLink.mock('closePairingWindow')).toHaveBeenCalled();
     expect(screen.queryByRole('dialog', { name: 'Add device' })).not.toBeInTheDocument();
-  });
-
-  it('dims an offline device and marks one reached through the remote link', () => {
-    setup([laptop, makePeer({ deviceId: 'r1', name: 'Away', link: 'remote', ipAddress: '100.64.0.9' })]);
-    const away = screen.getByRole('button', { name: 'Away, Connected remotely. Open controls' });
-    // The address is only the hover title; the line says how it is connected.
-    expect(within(away).getByTitle('100.64.0.9')).toHaveTextContent('Connected remotely');
-    expect(away).not.toHaveTextContent('100.64.0.9');
-    // The row around the button carries the offline look.
-    expect(screen.getByRole('button', { name: 'Laptop, Offline. Open controls' }).closest('.conn-peer-row')).toHaveClass('conn-peer-offline');
-    expect(away.closest('.conn-peer-row')).not.toHaveClass('conn-peer-offline');
-  });
-
-  it('does not list an untrusted device among the paired ones', () => {
-    // Only trusted devices are listed; an untrusted entry is a stranger and appears under Nearby instead.
-    setup([makePeer({ deviceId: 'u1', name: 'Unknown', trusted: false })]);
-    expect(screen.queryByRole('button', { name: 'Pair with Unknown' })).not.toBeInTheDocument();
   });
 });

@@ -76,7 +76,7 @@ const DeviceControlPanel: React.FC<DeviceControlPanelProps> = (props) => {
         className="modal-content dc-panel"
         onClick={(e) => e.stopPropagation()}
       >
-        <PanelHeader device={device} onClose={onClose} onRename={props.onRenameTrustedDevice} />
+        <PanelHeader device={device} onClose={onClose} />
 
         {!device.trusted ? (
           <div className="dc-unpaired">

@@ -2,7 +2,8 @@ import React, { useId, useRef } from 'react';
 import { t } from '../../i18n';
 import { useDialogFocus } from '../../hooks/useDialogFocus';
 import { useEscapeAndBack } from '../../hooks/useEscapeAndBack';
-import { isBuiltinLayout, type ActiveModes, type CustomPreset } from '../../types/joystick';
+import { isBuiltinLayout, type ActiveModes, type CustomPreset, type TurboSettings } from '../../types/joystick';
+import { TurboSection } from './TurboSettings';
 import { ChoiceButtons, SettingsSection } from './SettingsParts';
 import { PresetList, builtinLayoutName } from './PresetList';
 import { ClusterLayout, ControlModes } from './ControlModes';
@@ -14,6 +15,8 @@ export interface JoystickSettingsModalProps {
   onSkinChange: (skin: Skin) => void;
   haptics: boolean;
   onHapticsChange: (haptics: boolean) => void;
+  turbo: TurboSettings;
+  onTurboChange: (turbo: TurboSettings) => void;
   layout: string;
   onLayoutChange: (layout: string) => void;
   modes: ActiveModes;
@@ -37,7 +40,7 @@ export interface JoystickSettingsModalProps {
  * gamepad: focus stays inside, Escape/back closes it (not the whole gamepad).
  */
 export const JoystickSettingsModal: React.FC<JoystickSettingsModalProps> = ({
-  skin, onSkinChange, haptics, onHapticsChange, layout, onLayoutChange, modes, onModesChange,
+  skin, onSkinChange, haptics, onHapticsChange, turbo, onTurboChange, layout, onLayoutChange, modes, onModesChange,
   customPresets, activePreset, onCreatePreset, onDeletePreset, onRenamePreset, onUpdatePreset, onEditPreset,
   onSplitCluster, onCombineCluster, onClose,
 }) => {
@@ -78,6 +81,7 @@ export const JoystickSettingsModal: React.FC<JoystickSettingsModalProps> = ({
               onChange={onSkinChange}
             />
           </div>
+          <div className="jo-join-hint">{t('tools.joy.skinNote')}</div>
         </SettingsSection>
 
         <SettingsSection title={t('tools.joy.haptics')} titleId={`${titleId}-haptics`}>
@@ -89,6 +93,8 @@ export const JoystickSettingsModal: React.FC<JoystickSettingsModalProps> = ({
             />
           </div>
         </SettingsSection>
+
+        <TurboSection titleId={`${titleId}-turbo`} skin={skin} turbo={turbo} onChange={onTurboChange} />
 
         <PresetList
           layout={layout}

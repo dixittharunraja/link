@@ -5,7 +5,6 @@ use std::sync::Arc;
 use crate::core::error::{ErrorCode, LinkError};
 
 use sha2::Digest;
-use tauri::Emitter;
 
 use tokio::sync::mpsc;
 
@@ -28,9 +27,7 @@ impl DeviceManager {
             && waiter.send(Err(err)).is_ok() {
                 return;
             }
-        if let Some(app) = self.app_handle.read().await.as_ref() {
-            let _ = app.emit("pairing-failed", event);
-        }
+        crate::core::events::emit("pairing-failed", event);
     }
 
     /// Step 1 of pairing v2 arrived (core/pairing.rs): checks it, then answers with this side's nonce. The
@@ -74,14 +71,13 @@ impl DeviceManager {
             log::warn!("Refused a pair request from {} at {}: not pairing v2", dev_id, remote_ip);
             let _ = peer_tx.send(refuse(Some(PAIR_ERROR_VERSION))).await;
             let listening = self.discovery.is_visible().await || self.pairing.pairing_window.lock().is_ok_and(|w| w.is_open(now));
-            if listening
-                && let Some(app) = self.app_handle.read().await.as_ref() {
-                    let _ = app.emit("pairing-failed", serde_json::json!({
-                        "deviceId": dev_id,
-                        "reason": format!("{} runs a different version of Link. Update Link on both devices, then pair again.", device_name),
-                        "code": ErrorCode::Version.as_str(),
-                    }));
-                }
+            if listening {
+                crate::core::events::emit("pairing-failed", serde_json::json!({
+                    "deviceId": dev_id,
+                    "reason": format!("{} runs a different version of Link. Update Link on both devices, then pair again.", device_name),
+                    "code": ErrorCode::Version.as_str(),
+                }));
+            }
             return;
         }
         // A visible device takes ordinary requests; a hidden one only a QR's one-time token, which works
@@ -99,14 +95,14 @@ impl DeviceManager {
             .unwrap_or((Admission::Closed, None));
         // A QR token was just used up: the QR on screen redraws with its replacement, so the next device
         // can scan at once.
-        if let (Admission::Qr, Some(token), Some(app)) = (&admission, renewed, self.app_handle.read().await.as_ref()) {
-            let _ = app.emit("pairing-token-renewed", serde_json::json!({ "token": token }));
+        if let (Admission::Qr, Some(token)) = (&admission, renewed) {
+            crate::core::events::emit("pairing-token-renewed", serde_json::json!({ "token": token }));
         }
         if matches!(admission, Admission::Closed | Admission::BadToken | Admission::Conflict) {
             log::warn!("Refused a pair request from {}: {:?}", dev_id, admission);
             let _ = peer_tx.send(refuse(None)).await;
-            if let (Admission::Conflict, Some(app)) = (&admission, self.app_handle.read().await.as_ref()) {
-                let _ = app.emit("pairing-blocked", serde_json::json!({ "deviceName": device_name }));
+            if admission == Admission::Conflict {
+                crate::core::events::emit("pairing-blocked", serde_json::json!({ "deviceName": device_name }));
             }
             return;
         }
@@ -150,16 +146,14 @@ impl DeviceManager {
         };
         match outcome {
             Ok((code, via_qr, device_name, device_type)) => {
-                if let Some(app) = self.app_handle.read().await.as_ref() {
-                    let _ = app.emit("incoming-pair-request", serde_json::json!({
-                        "deviceId": dev_id,
-                        "deviceName": device_name,
-                        "deviceType": device_type,
-                        "verificationKey": code,
-                        // The scanner already verified this device by its QR: nothing to compare.
-                        "viaQr": via_qr,
-                    }));
-                }
+                crate::core::events::emit("incoming-pair-request", serde_json::json!({
+                    "deviceId": dev_id,
+                    "deviceName": device_name,
+                    "deviceType": device_type,
+                    "verificationKey": code,
+                    // The scanner already verified this device by its QR: nothing to compare.
+                    "viaQr": via_qr,
+                }));
             }
             Err((e, peer_tx)) => {
                 log::warn!("Refused the pairing reveal from {}: {:?}", dev_id, e);
@@ -257,9 +251,7 @@ impl DeviceManager {
             }
         };
         self.stores.trust_store.write().await.pair(device);
-        if let Some(app) = self.app_handle.read().await.as_ref() {
-            let _ = app.emit("pairing-successful", serde_json::json!({ "deviceId": dev_id }));
-        }
+        crate::core::events::emit("pairing-successful", serde_json::json!({ "deviceId": dev_id }));
         let (mgr, id) = (self.clone(), dev_id.to_string());
         tokio::spawn(async move { mgr.pool_joined(&id).await });
     }
@@ -372,7 +364,7 @@ impl DeviceManager {
             return code;
         }
 
-        let (peers, app, device_id) = (self.net.active_peers.clone(), self.app_handle.clone(), target_device_id.to_string());
+        let (peers, device_id) = (self.net.active_peers.clone(), target_device_id.to_string());
         tokio::spawn(async move {
             tokio::time::sleep(PAIR_TIMEOUT).await;
             let timed_out = peers.write().await.get_mut(&device_id).is_some_and(|p| {
@@ -382,8 +374,8 @@ impl DeviceManager {
                 }
                 pending
             });
-            if let (true, Some(app)) = (timed_out, app.read().await.as_ref()) {
-                let _ = app.emit("pairing-failed", serde_json::json!({ "deviceId": device_id, "reason": "The other device did not answer", "code": ErrorCode::Unreachable.as_str() }));
+            if timed_out {
+                crate::core::events::emit("pairing-failed", serde_json::json!({ "deviceId": device_id, "reason": "The other device did not answer", "code": ErrorCode::Unreachable.as_str() }));
             }
         });
         code
@@ -417,11 +409,9 @@ impl DeviceManager {
         let paired_id = device.device_id.clone();
         self.stores.trust_store.write().await.pair(device);
 
-        if let Some(app) = self.app_handle.read().await.as_ref() {
-            let _ = app.emit("pairing-successful", serde_json::json!({
-                "deviceId": paired_id,
-            }));
-        }
+        crate::core::events::emit("pairing-successful", serde_json::json!({
+            "deviceId": paired_id,
+        }));
 
         let mgr = self.clone();
         tokio::spawn(async move { mgr.pool_joined(&paired_id).await });
@@ -441,13 +431,11 @@ impl DeviceManager {
             }));
             let _ = peer_tx.send(pair_pkt).await;
 
-            if let Some(app) = self.app_handle.read().await.as_ref() {
-                let _ = app.emit("pairing-failed", serde_json::json!({
-                    "deviceId": target_device_id,
-                    "reason": "Cancelled by user",
-                    "code": ErrorCode::Cancelled.as_str(),
-                }));
-            }
+            crate::core::events::emit("pairing-failed", serde_json::json!({
+                "deviceId": target_device_id,
+                "reason": "Cancelled by user",
+                "code": ErrorCode::Cancelled.as_str(),
+            }));
         }
         Ok(())
     }
@@ -481,11 +469,9 @@ impl DeviceManager {
             let _ = peer_tx.send(pair_pkt).await;
         }
 
-        if let Some(app) = self.app_handle.read().await.as_ref() {
-            let _ = app.emit("unpaired", serde_json::json!({
-                "deviceId": target_device_id,
-            }));
-        }
+        crate::core::events::emit("unpaired", serde_json::json!({
+            "deviceId": target_device_id,
+        }));
 
         Ok(())
     }

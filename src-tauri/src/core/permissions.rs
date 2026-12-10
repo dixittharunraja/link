@@ -14,12 +14,21 @@ use crate::core::settings::FileWriter;
 pub const ALL_PERMISSION_KEYS: &[&str] = &[
     "fileaccess", "lock", "runcommand", "presenter", "flashlight", "touchpad", "systemvolume", "mpris",
     "telephony", "notification", "notificationMirroring", "dnd", "clipboard", "remoteinput", "remotecontrol", "joystick",
-    "location",
+    "location", "camera",
 ];
 
-// Keys this desktop actually executes; only these are advertised to peers, so a phone never shows
-// a button for something the PC can't do yet.
-pub const IMPLEMENTED_KEYS: &[&str] = &["systemvolume", "lock", "mpris", "runcommand", "remoteinput", "presenter", "clipboard", "fileaccess", "remotecontrol", "joystick", "location"];
+// Keys the core carries out on every platform. With the platform's own (platform::Device::features) they are
+// what is advertised to peers, so a device never shows a button for something the other can't do.
+pub const CORE_KEYS: &[&str] = &["runcommand", "remoteinput", "presenter", "fileaccess", "remotecontrol", "joystick"];
+
+/// The keys a device carries out: the core's and `platform`'s, each once, only known keys.
+pub fn implemented(platform: &[String]) -> Vec<String> {
+    ALL_PERMISSION_KEYS
+        .iter()
+        .filter(|k| CORE_KEYS.contains(k) || platform.iter().any(|p| p == *k))
+        .map(|k| k.to_string())
+        .collect()
+}
 
 // Simple controls every paired device may use, with no switch in the permissions menu: lock, volume,
 // media keys, and the presenter (which may only change slides and move its dot; typing and every
@@ -72,32 +81,7 @@ impl PermissionStore {
             .ok()
             .and_then(|s| serde_json::from_str::<std::collections::BTreeSet<String>>(&s).ok())
             .unwrap_or_default();
-        let mut store = Self { file: FileWriter::new(path), data, setup_file: FileWriter::new(setup_path), setup_pending };
-        store.carry_over_old_records(&config_dir.join("permission-model-v2"));
-        store
-    }
-
-    /// Before the setup step existed, a key a device had no value for was treated as on. Run once (the marker
-    /// file records it): every stored device gets those keys written out as on, so the new rule (unset means
-    /// off) takes nothing away from a device paired before it.
-    fn carry_over_old_records(&mut self, marker: &std::path::Path) {
-        if marker.exists() {
-            return;
-        }
-        let mut changed = false;
-        for perms in self.data.values_mut() {
-            let Value::Object(perms) = perms else { continue };
-            for key in ALL_PERMISSION_KEYS {
-                if !perms.contains_key(*key) {
-                    perms.insert(key.to_string(), Value::Bool(true));
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            self.persist();
-        }
-        let _ = fs::write(marker, b"");
+        Self { file: FileWriter::new(path), data, setup_file: FileWriter::new(setup_path), setup_pending }
     }
 
     fn persist_setup(&self) {
@@ -231,7 +215,7 @@ impl PermissionStore {
     }
 
     /// The implemented features currently allowed for this peer, ungated ones included.
-    pub fn effective(&self, device_id: &str) -> Vec<String> {
-        IMPLEMENTED_KEYS.iter().filter(|k| self.check(device_id, k)).map(|k| k.to_string()).collect()
+    pub fn effective(&self, device_id: &str, implemented: &[String]) -> Vec<String> {
+        implemented.iter().filter(|k| self.check(device_id, k)).cloned().collect()
     }
 }

@@ -5,7 +5,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{parse, Denied, Gate, Handler, Route};
-use crate::core::plugins::clipboard;
 use crate::core::transport::DeviceManager;
 
 pub(super) const ROUTES: &[Route] = &[
@@ -23,9 +22,9 @@ struct ClipboardBody {
 pub(super) async fn on_clipboard(manager: &DeviceManager, device_id: &str, kind: &str, body: &Value) {
     let Some(ClipboardBody { content: Some(text), timestamp }) = parse(kind, body) else { return };
     // On connect, the peer's clipboard wins only if it is newer than this PC's.
-    let fresh = kind == "link.clipboard" || timestamp.is_some_and(|t| t >= clipboard::snapshot().1);
+    let fresh = kind == "link.clipboard" || timestamp.is_some_and(|t| t >= manager.features.clipboard.snapshot(None).1);
     if fresh {
-        manager.effects().set_clipboard(&text);
+        manager.effects().set_clipboard(manager, &text);
         manager.emit_event("clipboard-received", json!({ "deviceId": device_id })).await;
     }
 }

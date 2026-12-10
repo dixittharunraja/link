@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +23,10 @@ impl RunCommands {
             .ok()
             .and_then(|s| serde_json::from_str::<BTreeMap<String, CommandEntry>>(&s).ok())
             .unwrap_or_else(|| {
-                BTreeMap::from([("notepad".to_string(), CommandEntry { name: "Open Notepad".into(), command: "notepad.exe".into() })])
+                crate::core::platform::os::STARTER_COMMANDS
+                    .iter()
+                    .map(|(key, name, command)| (key.to_string(), CommandEntry { name: name.to_string(), command: command.to_string() }))
+                    .collect()
             });
         let store = Self { path, entries };
         store.persist();
@@ -61,23 +63,7 @@ impl RunCommands {
         if command.is_empty() {
             return;
         }
-        let bare = command.trim_matches('"');
-        let spawned = if cfg!(windows) && std::path::Path::new(bare).exists() {
-            let is_program = matches!(
-                std::path::Path::new(bare).extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref(),
-                Some("exe" | "bat" | "cmd")
-            );
-            if is_program {
-                Command::new(bare).spawn()
-            } else {
-                Command::new("cmd").args(["/C", "start", "", bare]).spawn()
-            }
-        } else if cfg!(windows) {
-            Command::new("cmd").args(["/C", command]).spawn()
-        } else {
-            Command::new("sh").args(["-c", command]).spawn()
-        };
-        if let Err(e) = spawned {
+        if let Err(e) = crate::core::platform::os::shell_command(command).spawn() {
             log::warn!("Run command '{}' failed to start: {}", key, e);
         }
     }

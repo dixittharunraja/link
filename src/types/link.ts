@@ -1,9 +1,8 @@
-// The contract between the UI and the native side. LinkApi is implemented twice, over Tauri commands
-// (src/bridge/desktop.ts, src-tauri/src/commands/) and over the Android plugin (src/bridge/android.ts,
-// LinkPlugin.java); both tables are checked against this interface so they cannot drift apart. Payload shapes
-// follow the Rust serializers (camelCase) and the JSON LinkPlugin.java builds, and src/bridge/payloads.ts checks
-// every one at runtime. Every member exists on both platforms; the one without a feature answers with a documented
-// stub, and the UI asks `supports(feature)` (LinkFeature) before showing a feature only one platform has.
+// The contract between the UI and the native side. LinkApi is implemented once, over Tauri commands and events
+// (src/bridge/native.ts, src-tauri/src/commands/), on every platform. Payload shapes follow the Rust serializers
+// (camelCase), and src/bridge/payloads.ts checks every one at runtime. A feature only some platforms have is listed
+// by the core's capability report (app_features); the UI asks `supports(feature)` (LinkFeature) before showing it,
+// and its call answers with a documented stub or an UnsupportedError elsewhere.
 
 import type { LinkErrorCode } from '../utils/errors';
 import type { CommandEntry, VolumeSink } from './peer';
@@ -168,6 +167,8 @@ export interface MprisBody {
 }
 
 /** A link.location answer. It comes from another device, so every field is checked before use. */
+export type NativeScan = { kind: 'scanned'; text: string } | { kind: 'cancelled' } | { kind: 'unavailable' };
+
 export interface LocationReport {
   status?: unknown;
   latitude?: unknown;
@@ -262,6 +263,21 @@ export interface AudioDevice {
   isDefault: boolean;
 }
 
+/** One of this PC's outputs that can play a copy of its sound (local outputs). */
+export interface LocalOutput {
+  id: string;
+  name: string;
+  on: boolean;
+  delayMs: number;
+  volume: number;
+}
+
+/** The output being copied (the system's) and the others a copy can play on. */
+export interface LocalOutputs {
+  source?: string;
+  outputs: LocalOutput[];
+}
+
 export interface AudioSinkStatus {
   hosting?: boolean;
   listening?: boolean;
@@ -273,14 +289,6 @@ export interface RemoteMicStatus {
   hosting?: boolean;
   streaming?: boolean;
   listeners?: AudioListener[];
-}
-
-export interface AudioSinkStats {
-  latencyMs: number;
-  bufferMs: number;
-  underruns: number;
-  dropped: number;
-  clockSynced: boolean;
 }
 
 /** The result of starting a host (audio sink, remote mic, file portal). */
@@ -415,7 +423,7 @@ export type LinkFeature =
   | 'remoteMicHost' | 'remoteControlHost' | 'vibrate'
   // Desktop
   | 'recentPhotos' | 'shareOffers' | 'commands' | 'virtualCamera' | 'h264' | 'driveMount' | 'remoteMicListen'
-  | 'audioDevices' | 'portalSaveDir' | 'openAtLogin';
+  | 'audioDevices' | 'localOutputs' | 'portalSaveDir' | 'openAtLogin' | 'joystickHost';
 
 export interface LinkApi {
   /** True on Android (phone and TV). */
@@ -512,6 +520,8 @@ export interface LinkApi {
   checkOverlayPermission: () => Promise<EnabledStatus>;
   requestOverlayPermission: () => Promise<unknown>;
   minimizeApp: () => Promise<unknown>;
+  /** Scans one QR code with the phone's system scanner (Google Play services); 'unavailable' on a PC or without it. */
+  scanQrNative: () => Promise<NativeScan>;
 
   // Input Relays
   sendRemoteInput: (deviceId: string, text?: string, specialKey?: string) => Promise<unknown>;
@@ -538,7 +548,8 @@ export interface LinkApi {
   sendDigitizerAction: (deviceId: string, action: string) => Promise<unknown>;
   sendJoystickHello: (host: string, name: string) => Promise<unknown>;
   sendJoystickBye: (host: string) => Promise<unknown>;
-  sendJoystickState: (host: string, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number, buttons: number) => Promise<unknown>;
+  /** `turbo`: bits of the buttons the host presses and releases on its own while held, `rate` times a second. */
+  sendJoystickState: (host: string, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number, buttons: number, turbo: number, rate: number) => Promise<unknown>;
   vibrate: (amplitude: number, durationMs: number) => Promise<unknown>;
   onJoystickHelloAck: (cb: (ok: boolean, padIndex: number | null, error: string | null) => void) => Unsubscribe;
   onJoystickPinRequired: (cb: (pin: string) => void) => Unsubscribe;
@@ -546,7 +557,6 @@ export interface LinkApi {
   onJoystickForcedDisconnect: (cb: (reason: string) => void) => Unsubscribe;
   startJoystickHost: () => Promise<unknown>;
   stopJoystickHost: () => Promise<unknown>;
-  requestShizukuPermission: () => Promise<unknown>;
   getJoystickStatus: () => Promise<JoystickStatus>;
   checkJoystickDriver: () => Promise<JoystickStatus>;
   acceptJoystickGuest: (connId: string) => Promise<unknown>;
@@ -586,7 +596,7 @@ export interface LinkApi {
   getAudioSinkStatus: () => Promise<AudioSinkStatus>;
   endAudioSink: () => Promise<unknown>;
   joinAudioSinkGuest: (host: string) => Promise<unknown>;
-  joinAudioSinkPaired: (host: string, token: string, deviceName?: string) => Promise<unknown>;
+  joinAudioSinkPaired: (deviceId: string, token: string, deviceName?: string) => Promise<unknown>;
   acceptAudioSinkGuest: (connId: string) => Promise<unknown>;
   rejectAudioSinkGuest: (connId: string) => Promise<unknown>;
   blockAudioSinkGuest: (connId: string) => Promise<unknown>;
@@ -599,7 +609,7 @@ export interface LinkApi {
   onAudioSinkPairedSessionStarted: (cb: (deviceId: string, token: string, host: string) => void) => Unsubscribe;
   onAudioSinkPairedSessionEnded: (cb: (deviceId: string) => void) => Unsubscribe;
   onAudioSinkAdmitted: (cb: (hostName: string) => void) => Unsubscribe;
-  onAudioSinkStats: (cb: (stats: AudioSinkStats) => void) => Unsubscribe;
+  onAudioSinkLatency: (cb: (latencyMs: number) => void) => Unsubscribe;
   onAudioSinkHostMuted: (cb: (muted: boolean) => void) => Unsubscribe;
   /** The host this device listens to ended the session; on the desktop it also gives the reason. */
   onAudioSinkEnded: (cb: (reason?: string) => void) => Unsubscribe;
@@ -621,11 +631,15 @@ export interface LinkApi {
   getRemoteMicStatus: () => Promise<RemoteMicStatus>;
   endRemoteMic: () => Promise<unknown>;
   queryRemoteMicSessions: () => Promise<unknown>;
-  joinRemoteMicPaired: (host: string, token: string) => Promise<unknown>;
+  joinRemoteMicPaired: (deviceId: string, token: string, deviceName?: string) => Promise<unknown>;
   joinRemoteMicGuest: (host: string) => Promise<unknown>;
   leaveRemoteMic: () => Promise<unknown>;
   // Listening is desktop only (the phone hosts; it answers with empty lists and no-ops). Playback endpoints (Windows ids) and where and how loud the received mic plays.
   getAudioOutputDevices: () => Promise<AudioDevice[]>;
+  // Copies of this PC's sound on more of its own outputs (several headphones at once).
+  getLocalOutputs: () => Promise<LocalOutputs>;
+  setLocalOutput: (deviceId: string, on: boolean, delayMs: number, volume: number) => Promise<unknown>;
+  stopLocalOutputs: () => Promise<unknown>;
   setRemoteMicOutputDevice: (deviceId: string) => Promise<unknown>;
   setRemoteMicVolume: (volume: number) => Promise<unknown>;
   onRemoteMicGuestPinPending: (cb: (connId: string, pin: string, remoteAddress: string, deviceName?: string) => void) => Unsubscribe;
@@ -686,7 +700,7 @@ export interface LinkApi {
   onPortalConnectionAdmitted: (cb: (connId: string, deviceName: string) => void) => Unsubscribe;
   onPortalConnectionClosed: (cb: (connId: string) => void) => Unsubscribe;
   onPortalPeerFilesChanged: (cb: (files: PortalPeerFile[]) => void) => Unsubscribe;
-  onPortalFileStarted: (cb: (fileIndex: number, fileCount: number, name: string) => void) => Unsubscribe;
+  onPortalFileStarted: (cb: (name: string) => void) => Unsubscribe;
   onPortalTransferStarted: (cb: (connId: string, name: string, size: number) => void) => Unsubscribe;
   onPortalTransferProgress: (cb: (connId: string, received: number, size: number) => void) => Unsubscribe;
   onPortalTransferComplete: (cb: (connId: string, destPath: string) => void) => Unsubscribe;

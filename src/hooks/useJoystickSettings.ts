@@ -6,6 +6,7 @@ import {
   loadJoystickLayoutFromStorage, loadJoystickBuiltinModesFromStorage,
   SKIN_STORAGE_KEY, HAPTICS_STORAGE_KEY, LAYOUT_STORAGE_KEY, CUSTOM_PRESETS_STORAGE_KEY,
   BUILTIN_MODES_STORAGE_KEY, genPresetId, nextPresetName, BuiltinModes,
+  loadJoystickTurboFromStorage, TURBO_STORAGE_KEY, type TurboSettings,
 } from '../types/joystick';
 
 /**
@@ -28,6 +29,12 @@ export function useJoystickSettings() {
   const setAndPersistHaptics = (v: boolean) => {
     setHaptics(v);
     try { localStorage.setItem(HAPTICS_STORAGE_KEY, v ? 'on' : 'off'); } catch {}
+  };
+
+  const [turbo, setTurbo] = useState<TurboSettings>(loadJoystickTurboFromStorage);
+  const setAndPersistTurbo = (v: TurboSettings) => {
+    setTurbo(v);
+    try { localStorage.setItem(TURBO_STORAGE_KEY, JSON.stringify(v)); } catch {}
   };
 
   const setAndPersistLayout = (v: JoystickLayout) => {
@@ -94,6 +101,8 @@ export function useJoystickSettings() {
     onSkinChange: setAndPersistSkin,
     haptics,
     onHapticsChange: setAndPersistHaptics,
+    turbo,
+    onTurboChange: setAndPersistTurbo,
     layout: resolvedLayout,
     onLayoutChange: setAndPersistLayout,
     modes: activeModes,

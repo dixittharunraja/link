@@ -104,6 +104,13 @@ pub struct Learned {
     pub typed: Vec<String>,
 }
 
+/// The entries of a received list whose `deviceId` is well formed; the rest never reach the trust store.
+pub fn well_formed(list: Vec<Value>) -> Vec<Value> {
+    list.into_iter()
+        .filter(|e| e.get("deviceId").and_then(|v| v.as_str()).is_some_and(crate::core::identity::is_valid_device_id))
+        .collect()
+}
+
 /// Merges a received list into this device's pool. A known device keeps the certificate it was paired with
 /// (a list can never replace it); only its address may be refreshed, quietly.
 pub fn learn(
@@ -261,9 +268,8 @@ impl DeviceManager {
         } else {
             None
         };
-        if let (Some(session), Some(app)) = (connected.clone(), self.app_handle.read().await.as_ref()) {
-            use tauri::Emitter;
-            let _ = app.emit("device-connected", session);
+        if let Some(session) = connected.clone() {
+            crate::core::events::emit("device-connected", session);
         }
         self.on_paired(device_id, crate::core::permissions::PairRoute::Pool).await;
         if connected.is_some() {
@@ -283,8 +289,8 @@ impl DeviceManager {
                 }
             }
         };
-        let entries = body.get("trustList").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let removals = body.get("removed").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let entries = well_formed(body.get("trustList").and_then(|v| v.as_array()).cloned().unwrap_or_default());
+        let removals = well_formed(body.get("removed").and_then(|v| v.as_array()).cloned().unwrap_or_default());
         let learned = {
             let mut store = self.stores.trust_store.write().await;
             if !store.is_paired(sender) {
@@ -314,10 +320,7 @@ impl DeviceManager {
         if !members_changed && learned.typed.is_empty() {
             return;
         }
-        if let Some(app) = self.app_handle.read().await.as_ref() {
-            use tauri::Emitter;
-            let _ = app.emit("trust-list-updated", json!({}));
-        }
+        crate::core::events::emit("trust-list-updated", json!({}));
         // Only a type was filled in: the window is told, the pool need not be.
         if !members_changed {
             return;
@@ -331,7 +334,7 @@ impl DeviceManager {
         if !self.net.active_peers.read().await.get(sender).is_some_and(|p| p.trusted) {
             return;
         }
-        let Some(target) = body.get("deviceId").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) else { return };
+        let Some(target) = body.get("deviceId").and_then(|v| v.as_str()).filter(|t| crate::core::identity::is_valid_device_id(t)) else { return };
         if target == self.identity.device_id || target == sender {
             return;
         }

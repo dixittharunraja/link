@@ -2,7 +2,6 @@ import { useClaimGuestRequests } from '../hooks/useGuestRequests';
 import React, { useEffect, useId, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { errorMessage } from '../utils/errors';
-import { toast } from '../utils/toast';
 import { ScannerModal, ConnectingCard, PrimaryButton } from './ModalDialog';
 import { AudioListenerRow, HostFooterBar } from './AudioListenerRow';
 import { CustomSelect } from './CustomSelect';
@@ -10,13 +9,14 @@ import { useHostQrCode } from '../utils/qr';
 import { REMOTE_MIC_PORT } from '../utils/ports';
 import { collectSubscriptions } from '../utils/subscriptions';
 import { mapCloseReasonToError, handleListenerSessionEnd } from '../utils/audio';
-import { PeerDevice, PairedSession, upsertPairedSession, removePairedSession } from '../types/peer';
+import { PeerDevice, upsertPairedSession, removePairedSession } from '../types/peer';
 import { GuestRequests, JoinByAddress, PairedSessionList, ReceivingHeader, ToolError, ToolText, VolumeSlider } from './audio/AudioSessionParts';
 import { DeviceTypeIcon } from './audio/DeviceTypeIcon';
 import { MicDriverNotice, MicHostQr } from './audio/RemoteMicParts';
 import { useMicOutput } from './audio/useMicOutput';
 import { addPendingGuest, reportFailure } from './audio/audioActions';
 import { useAudioHost } from './audio/useAudioHost';
+import { useListenerJoin } from './audio/useListenerJoin';
 import { link as linkApi } from '../bridge/link';
 import './tooltabs/toolTabs.css';
 import '../i18n/en/tools';
@@ -44,16 +44,17 @@ const RemoteMicTab: React.FC<RemoteMicTabProps> = ({ peers, localIdentity, isMob
   const qrDataUrl = useHostQrCode(hosting, localIdentity, REMOTE_MIC_PORT);
 
   // Listener state (plays to a virtual cable or speaker)
-  const [joinIpInput, setJoinIpInput] = useState('');
-  const [showScannerModal, setShowScannerModal] = useState(false);
-  const [listenerPhase, setListenerPhase] = useState<'idle' | 'connecting' | 'waiting-pin' | 'listening'>('idle');
+  const listener = useListenerJoin({
+    joinGuest: (host) => linkApi.joinRemoteMicGuest(host),
+    joinPaired: (s) => linkApi.joinRemoteMicPaired(s.deviceId, s.token, s.deviceName),
+    leave: () => linkApi.leaveRemoteMic(),
+    querySessions: () => linkApi.queryRemoteMicSessions(),
+  });
+  const {
+    joinIpInput, setJoinIpInput, listenerPhase, setListenerPhase, pin, setPin, listenerError, setListenerError,
+    activeHostLabel, setActiveHostLabel, setPairedSessions, showScannerModal, setShowScannerModal,
+  } = listener;
   const [volume, setVolume] = useState(1);
-  const [listenerError, setListenerError] = useState<string | null>(null);
-  const [activeHostLabel, setActiveHostLabel] = useState<string | null>(null);
-  const [pin, setPin] = useState<string | null>(null);
-
-  // Paired devices currently hosting a Remote Mic session.
-  const [pairedSessions, setPairedSessions] = useState<Map<string, PairedSession>>(new Map());
 
   // Read by the session-started handler, which is registered once per mount.
   const peersRef = useRef(peers);
@@ -123,8 +124,8 @@ const RemoteMicTab: React.FC<RemoteMicTabProps> = ({ peers, localIdentity, isMob
     return () => {
       unsubscribeAll();
     };
-    // The setters come from useAudioHost and never change, so this runs once.
-  }, [setHostError, setHosting, setListeners, setPendingGuests]);
+    // The setters come from useAudioHost and useListenerJoin and never change, so this runs once.
+  }, [setHostError, setHosting, setListeners, setPendingGuests, setActiveHostLabel, setListenerError, setListenerPhase, setPairedSessions, setPin]);
 
   useEffect(() => {
     if (isMobile) return;
@@ -132,65 +133,6 @@ const RemoteMicTab: React.FC<RemoteMicTabProps> = ({ peers, localIdentity, isMob
     Promise.resolve(linkApi.setRemoteMicVolume(volume)).catch((err: unknown) =>
       console.warn('Remote Mic volume failed:', errorMessage(err)));
   }, [volume, isMobile]);
-
-  // A join that could not even be sent ends the connecting card with the reason.
-  const failJoin = (err: unknown) => {
-    setListenerPhase('idle');
-    setPin(null);
-    setListenerError(t('tools.joinFailed', { reason: errorMessage(err) }));
-  };
-
-  const joinAsGuest = async (overrideHost?: string) => {
-    const host = (overrideHost || joinIpInput).trim();
-    if (!host) return;
-    setListenerError(null);
-    setListenerPhase('connecting');
-    setActiveHostLabel(host);
-    setPin(null);
-    try {
-      await linkApi.joinRemoteMicGuest(host);
-    } catch (err) {
-      failJoin(err);
-    }
-  };
-
-  const handleDecodedHost = (rawText: string) => {
-    let host = rawText.trim();
-    if (host.startsWith('link:')) {
-      const parts = host.split(':');
-      if (parts.length >= 2) host = parts[1];
-    }
-    setJoinIpInput(host);
-    setShowScannerModal(false);
-    void joinAsGuest(host);
-  };
-
-  const joinPaired = async (session: PairedSession) => {
-    setListenerError(null);
-    setListenerPhase('connecting');
-    setActiveHostLabel(session.deviceName);
-    setPin(null);
-    removePairedSession(setPairedSessions, session.deviceId);
-    try {
-      await linkApi.joinRemoteMicPaired(session.host, session.token);
-    } catch (err) {
-      failJoin(err);
-      // Still hosted, so it stays joinable.
-      setPairedSessions((prev) => new Map(prev).set(session.deviceId, session));
-    }
-  };
-
-  const leaveListening = async () => {
-    try {
-      await linkApi.leaveRemoteMic();
-    } catch (err) {
-      toast.error(t('tools.stopFailed', { reason: errorMessage(err) }));
-    }
-    setListenerPhase('idle');
-    setActiveHostLabel(null);
-    setPin(null);
-    Promise.resolve(linkApi.queryRemoteMicSessions()).catch(() => {});
-  };
 
   const outputLabelId = useId();
 
@@ -202,10 +144,10 @@ const RemoteMicTab: React.FC<RemoteMicTabProps> = ({ peers, localIdentity, isMob
         <div className="tt-section">
           {listenerPhase === 'idle' && (
             <PairedSessionList
-              sessions={pairedSessions}
+              sessions={listener.pairedSessions}
               describe={(s) => t('tools.mic.pairedSession', { name: s.deviceName })}
               joinLabel={t('tools.mic.joinStream')}
-              onJoin={(s) => void joinPaired(s)}
+              onJoin={(s) => void listener.joinPaired(s)}
             />
           )}
 
@@ -233,15 +175,15 @@ const RemoteMicTab: React.FC<RemoteMicTabProps> = ({ peers, localIdentity, isMob
               value={joinIpInput}
               onChange={setJoinIpInput}
               onScan={() => setShowScannerModal(true)}
-              onJoin={() => void joinAsGuest()}
+              onJoin={() => listener.joinByAddress(joinIpInput)}
             />
           )}
           {(listenerPhase === 'connecting' || listenerPhase === 'waiting-pin') && (
-            <ConnectingCard targetLabel={activeHostLabel || ''} phase={listenerPhase} pin={pin} onCancel={leaveListening} />
+            <ConnectingCard targetLabel={activeHostLabel || ''} phase={listenerPhase} pin={pin} onCancel={listener.leaveListening} />
           )}
           {listenerPhase === 'listening' && (
             <div className="tt-receiving-view">
-              <ReceivingHeader label={t('tools.mic.receiving', { name: activeHostLabel ?? '' })} onDisconnect={leaveListening} />
+              <ReceivingHeader label={t('tools.mic.receiving', { name: activeHostLabel ?? '' })} onDisconnect={listener.leaveListening} />
               {/* Above 1 boosts a quiet phone mic (the native player applies the gain); too much will distort. */}
               <VolumeSlider value={volume} max={3} onChange={setVolume} />
             </div>
@@ -308,7 +250,7 @@ const RemoteMicTab: React.FC<RemoteMicTabProps> = ({ peers, localIdentity, isMob
       <ScannerModal
         open={showScannerModal}
         onClose={() => setShowScannerModal(false)}
-        onDecoded={handleDecodedHost}
+        onDecoded={listener.handleDecodedHost}
         title={t('tools.scanSessionQr')}
       />
     </div>

@@ -23,7 +23,7 @@
     U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
 }
 
-/* The look is shared with the Screentime app: a calm, low-stimulation palette around one blue, borderless
+/* The look: a calm, low-stimulation palette around one blue, borderless
    rounded surfaces, pill-shaped controls and small uppercase section labels. */
 :root {
   --bg-color: #000000;          /* pure black: OLED pixels switch off; cards stay grey to avoid smear */
@@ -48,13 +48,13 @@
   --border-hover: color-mix(in srgb, var(--accent-solid) 35%, transparent);
 
   --text-color: #edeff0;        /* near white */
-  /* Screentime's exact colours (its oklch tokens in sRGB). Muted text: 6.2:1 on cards. */
+  /* The palette (oklch tokens in sRGB). Muted text: 6.2:1 on cards. */
   --text-muted: #8e9398;
 
   --accent-color: #00baef;      /* the blue, as text on dark surfaces */
   --accent-blue: #3b82f6;       /* blue */
   --accent-glow: color-mix(in srgb, var(--accent-solid) 12%, transparent);
-  /* Filled buttons: the bright blue with near-black text (8.8:1), as in Screentime's dark theme. */
+  /* Filled buttons: the bright blue with near-black text (8.8:1), as in the dark theme. */
   --accent-solid: #00baef;
   /* Flat, like the rest of the look; kept as a "gradient" token so every filled control changes together. */
   --accent-gradient: linear-gradient(var(--accent-solid), var(--accent-solid));
@@ -93,7 +93,7 @@
   --border-hover: color-mix(in srgb, var(--accent-solid) 35%, transparent);
   
   --text-color: #13161a;       /* near black */
-  /* Screentime's exact colours. Muted text 5.5:1 on cards; near-black on the blue 6.3:1 (as in the dark theme);
+  /* The palette. Muted text 5.5:1 on cards; near-black on the blue 6.3:1 (as in the dark theme);
      red text 6.5:1 on white, 5.4:1 on grey fills. */
   --text-muted: #65696f;
   
@@ -606,7 +606,7 @@ textarea,
   background: rgba(255, 255, 255, 0.05);
 }
 
-/* The open page: a solid blue pill, as in Screentime. */
+/* The open page: a solid blue pill. */
 .nav-item.active {
   color: var(--btn-primary-text);
   background: var(--accent-solid);
@@ -784,7 +784,7 @@ textarea,
   color: var(--text-muted);
 }
 
-/* A small uppercase label above a group of cards (Screentime's section label). */
+/* A small uppercase label above a group of cards (the section label). */
 .section-label {
   font-family: var(--font-display);
   font-size: 11px;

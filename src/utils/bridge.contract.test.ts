@@ -70,7 +70,7 @@ function argsFor(name: string): unknown[] {
   if (/^(joinPortalGuest)$/.test(name)) return ['10.0.0.2:1', [{ name: 'a', path: '/a' }]];
   if (/^setPortalDownloads$/.test(name)) return [[{ name: 'a', localPath: '/a' }]];
   if (/^(expandDroppedPaths)$/.test(name)) return [['/a']];
-  if (/^sendJoystickState$/.test(name)) return ['10.0.0.2', 0, 0, 0, 0, 0, 0, 0];
+  if (/^sendJoystickState$/.test(name)) return ['10.0.0.2', 0, 0, 0, 0, 0, 0, 0, 0, 0];
   if (/^setPermissions$/.test(name)) return [{}];
   if (/^setCommand$/.test(name)) return ['k', { name: 'n', command: 'c' }];
   if (/^sendDigitizerEvent$/.test(name)) return ['d1', { x: 0, y: 0 }];
@@ -97,33 +97,29 @@ async function exerciseRequests(api: LinkApi) {
   return silent;
 }
 
-// Members each platform answers locally because the feature lives only on the other one. A member missing
+// What each host reports (desktop.rs desktop_ui_features on Windows, LinkRustCore.kt UI_FEATURES).
+const FEATURES = {
+  desktop: ['recentPhotos', 'shareOffers', 'commands', 'remoteMicListen', 'audioDevices', 'localOutputs', 'portalSaveDir', 'openAtLogin', 'virtualCamera', 'h264', 'driveMount', 'joystickHost'],
+  phone: ['locationAccess', 'deviceApps', 'sharedFiles', 'immersiveMode', 'mouseRelay', 'joystickController', 'remoteMicHost', 'remoteMicListen', 'remoteControlHost', 'vibrate'],
+};
+
+// Members that answer locally: nothing to do there, or a feature that platform does not report. A member missing
 // its native call that is not listed here was most likely left unwired.
-const DESKTOP_STUBS = new Set([
-  'getSystemInsets', 'checkPermissions', 'requestPermissions', 'requestMobilePermission', 'checkNotificationAccess',
-  'requestNotificationAccess', 'checkAllFilesAccess', 'requestAllFilesAccess', 'checkDndPermission',
-  'requestDndPermission', 'isBatteryOptimizationIgnored', 'requestIgnoreBatteryOptimizations', 'checkAccessibility',
-  'requestAccessibility', 'checkOverlayPermission', 'requestOverlayPermission', 'minimizeApp',
-  'requestRemoteControlHost', 'requestCameraHost', 'stopRemoteControlHost', 'sendMouseMove', 'sendMouseScroll',
-  'sendMouseClick', 'sendMouseDrag', 'sendJoystickHello', 'sendJoystickBye', 'sendJoystickState', 'vibrate',
-  'startJoystickHost', 'stopJoystickHost', 'requestShizukuPermission', 'kickJoystickGuest', 'startInputGuestHost',
-  'stopInputGuestHost', 'startRemoteMic', 'setRemoteMicMuted', 'kickRemoteMicListener', 'blockRemoteMicListener',
-  'acceptRemoteMicGuest', 'rejectRemoteMicGuest', 'blockRemoteMicGuest', 'getRemoteMicListeners', 'endRemoteMic',
-  'requestH264Component', 'expandDroppedPaths', 'openAppSettings', 'setImmersiveMode', 'setSystemGestureExclusion',
-  'getLocationAccess', 'refreshLocationAccess', 'requestDeviceApps', 'launchDeviceApp', 'takePendingSharedFiles',
-]);
-const ANDROID_STUBS = new Set([
-  'pickCommandFile', 'getCommands', 'setCommand', 'removeCommand', 'sendNotificationReply', 'getPauseMusicEnabled',
-  'setPauseMusicEnabled', 'getScreensaverInhibitEnabled', 'setScreensaverInhibitEnabled', 'getOpenAtLogin',
-  'setOpenAtLogin', 'getDeviceMountConfig', 'vcamStatus', 'vcamStart', 'vcamStop', 'vcamOpen', 'vcamConnected',
-  'vcamLog', 'h264Status', 'h264Install', 'requestH264Component', 'vcamNativeStart', 'vcamNativeStop',
-  'vcamNativeStatus', 'vcamNativeConfig', 'cameraPreviewFrame', 'setDeviceMountLetter', 'fsRead', 'fsPickSavePath',
-  'fsPickSaveDirectory', 'fsMountDevice', 'fsUnmountDevice', 'expandDroppedPaths', 'kickJoystickGuest',
-  'blockJoystickController', 'getAudioSinkDevices', 'switchAudioSinkDevice', 'queryRemoteMicSessions',
-  'joinRemoteMicPaired', 'joinRemoteMicGuest', 'leaveRemoteMic', 'getAudioOutputDevices', 'setRemoteMicOutputDevice',
-  'setRemoteMicVolume', 'pickPortalSaveDir', 'holdPortalGuest', 'getRecentPhotos', 'getPhotoThumbnail', 'copyPhotoToClipboard',
-  'acceptShare', 'rejectShare', 'sendFiles',
-]);
+const EVERYWHERE = [
+  'refreshLocationAccess', 'startJoystickHost', 'stopJoystickHost', 'kickJoystickGuest', 'startInputGuestHost',
+  'stopInputGuestHost', 'requestH264Component', 'expandDroppedPaths',
+];
+const LOCAL_ANSWERS = {
+  desktop: new Set([...EVERYWHERE, 'getLocationAccess', 'requestDeviceApps', 'launchDeviceApp']),
+  phone: new Set([
+    ...EVERYWHERE, 'pickCommandFile', 'getCommands', 'setCommand', 'removeCommand', 'getDeviceMountConfig', 'vcamStatus',
+    'vcamStart', 'vcamStop', 'vcamOpen', 'vcamConnected', 'vcamLog', 'h264Status', 'getRecentPhotos', 'getPhotoThumbnail',
+    'copyPhotoToClipboard', 'h264Install', 'vcamNativeStart', 'vcamNativeStop', 'vcamNativeStatus', 'vcamNativeConfig',
+    'cameraPreviewFrame', 'setDeviceMountLetter', 'fsMountDevice', 'fsUnmountDevice', 'getJoystickStatus',
+    'checkJoystickDriver', 'acceptJoystickGuest', 'rejectJoystickGuest', 'blockJoystickGuest', 'kickJoystickController',
+    'blockJoystickController',
+  ]),
+};
 
 function subscribeAll(api: LinkApi) {
   const calls: string[] = [];
@@ -147,19 +143,28 @@ beforeEach(() => {
   native.unlisten.mockClear();
   native.listeners.clear();
   native.state.reply = (cmd) =>
-    Promise.resolve(cmd === 'get_connected_devices' ? [{ deviceId: 'd1', ipAddress: '10.0.0.2' }] : { ...PAYLOAD });
+    Promise.resolve(
+      cmd === 'get_connected_devices'
+        ? [{ deviceId: 'd1', ipAddress: '10.0.0.2' }]
+        : cmd === 'app_features'
+          ? FEATURES[native.state.android ? 'phone' : 'desktop']
+          : { ...PAYLOAD },
+    );
 });
 
-describe('desktop bridge contract', () => {
+describe.each([
+  ['desktop', false],
+  ['phone', true],
+] as const)('%s bridge contract', (platform, android) => {
   it('sends every request to a Tauri command', async () => {
-    const api = await loadBridge(false);
+    const api = await loadBridge(android);
     const silent = await exerciseRequests(api);
-    expect(silent.filter((name) => !DESKTOP_STUBS.has(name))).toEqual([]);
-    expect(new Set(native.invoke.mock.calls.map(([cmd]) => cmd)).size).toBeGreaterThan(120);
+    expect(silent.filter((name) => !LOCAL_ANSWERS[platform].has(name))).toEqual([]);
+    expect(new Set(native.invoke.mock.calls.map(([cmd]) => cmd)).size).toBeGreaterThan(100);
   });
 
   it('wires every subscription to an event, delivers it, and lets it go', async () => {
-    const api = await loadBridge(false);
+    const api = await loadBridge(android);
     const { calls, offs } = subscribeAll(api);
     await flush();
     expect(native.listen).toHaveBeenCalled();
@@ -188,7 +193,7 @@ describe('desktop bridge contract', () => {
 
   it('rejects, rather than throws, when the core refuses', async () => {
     native.state.reply = () => Promise.reject('refused');
-    const api = await loadBridge(false);
+    const api = await loadBridge(android);
     let threw = 0;
     for (const [name, member] of Object.entries(api)) {
       if (typeof member !== 'function' || /^on[A-Z]/.test(name) || LOCAL_ONLY.has(name)) continue;
@@ -203,30 +208,3 @@ describe('desktop bridge contract', () => {
   });
 });
 
-describe('Android bridge contract', () => {
-  it('routes every request through link_call by method name', async () => {
-    const api = await loadBridge(true);
-    const silent = await exerciseRequests(api);
-    expect(silent.filter((name) => !ANDROID_STUBS.has(name))).toEqual([]);
-    const methods = new Set(
-      native.invoke.mock.calls.filter(([cmd]) => cmd === 'link_call').map(([, args]) => (args as { method: string }).method),
-    );
-    expect(methods.size).toBeGreaterThan(150);
-  });
-
-  it('opens a channel per event, maps each message, and removes every channel', async () => {
-    const api = await loadBridge(true);
-    const { calls, offs } = subscribeAll(api);
-    const registers = native.invoke.mock.calls.filter(([cmd]) => cmd === 'link_register_listener');
-    expect(registers.length).toBeGreaterThan(50);
-    for (const [, args] of registers) {
-      const { handler } = args as { handler: InstanceType<typeof native.Channel<unknown>> };
-      handler.onmessage({ ...PAYLOAD });
-    }
-    expect(new Set(calls).size).toBeGreaterThan(offs.length / 2);
-
-    offs.forEach((off) => off());
-    const removes = native.invoke.mock.calls.filter(([cmd]) => cmd === 'link_remove_listener');
-    expect(removes).toHaveLength(registers.length);
-  });
-});

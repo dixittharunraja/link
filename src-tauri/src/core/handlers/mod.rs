@@ -8,11 +8,12 @@
 
 mod clipboard;
 mod effects;
-mod files;
 mod input;
 mod media;
 mod notifications;
+mod phone;
 mod remote_control;
+#[cfg(desktop)]
 mod runcommand;
 mod system;
 
@@ -68,31 +69,39 @@ pub(crate) enum Handler {
     FindMyDevice,
     Location,
     Clipboard,
+    #[cfg(desktop)]
     RunCommand,
     Touchpad,
+    RemoteInput,
     DigitizerSession,
     Digitizer,
     Presenter,
     RemoteControlInput,
     ScreenShareRequest,
     RemoteControlSignal,
-    FsRequest,
     RenameRequest,
     Rename,
     Resync,
     AudioSinkQuery,
+    RemoteMicQuery,
     Capabilities,
     Telephony,
     Notification,
+    Flashlight,
+    Dnd,
+    NotificationReply,
+    CallAction,
+    Apps,
 }
 
 const TABLES: &[&[Route]] = &[
     clipboard::ROUTES,
-    files::ROUTES,
     input::ROUTES,
     media::ROUTES,
     notifications::ROUTES,
+    phone::ROUTES,
     remote_control::ROUTES,
+    #[cfg(desktop)]
     runcommand::ROUTES,
     system::ROUTES,
 ];
@@ -109,7 +118,7 @@ pub(crate) fn route(packet_type: &str, body: &Value) -> Option<Route> {
 pub(crate) fn all_routes() -> Vec<Route> {
     TABLES.iter().flat_map(|t| t.iter()).copied().collect::<Vec<_>>()
         .into_iter()
-        .chain(std::iter::once(remote_control::REQUEST))
+        .chain([remote_control::REQUEST, remote_control::CAMERA_REQUEST])
         .collect()
 }
 
@@ -184,22 +193,29 @@ impl DeviceManager {
             Handler::FindMyDevice => system::on_find_my_device(self, device_id, kind, body).await,
             Handler::Location => system::on_location(self, device_id).await,
             Handler::Clipboard => clipboard::on_clipboard(self, device_id, kind, body).await,
+            #[cfg(desktop)]
             Handler::RunCommand => runcommand::on_request(self, device_id, kind, body).await,
             Handler::Touchpad => input::on_touchpad(self, device_id, kind, body).await,
+            Handler::RemoteInput => input::on_remote_input(self, device_id, body).await,
             Handler::DigitizerSession => input::on_digitizer_session(self, device_id, kind, body).await,
             Handler::Digitizer => input::on_digitizer(self, device_id, kind, body).await,
             Handler::Presenter => input::on_presenter(self, device_id, kind, body).await,
             Handler::RemoteControlInput => input::on_remote_control_input(self, device_id, body).await,
-            Handler::ScreenShareRequest => self.effects().share_screen(self, device_id, body).await,
+            Handler::ScreenShareRequest => return self.on_screen_request(device_id, body).await,
             Handler::RemoteControlSignal => return remote_control::on_signal(self, device_id, body).await,
-            Handler::FsRequest => files::on_request(self, device_id, body),
             Handler::RenameRequest => system::on_rename_request(self, kind, body).await,
             Handler::Rename => system::on_rename(self, device_id, kind, body).await,
             Handler::Resync => self.initial_sync(device_id).await,
             Handler::AudioSinkQuery => self.answer_audio_sink_query(device_id).await,
+            Handler::RemoteMicQuery => self.answer_remote_mic_query(device_id).await,
             Handler::Capabilities => system::on_capabilities(self, device_id, kind, body).await,
             Handler::Telephony => notifications::on_telephony(self, device_id, kind, body).await,
             Handler::Notification => notifications::on_notification(self, device_id, kind, body).await,
+            Handler::Flashlight => return phone::on_flashlight(self, kind, body).await,
+            Handler::Dnd => return phone::on_dnd(self, device_id, kind, body).await,
+            Handler::NotificationReply => phone::on_notification_reply(self, kind, body).await,
+            Handler::CallAction => phone::on_call_action(self, kind, body).await,
+            Handler::Apps => phone::on_apps(self, device_id, kind, body).await,
         }
         true
     }

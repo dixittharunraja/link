@@ -17,7 +17,7 @@ npm run dev            # desktop app with hot reload
 Run the checks that CI runs:
 
 ```bash
-npx tsc --noEmit -p .                                   # TypeScript
+npm run typecheck                                       # TypeScript 7 (native compiler)
 npm run lint                                            # ESLint, including the hooks rules and no hard-coded UI text
 npm run test:coverage                                   # UI tests (Vitest); fails if coverage drops below the floor
 npm run knip                                            # unused files, exports and dependencies
@@ -46,11 +46,10 @@ encryption, file-server path checks, wire parsing and the virtual camera. Every 
 through the real packet dispatch. A few tests that need the network are marked `#[ignore]`; run them with
 `cargo test --lib -- --ignored` when you change that code.
 
-If you change something that must agree with the Android side (pairing, the pool hash, or the input channel's
-encryption), change both sides and keep the fixed test vectors passing in `src-tauri/src/core/tests/` and in the
-Android unit tests; they were computed independently of either implementation.
+Every platform runs the same Rust core, so a change to the wire (a packet, pairing, the input channel's encryption)
+keeps the fixed test vectors in `src-tauri/src/core/tests/` passing; they were computed independently of the core.
 
-If you touched the Android code under `src-tauri/android`, also build it once with `npm run build:android` and, if you
+If you touched the Android code under `src-tauri/android`, also build it once with `npm run build:android:phone -- --fast` and, if you
 can, try the change on a real phone. Many Link features need two real devices, so please say in the pull request what
 you tested and on what.
 

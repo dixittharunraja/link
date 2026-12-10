@@ -78,3 +78,4 @@ fn corrupt_files_fall_back_to_empty_instead_of_crashing() {
     assert!(SettingsStore::load(dir.path()).get_bool("anything", true));
     assert!(Blocklist::load(dir.path()).entries().is_empty());
 }
+

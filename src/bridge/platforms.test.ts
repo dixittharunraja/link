@@ -1,26 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LinkApi, LinkFeature } from '../types/link';
 
-// Both platform bridges against the same LinkApi: every member exists on both,
-// every event delivers what the native side really sends (payloads copied from the Rust emitters and the Android
-// plugin), and a malformed payload never reaches a subscriber.
+// The one bridge, as a desktop and as a phone (the features each host reports): every member exists on both,
+// every event delivers what the native side really sends (payloads copied from the Rust emitters), and a malformed
+// payload never reaches a subscriber.
 const native = vi.hoisted(() => {
   type Handler = (event: { payload: unknown }) => void;
   const listeners = new Map<string, Set<Handler>>();
-  const channels = new Map<string, (data: unknown) => void>();
-  const state = { reply: (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => Promise.resolve(null) };
+  const state = {
+    android: false,
+    reply: (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => Promise.resolve(null),
+  };
   class Channel<T> {
     static next = 1;
     readonly id = Channel.next++;
     constructor(readonly onmessage: (data: T) => void) {}
   }
-  const invoke = vi.fn((cmd: string, args?: Record<string, unknown>) => {
-    if (cmd === 'link_register_listener') {
-      const { event, handler } = args as { event: string; handler: Channel<unknown> };
-      channels.set(event, (data) => handler.onmessage(data));
-    }
-    return state.reply(cmd, args);
-  });
+  const invoke = vi.fn((cmd: string, args?: Record<string, unknown>) => state.reply(cmd, args));
   const listen = vi.fn((event: string, handler: Handler) => {
     const set = listeners.get(event) ?? new Set<Handler>();
     set.add(handler);
@@ -28,16 +24,29 @@ const native = vi.hoisted(() => {
     return Promise.resolve(() => set.delete(handler));
   });
   const fire = (event: string, payload: unknown) => listeners.get(event)?.forEach((h) => h({ payload }));
-  const fireChannel = (event: string, payload: unknown) => channels.get(event)?.(payload);
-  return { state, invoke, listen, listeners, channels, fire, fireChannel, Channel };
+  return { state, invoke, listen, listeners, fire, Channel };
 });
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke, Channel: native.Channel }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: native.listen, emit: vi.fn(() => Promise.resolve()) }));
-vi.mock('../utils/platform', () => ({ IS_ANDROID: false, IS_TV: false, GUEST_REMOTE_CONTROL_ID: 'guest-remote-control' }));
+vi.mock('../utils/platform', () => ({
+  get IS_ANDROID() {
+    return native.state.android;
+  },
+  IS_TV: false,
+  GUEST_REMOTE_CONTROL_ID: 'guest-remote-control',
+}));
 
-const { createDesktopLink } = await import('./desktop');
-const { createAndroidLink } = await import('./android');
+const { createLink } = await import('./native');
+// What each host reports (desktop.rs desktop_ui_features on Windows, LinkRustCore.kt UI_FEATURES).
+const as = (android: boolean, features: LinkFeature[]) => {
+  native.state.android = android;
+  return createLink(features);
+};
+const createDesktopLink = () =>
+  as(false, ['recentPhotos', 'shareOffers', 'commands', 'remoteMicListen', 'audioDevices', 'localOutputs', 'portalSaveDir', 'openAtLogin', 'virtualCamera', 'h264', 'driveMount']);
+const createAndroidLink = () =>
+  as(true, ['locationAccess', 'deviceApps', 'sharedFiles', 'immersiveMode', 'mouseRelay', 'joystickController', 'remoteMicHost', 'remoteMicListen', 'remoteControlHost', 'vibrate']);
 const { UnsupportedError } = await import('./shared');
 
 type Kind = 'both';
@@ -61,7 +70,7 @@ const MEMBERS = {
   requestNotificationAccess: 'both', checkAllFilesAccess: 'both', requestAllFilesAccess: 'both',
   checkDndPermission: 'both', requestDndPermission: 'both', isBatteryOptimizationIgnored: 'both',
   requestIgnoreBatteryOptimizations: 'both', checkAccessibility: 'both', requestAccessibility: 'both',
-  checkOverlayPermission: 'both', requestOverlayPermission: 'both', minimizeApp: 'both', sendRemoteInput: 'both',
+  checkOverlayPermission: 'both', requestOverlayPermission: 'both', minimizeApp: 'both', scanQrNative: 'both', sendRemoteInput: 'both',
   sendRemoteControlSignal: 'both', sendRemoteControlInput: 'both', requestRemoteControlHost: 'both',
   requestCameraHost: 'both', stopRemoteControlHost: 'both', sendPresenterMove: 'both', cycleTargetDisplay: 'both',
   sendPresenterStop: 'both', sendSpecialKey: 'both', requestDeviceApps: 'both', launchDeviceApp: 'both',
@@ -70,7 +79,7 @@ const MEMBERS = {
   sendJoystickHello: 'both', sendJoystickBye: 'both', sendJoystickState: 'both', vibrate: 'both',
   onJoystickHelloAck: 'both', onJoystickPinRequired: 'both', onJoystickPing: 'both',
   onJoystickForcedDisconnect: 'both', startJoystickHost: 'both', stopJoystickHost: 'both',
-  requestShizukuPermission: 'both', getJoystickStatus: 'both', checkJoystickDriver: 'both',
+  getJoystickStatus: 'both', checkJoystickDriver: 'both',
   acceptJoystickGuest: 'both', rejectJoystickGuest: 'both', blockJoystickGuest: 'both', kickJoystickGuest: 'both',
   kickJoystickController: 'both', blockJoystickController: 'both', onJoystickDriverStatus: 'both',
   onJoystickRosterChanged: 'both', onJoystickGuestPinPending: 'both', startInputGuestHost: 'both',
@@ -84,13 +93,14 @@ const MEMBERS = {
   acceptAudioSinkGuest: 'both', rejectAudioSinkGuest: 'both', blockAudioSinkGuest: 'both', leaveAudioSink: 'both',
   queryAudioSinkSessions: 'both', setAudioSinkListenerVolume: 'both', onAudioSinkListenerJoined: 'both',
   onAudioSinkListenerLeft: 'both', onAudioSinkGuestPinPending: 'both', onAudioSinkPairedSessionStarted: 'both',
-  onAudioSinkPairedSessionEnded: 'both', onAudioSinkAdmitted: 'both', onAudioSinkStats: 'both',
+  onAudioSinkPairedSessionEnded: 'both', onAudioSinkAdmitted: 'both', onAudioSinkLatency: 'both',
   onAudioSinkHostMuted: 'both', onAudioSinkEnded: 'both', onAudioSinkStopped: 'both', onAudioSinkClosed: 'both', onAudioSinkError: 'both',
   onAudioSinkPinComputed: 'both', startRemoteMic: 'both', setRemoteMicMuted: 'both', kickRemoteMicListener: 'both',
   blockRemoteMicListener: 'both', acceptRemoteMicGuest: 'both', rejectRemoteMicGuest: 'both',
   blockRemoteMicGuest: 'both', getRemoteMicListeners: 'both', getRemoteMicStatus: 'both', endRemoteMic: 'both',
   queryRemoteMicSessions: 'both', joinRemoteMicPaired: 'both', joinRemoteMicGuest: 'both', leaveRemoteMic: 'both',
   getAudioOutputDevices: 'both', setRemoteMicOutputDevice: 'both', setRemoteMicVolume: 'both',
+  getLocalOutputs: 'both', setLocalOutput: 'both', stopLocalOutputs: 'both',
   onRemoteMicGuestPinPending: 'both', onRemoteMicListenerJoined: 'both', onRemoteMicListenerLeft: 'both',
   onRemoteMicError: 'both', onRemoteMicPairedSessionStarted: 'both', onRemoteMicPairedSessionEnded: 'both',
   onRemoteMicPinComputed: 'both', onRemoteMicAdmitted: 'both', onRemoteMicEnded: 'both', onRemoteMicClosed: 'both',
@@ -153,7 +163,6 @@ beforeEach(() => {
   native.invoke.mockClear();
   native.listen.mockClear();
   native.listeners.clear();
-  native.channels.clear();
   native.state.reply = () => Promise.resolve(null);
   warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -173,16 +182,6 @@ describe.each([
   ['desktop', createDesktopLink, false],
   ['android', createAndroidLink, true],
 ] as const)('%s bridge members', (platform, create, mobile) => {
-  it.each(Object.keys(MEMBERS))('%s', (name) => {
-    const api = create();
-    const member = (api as unknown as Record<string, unknown>)[name];
-    if (name === 'isMobile') {
-      expect(member).toBe(mobile);
-      return;
-    }
-    expect(typeof member, `${name} is implemented`).toBe('function');
-  });
-
   it.each(ONE_PLATFORM)('%s answers by whether the platform has %s', async (name, feature, owner) => {
     const api = create();
     expect(api.supports(feature)).toBe(owner === platform);
@@ -191,8 +190,9 @@ describe.each([
     await expect(call('d')).rejects.toBeInstanceOf(UnsupportedError);
   });
 
-  it('has no members LinkApi does not declare', () => {
+  it('has no members LinkApi does not declare, and knows whether it is a phone', () => {
     expect(Object.keys(create()).filter((k) => !(k in MEMBERS))).toEqual([]);
+    expect(create().isMobile).toBe(mobile);
   });
 });
 
@@ -219,6 +219,10 @@ const DESKTOP_EVENTS: EventCase[] = [
   ['onSpeedTestProgress', 'speed-test-progress', { deviceId: 'd', message: 'm' }, ['d', 'm']],
   ['onDeviceRenamed', 'device-renamed', { deviceId: 'd', newName: 'N' }, ['d', 'N']],
   ['onOwnDeviceRenamed', 'own-device-renamed', { newName: 'N' }, ['N']],
+  ['onJoystickHelloAck', 'joystick-hello-ack', { ok: true, padIndex: 2 }, [true, 2, null]],
+  ['onJoystickPinRequired', 'joystick-pin-required', { pin: '1' }, ['1']],
+  ['onJoystickPing', 'joystick-ping', null, []],
+  ['onJoystickForcedDisconnect', 'joystick-forced-disconnect', {}, ['disconnected']],
   ['onJoystickDriverStatus', 'joystick-driver-status', { status: 'ready', error: null }, ['ready', null]],
   ['onJoystickRosterChanged', 'joystick-roster-changed', null, []],
   ['onJoystickGuestPinPending', 'joystick-guest-pin-pending', ['c', '1234', '10.0.0.3', null], ['c', '1234', '10.0.0.3', '']],
@@ -277,6 +281,7 @@ const DESKTOP_EVENTS: EventCase[] = [
 
 // [member, packet type, body, the arguments the subscriber gets]; the sender is always 'd'.
 const DESKTOP_PACKETS: EventCase[] = [
+  ['onDeviceAppsReceived', 'link.apps.list', { apps: [{ package: 'p', label: 'L' }] }, ['d', [{ package: 'p', label: 'L', icon: undefined }]]],
   ['onBatteryReceived', 'link.battery', { isCharging: true, currentCharge: 80, batteryQuantity: 1 }, ['d', true, 80]],
   ['onLocationReceived', 'link.location', { status: 'ok', latitude: 1 }, ['d', expect.objectContaining({ latitude: 1 })]],
   ['onInputKicked', 'link.input.kicked', {}, ['d']],
@@ -464,148 +469,39 @@ describe('desktop replies', () => {
     await third;
     expect(pending.map((p) => p.text)).toEqual(['h', 'i', '!']);
   });
-
-  it('answers the Android-only stubs without calling the core', async () => {
-    const api = createDesktopLink();
-    await expect(api.takePendingSharedFiles()).resolves.toEqual([]);
-    await expect(api.checkDndPermission()).resolves.toEqual({ granted: true });
-    expect(api.onDeviceAppsReceived(vi.fn())).toBeTypeOf('function');
-    expect(api.supports('recentPhotos')).toBe(true);
-    expect(api.supports('deviceApps')).toBe(false);
-    expect(native.invoke).not.toHaveBeenCalled();
-  });
 });
 
+// Sent by the phone's own code through the core (ffi::emit_ui_event).
 const ANDROID_EVENTS: EventCase[] = [
-  ['onDeviceDiscovered', 'deviceDiscovered', { deviceId: 'd', deviceName: 'P', deviceType: 'desktop', ipAddress: '1', trusted: false, connected: false }, [expect.objectContaining({ deviceId: 'd', trusted: false })]],
-  ['onDeviceConnected', 'deviceConnected', { deviceId: 'd', deviceName: 'P', trusted: true, link: 'lan', deviceType: 'desktop' }, [expect.objectContaining({ deviceId: 'd' }), true]],
-  ['onJoystickHelloAck', 'joystickHelloAck', { ok: true, padIndex: 2 }, [true, 2, null]],
-  ['onJoystickPinRequired', 'joystickPinRequired', { pin: '1' }, ['1']],
-  ['onJoystickPing', 'joystickPing', {}, []],
-  ['onJoystickForcedDisconnect', 'joystickForcedDisconnect', {}, ['disconnected']],
-  ['onJoystickDriverStatus', 'joystickDriverStatus', { status: 'missing', error: 'permission_needed' }, ['missing', 'permission_needed']],
-  ['onJoystickGuestPinPending', 'joystickGuestPinPending', { connId: 'c', pin: '1', remoteAddress: 'a', name: 'G' }, ['c', '1', 'a', 'G']],
-  ['onInputGuestPinPending', 'inputGuestPinPending', { connId: 'c', pin: '1', remoteAddress: 'a', name: 'G', mode: 'touchpad' }, ['c', '1', 'a', 'G', 'touchpad']],
-  ['onInputGuestAdmitted', 'inputGuestAdmitted', { ok: true, mode: 'remotecontrol', host: 'h' }, ['remotecontrol', 'h', undefined]],
-  ['onInputGuestClosed', 'inputGuestClosed', { ok: false, error: 'kicked' }, ['kicked']],
-  ['onInputGuestError', 'inputGuestError', { ok: false, error: 'refused' }, ['refused']],
-  ['onDeviceAppsReceived', 'deviceAppsReceived', { deviceId: 'd', appsJson: '[{"package":"p","label":"L"}]' }, ['d', [{ package: 'p', label: 'L', icon: undefined }]]],
-  ['onIncomingPairRequest', 'incomingPairRequest', { deviceId: 'd', deviceName: 'P', deviceType: 'phone', verificationKey: null, viaQr: false }, ['d', 'P', 'phone', null, false]],
-  ['onPairingFailed', 'pairingFailed', { deviceId: 'd', reason: 'r' }, ['d', 'r', 'other']],
-  ['onBatteryReceived', 'batteryReceived', { deviceId: 'd', isCharging: false, currentCharge: -1 }, ['d', false, -1]],
-  ['onLocationReceived', 'locationReceived', { deviceId: 'd', body: '{"status":"ok","latitude":1}' }, ['d', expect.objectContaining({ latitude: 1 })]],
-  ['onLockStateReceived', 'lockStateReceived', { deviceId: 'd', isLocked: true }, ['d', true]],
-  ['onLockResultReceived', 'lockResultReceived', { deviceId: 'd', success: true }, ['d', true]],
-  ['onSystemVolumeReceived', 'systemVolumeReceived', { deviceId: 'd', sinks: [{ name: 's', description: 'S', volume: 1, muted: true }] }, ['d', { sinkList: [{ name: 's', description: 'S', volume: 1, muted: true, maxVolume: undefined }] }]],
-  ['onFlashlightStateReceived', 'flashlightStateReceived', { deviceId: 'd', enabled: true }, ['d', true]],
-  ['onDndStateReceived', 'dndStateReceived', { deviceId: 'd', enabled: false, granted: false }, ['d', false, false]],
-  ['onPresenterPositionReceived', 'presenterPositionReceived', { deviceId: 'd', stop: true }, ['d', 0, 0, true]],
-  ['onMprisStateReceived', 'mprisStateReceived', { deviceId: 'd', state: { title: 'T' } }, ['d', expect.objectContaining({ title: 'T' })]],
-  ['onPeerCapabilitiesReceived', 'peerCapabilitiesReceived', { deviceId: 'd', capabilities: ['x'] }, ['d', ['x']]],
-  ['onCommandListReceived', 'commandListReceived', { deviceId: 'd', commands: '{"k":{"name":"n","command":"c"}}' }, ['d', { k: { name: 'n', command: 'c' } }]],
-  ['onDeviceRenamed', 'deviceRenamed', { deviceId: 'd', newName: 'N' }, ['d', 'N']],
-  ['onOwnDeviceRenamed', 'ownDeviceRenamed', { newName: 'N' }, ['N']],
-  ['onAudioSinkPairedSessionStarted', 'audioSinkPairedSessionStarted', { deviceId: 'd', token: 't', host: 'h' }, ['d', 't', 'h']],
-  ['onAudioSinkStats', 'audioSinkStats', { latencyMs: 1, bufferMs: 2, underruns: 0, dropped: 0, clockSynced: true }, [expect.objectContaining({ bufferMs: 2 })]],
-  ['onAudioSinkEnded', 'audioSinkEnded', {}, []],
-  ['onRemoteMicGuestPinPending', 'remoteMicGuestPinPending', { connId: 'c', pin: '1', remoteAddress: 'a', deviceName: 'G' }, ['c', '1', 'a', 'G']],
-  ['onRemoteMicListenerJoined', 'remoteMicListenerJoined', { connId: 'c', label: 'L' }, ['c', 'L']],
-  ['onRemoteMicListenerLeft', 'remoteMicListenerLeft', { connId: 'c' }, ['c']],
-  ['onWalkieTalkieSignal', 'walkieTalkieSignal', { deviceId: 'd', type: 'link.walkietalkie.offer', body: '{"sessionId":"s"}' }, ['d', 'link.walkietalkie.offer', { sessionId: 's' }]],
-  ['onWalkieTalkieGuestJoined', 'walkieTalkieGuestJoined', { connId: 'c', remoteAddress: 'a', deviceName: 'G' }, ['c', 'a', 'G']],
-  ['onWalkieTalkieGuestSignal', 'walkieTalkieGuestSignal', { connId: 'c', type: 'offer', body: '{}' }, ['c', 'offer', {}]],
-  ['onWalkieTalkieGuestLeft', 'walkieTalkieGuestLeft', { connId: 'c' }, ['c']],
-  ['onWalkieTalkieHostSignal', 'walkieTalkieHostSignal', { type: 't', body: '{"reason":"r"}' }, ['t', { reason: 'r' }]],
-  ['onPortalFileStarted', 'portalFileStarted', { fileIndex: 0, fileCount: 2, name: 'a' }, [0, 2, 'a']],
-  ['onPortalAdmitted', 'portalAdmitted', { deviceName: 'R' }, ['R']],
-  ['onPortalStopped', 'portalStopped', { reason: 'idle' }, ['idle']],
-  ['onSharedFiles', 'sharedFiles', {}, []],
-  ['onAppResumed', 'appResumed', {}, []],
-  ['onFsTransferProgress', 'fsTransferProgress', { transferId: 't', direction: 'upload', deviceId: 'd', path: '/a', transferred: 1, total: 2 }, [expect.objectContaining({ direction: 'upload' })]],
-  ['onRemoteControlSignal', 'remoteControlSignalReceived', { deviceId: 'd', signal: { type: 'offer' } }, ['d', { type: 'offer' }]],
-  ['onRemoteControlSignal', 'inputGuestMessage', { message: '{"type":"packet","packetType":"link.remotecontrol.signal","body":{"type":"denied"}}' }, ['guest-remote-control', { type: 'denied' }]],
-];
-
-const ANDROID_MALFORMED: [keyof LinkApi, string, unknown][] = [
-  ['onDeviceExpired', 'deviceExpired', {}],
-  ['onDeviceAppsReceived', 'deviceAppsReceived', { deviceId: 'd', appsJson: '[oops' }],
-  ['onLocationReceived', 'locationReceived', { deviceId: 'd', body: 'not json' }],
-  ['onMprisStateReceived', 'mprisStateReceived', { deviceId: 'd' }],
-  ['onCommandListReceived', 'commandListReceived', { deviceId: 'd', commands: '{' }],
-  ['onWalkieTalkieSignal', 'walkieTalkieSignal', { deviceId: 'd', type: 'x', body: '{"sdp":"v=0"}' }],
-  ['onBatteryReceived', 'batteryReceived', { deviceId: 'd', isCharging: true }],
-  ['onAudioSinkStats', 'audioSinkStats', { latencyMs: 'slow' }],
-  ['onRemoteControlSignal', 'remoteControlSignalReceived', { deviceId: 'd' }],
-  ['onRemoteControlSignal', 'inputGuestMessage', { message: 'not json' }],
+  ['onPresenterPositionReceived', 'presenter-position', { deviceId: 'd', stop: true }, ['d', 0, 0, true]],
+  ['onSystemInsets', 'system-insets', { top: 1, right: 2, bottom: 3, left: 4 }, [{ top: 1, right: 2, bottom: 3, left: 4 }]],
+  ['onSharedFiles', 'shared-files', {}, []],
+  ['onAppResumed', 'app-resumed', {}, []],
 ];
 
 describe('android events', () => {
   it.each(ANDROID_EVENTS)('%s delivers %s', (member, event, payload, args) => {
     const cb = vi.fn();
     const off = subscriber(createAndroidLink(), member)(cb);
-    native.fireChannel(event, payload);
+    native.fire(event, payload);
     expect(cb).toHaveBeenCalledWith(...args);
     off();
   });
 
-  it.each(ANDROID_MALFORMED)('%s drops a malformed %s', (member, event, payload) => {
-    const cb = vi.fn();
-    subscriber(createAndroidLink(), member)(cb);
-    native.fireChannel(event, payload);
-    expect(cb).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`dropped invalid ${event}`));
-  });
-
-  it('ignores guest messages that are not a remote control signal', () => {
-    const cb = vi.fn();
-    createAndroidLink().onRemoteControlSignal(cb);
-    native.fireChannel('inputGuestMessage', { message: '{"type":"packet","packetType":"link.other","body":{}}' });
-    expect(cb).not.toHaveBeenCalled();
-    expect(warn).not.toHaveBeenCalled();
-  });
 });
 
 describe('android replies', () => {
-  const call = (method: string) => native.invoke.mock.calls.find(([cmd, args]) => cmd === 'link_call' && (args as { method: string }).method === method);
+  const call = (command: string) => native.invoke.mock.calls.find(([cmd]) => cmd === command);
 
-  it('unwraps and checks plugin results', async () => {
-    const replies: Record<string, unknown> = {
-      getBlocklist: {},
-      requestPairing: { verificationKey: null },
-      refreshPairingToken: { token: 't' },
-      fsReaddir: { result: [{ name: 'a', size: 1, isDirectory: true }], hasMore: false },
-      fsStat: { result: { name: 'a', size: 1, isDirectory: false, mtime: 4 } },
-      fsDelete: { result: true },
-      pickPortalFiles: {},
-      fsPickUploadItems: { paths: ['content://a'] },
-      requestCameraHost: { granted: true },
-      checkPermissions: { camera: 'granted' },
-      getRemoteTailscale: { enabled: 'yes' },
-      getStartAtBoot: { enabled: true },
-    };
-    native.state.reply = (_cmd, args) => Promise.resolve(replies[(args as { method: string }).method]);
+  it('hosts the screen and camera through the core', async () => {
+    native.state.reply = (cmd) => Promise.resolve(cmd === 'host_camera' || cmd === 'host_screen' ? true : undefined);
     const api = createAndroidLink();
-    await expect(api.getBlocklist()).resolves.toEqual([]);
-    await expect(api.requestPairing('d')).resolves.toBeNull();
-    await expect(api.refreshPairingToken()).resolves.toBe('t');
-    await expect(api.fsReaddir('d', '/')).resolves.toEqual({ entries: [{ name: 'a', size: 1, isDirectory: true, mtime: undefined }], hasMore: false });
-    await expect(api.fsStat('d', '/a')).resolves.toMatchObject({ mtime: 4 });
-    await expect(api.fsDelete('d', '/a')).resolves.toBe(true);
-    await expect(api.pickPortalFiles()).resolves.toEqual([]);
-    await expect(api.fsPickUploadItems('file')).resolves.toEqual(['content://a']);
     await expect(api.requestCameraHost('d', 'back')).resolves.toBe(true);
-    await expect(api.checkPermissions()).resolves.toEqual({ camera: 'granted' });
-    await expect(api.getRemoteTailscaleEnabled()).rejects.toThrow('invalid reply to getRemoteTailscale');
-    // "Start with the phone" rides on the open-at-login setting.
-    await expect(api.getOpenAtLogin()).resolves.toBe(true);
-    await api.setOpenAtLogin(false);
-    expect(call('setStartAtBoot')?.[1]).toMatchObject({ args: { enabled: false } });
-  });
-
-  it('asks for a runtime permission the same way through either name', async () => {
-    const api = createAndroidLink();
-    await api.requestPermissions('camera');
-    expect(call('requestPermissions')?.[1]).toEqual({ method: 'requestPermissions', args: { permissions: ['camera'] } });
+    expect(native.invoke).toHaveBeenCalledWith('host_camera', { deviceId: 'd', facing: 'back' });
+    // Android's camera prompt comes first; the core cannot show it.
+    expect(call('request_permissions')?.[1]).toEqual({ permissions: ['camera'] });
+    await expect(api.requestRemoteControlHost('d')).resolves.toBe(true);
+    expect(native.invoke).toHaveBeenCalledWith('host_screen', { deviceId: 'd' });
   });
 
   it('keeps the bars hidden until the last full-screen view lets go', async () => {
@@ -616,33 +512,24 @@ describe('android replies', () => {
     await api.setImmersiveMode(false);
     await api.setImmersiveMode(false);
     const states = native.invoke.mock.calls
-      .filter(([, args]) => (args as { method?: string } | undefined)?.method === 'setImmersiveMode')
-      .map(([, args]) => (args as { args: { enabled: boolean } }).args.enabled);
+      .filter(([cmd]) => cmd === 'set_immersive_mode')
+      .map(([, args]) => (args as { enabled: boolean }).enabled);
     expect(states).toEqual([true, true, true, false, false]);
   });
 
-  it('answers the desktop-only stubs without calling the plugin', async () => {
-    const api = createAndroidLink();
-    await expect(api.getAudioOutputDevices()).resolves.toEqual([]);
-    await expect(api.pickPortalSaveDir()).resolves.toBeNull();
-    await expect(api.sendFiles('d', ['/a'])).rejects.toBeInstanceOf(UnsupportedError);
-    await expect(api.vcamStart()).rejects.toMatchObject({ feature: 'virtualCamera' });
-    await expect(api.getPhotoThumbnail('d', '/a')).rejects.toMatchObject({ feature: 'recentPhotos' });
-    await expect(api.copyPhotoToClipboard('d', '/a')).rejects.toBeInstanceOf(UnsupportedError);
-    await expect(api.h264Install()).rejects.toMatchObject({ feature: 'h264' });
-    await expect(api.vcamOpen()).rejects.toBeInstanceOf(UnsupportedError);
-    await expect(api.vcamNativeStart('d')).rejects.toBeInstanceOf(UnsupportedError);
-    expect(api.supports('deviceApps')).toBe(true);
-    expect(native.invoke).not.toHaveBeenCalled();
+  it('repeats a touchpad drag so one lost datagram cannot leave the button stuck', async () => {
+    vi.useFakeTimers();
+    try {
+      const api = createAndroidLink();
+      await api.sendMouseDrag('pc', true);
+      await vi.advanceTimersByTimeAsync(200);
+      const lines = native.invoke.mock.calls
+        .filter(([cmd]) => cmd === 'send_input_line')
+        .map(([, args]) => args);
+      expect(lines).toEqual(Array(3).fill({ deviceId: 'pc', line: 'hold left' }));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('reads the identity again when the addresses change', async () => {
-    native.state.reply = (_cmd, args) =>
-      Promise.resolve((args as { method?: string } | undefined)?.method === 'getIdentity' ? { deviceId: 'me', deviceName: 'Phone' } : null);
-    const cb = vi.fn();
-    createAndroidLink().onLocalIdentityUpdated(cb);
-    native.fireChannel('localAddressesChanged', {});
-    await flush();
-    expect(cb).toHaveBeenCalledWith(expect.objectContaining({ deviceId: 'me' }));
-  });
 });

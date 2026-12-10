@@ -32,7 +32,7 @@ export function usePortalEvents(dispatch: Dispatch<PortalAction>): void {
     });
     api.onPortalPinComputed((pin) => dispatch({ type: 'pinComputed', pin }));
     api.onPortalAdmitted((peerName) => dispatch({ type: 'admitted', peerName }));
-    api.onPortalFileStarted((index, count, name) => dispatch({ type: 'fileStarted', index, count, name, at: Date.now() }));
+    api.onPortalFileStarted((name) => dispatch({ type: 'fileStarted', name, at: Date.now() }));
     api.onPortalSendProgress((sent, total) => dispatch({ type: 'sendProgress', sent, total }));
     api.onPortalSendComplete(() => dispatch({ type: 'sendComplete' }));
     api.onPortalEnded(() => dispatch({ type: 'portalEnded' }));

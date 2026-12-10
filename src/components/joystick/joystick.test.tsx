@@ -1,13 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, render, renderHook, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { fakeLink } from '../../test/fakeLink';
-import { toast } from '../../utils/toast';
 import { DEFAULT_ACTIVE_MODES, DEFAULT_CUSTOM_LAYOUT, type CustomPreset } from '../../types/joystick';
 import { clampScale, cssVars, movePlacement, rawDeltaToVisual, setTransformDelta, splitClusterPatch, SCALE_MAX, SCALE_MIN } from './geometry';
 import { initialPresetRowState, presetRowReducer } from './PresetList';
-import { connectionReducer, disconnectText, helloErrorText, initialConnection } from './useJoystickConnection';
+import { connectionReducer, initialConnection } from './useJoystickConnection';
 import { useJoystickSession } from './useJoystickSession';
 import { DriverAlert } from './DriverAlert';
 
@@ -100,12 +98,6 @@ describe('connectionReducer', () => {
     expect(connectionReducer(left, { type: 'failed', host: '10.0.0.2', error: 'late' })).toBe(left);
     expect(connectionReducer(connecting, { type: 'failed', host: '10.0.0.2', error: 'now' }).error).toBe('now');
   });
-
-  it('words every refusal and disconnect reason', () => {
-    expect(helloErrorText('rejected by host')).toBe('Rejected by host');
-    expect(helloErrorText('weird')).toBe('Failed to connect — try again.');
-    expect(disconnectText('connection_lost')).toMatch(/^Lost connection to the host/);
-  });
 });
 
 describe('useJoystickSession', () => {
@@ -121,7 +113,7 @@ describe('useJoystickSession', () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(40);
     });
-    expect(fakeLink.mock('sendJoystickState')).toHaveBeenLastCalledWith('10.0.0.9', 0, 0, 0, 0, 0, 0, 1);
+    expect(fakeLink.mock('sendJoystickState')).toHaveBeenLastCalledWith('10.0.0.9', 0, 0, 0, 0, 0, 0, 1, 0, 0);
     expect(fakeLink.mock('vibrate')).toHaveBeenCalledWith(60, 15);
     rerender({ ...options, haptics: false });
     act(() => result.current.button(1, false));
@@ -141,36 +133,25 @@ describe('useJoystickSession', () => {
     act(() => {
       vi.advanceTimersByTime(120);
     });
-    expect(fakeLink.mock('sendJoystickState')).toHaveBeenLastCalledWith('10.0.0.9', 0, 0, 0, 0, 0, 0, 0);
+    expect(fakeLink.mock('sendJoystickState')).toHaveBeenLastCalledWith('10.0.0.9', 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  });
+
+  it('sends the turbo buttons and their rate with each state', () => {
+    vi.useFakeTimers();
+    const { result } = renderHook((props) => useJoystickSession(props), {
+      initialProps: { ...options, turbo: { buttons: 256, speed: 'fast' as const } },
+    });
+    act(() => {
+      result.current.button(256, true);
+      vi.advanceTimersByTime(20);
+    });
+    expect(fakeLink.mock('sendJoystickState')).toHaveBeenLastCalledWith('10.0.0.9', 0, 0, 0, 0, 0, 0, 256, 256, 15);
   });
 });
 
-describe('DriverAlert on a phone', () => {
-  it('explains that Shizuku is not running and asks it for permission', async () => {
-    const user = userEvent.setup();
-    render(<DriverAlert isMobile driverError="shizuku_not_running" checking={false} onVerify={vi.fn()} />);
-    expect(screen.getByRole('alert')).toHaveTextContent('Gamepad permission required');
-    expect(screen.getByRole('alert')).toHaveTextContent(/Shizuku is not running/);
-    await user.click(screen.getByRole('button', { name: 'Grant via Shizuku' }));
-    expect(fakeLink.mock('requestShizukuPermission')).toHaveBeenCalled();
-  });
-
-  it('shows a refused permission request', async () => {
-    const user = userEvent.setup();
-    const toastError = vi.spyOn(toast, 'error');
-    fakeLink.mock('requestShizukuPermission').mockRejectedValueOnce('not installed');
-    const onVerify = vi.fn();
-    render(<DriverAlert isMobile driverError={null} checking={false} onVerify={onVerify} />);
-    expect(screen.getByRole('alert')).toHaveTextContent(/Shizuku permission is required/);
-    await user.click(screen.getByRole('button', { name: 'Grant via Shizuku' }));
-    expect(toastError).toHaveBeenCalledWith('Could not ask Shizuku for permission: not installed');
-    await user.click(screen.getByRole('button', { name: 'Verify status' }));
-    expect(onVerify).toHaveBeenCalled();
-    toastError.mockRestore();
-  });
-
+describe('DriverAlert', () => {
   it('disables Verify while a check runs', () => {
-    render(<DriverAlert isMobile={false} driverError={null} checking onVerify={vi.fn()} />);
+    render(<DriverAlert checking onVerify={vi.fn()} />);
     expect(screen.getByRole('button', { name: /Verifying/ })).toBeDisabled();
   });
 });

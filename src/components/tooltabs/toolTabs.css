@@ -199,18 +199,72 @@
   width: 30px;
 }
 
-/* Stream statistics: a warning colour marks a figure that needs attention. */
-.tt-stats {
+/* Local outputs: one card, outputs divided by hairlines (the Settings look); an output's sliders show while it plays. */
+.tt-outputs {
   display: flex;
+  flex-direction: column;
+  padding: 2px 18px;
+  border-radius: var(--radius-card);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+}
+
+.tt-output {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 0;
+}
+
+.tt-output + .tt-output {
+  border-top: 1px solid var(--border-color);
+}
+
+.tt-output-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 14px;
-  flex-wrap: wrap;
-  font-size: 11.5px;
+}
+
+.tt-output-name {
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.switch-container.tt-output-switch {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+/* Label, track and value line up in columns across both sliders. */
+.tt-output-controls {
+  display: grid;
+  grid-template-columns: auto 1fr 52px;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.tt-output-label {
+  font-size: 12px;
   color: var(--text-muted);
+}
+
+.tt-output-value {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-.tt-stat--warn {
-  color: #e0a05c;
+/* The listening delay, a small figure under the header. */
+.tt-stats {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* The capture device picker (a listbox under a button). */

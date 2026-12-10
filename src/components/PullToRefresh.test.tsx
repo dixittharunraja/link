@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { act, render } from '@testing-library/react';
 
 const platform = vi.hoisted(() => ({ android: true, tv: false }));
@@ -29,7 +29,7 @@ const advance = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(ms);
   });
 };
-let onRefresh: ReturnType<typeof vi.fn>;
+let onRefresh: Mock<() => Promise<void>>;
 
 beforeEach(() => {
   platform.android = true;

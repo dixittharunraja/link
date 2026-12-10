@@ -1,8 +1,7 @@
 import { useClaimGuestRequests } from '../hooks/useGuestRequests';
 import React, { useEffect, useRef, useState } from 'react';
-import { t } from '../i18n';
+import { formatNumber, t } from '../i18n';
 import { errorMessage } from '../utils/errors';
-import { toast } from '../utils/toast';
 import { ScannerModal, ConnectingCard, PrimaryButton } from './ModalDialog';
 import { SessionHostQr } from './SessionHostQr';
 import { HostFooterBar } from './AudioListenerRow';
@@ -10,13 +9,14 @@ import { useHostQrCode } from '../utils/qr';
 import { AUDIO_SINK_PORT } from '../utils/ports';
 import { collectSubscriptions } from '../utils/subscriptions';
 import { mapCloseReasonToError, handleListenerSessionEnd } from '../utils/audio';
-import { PeerDevice, PairedSession, upsertPairedSession, removePairedSession } from '../types/peer';
+import { PeerDevice, upsertPairedSession, removePairedSession } from '../types/peer';
 import { GuestRequests, JoinByAddress, PairedSessionList, ReceivingHeader, ToolError, ToolText, VolumeSlider } from './audio/AudioSessionParts';
-import { AudioStats, type AudioStatsValues } from './audio/AudioStats';
 import { AudioSinkListeners } from './audio/AudioSinkListeners';
 import { OutputDeviceDropdown, type OutputDevice } from './audio/OutputDeviceDropdown';
+import { LocalOutputs } from './audio/LocalOutputs';
 import { addPendingGuest, reportFailure } from './audio/audioActions';
 import { useAudioHost } from './audio/useAudioHost';
+import { useListenerJoin } from './audio/useListenerJoin';
 import { link as linkApi } from '../bridge/link';
 import './tooltabs/toolTabs.css';
 import '../i18n/en/tools';
@@ -27,8 +27,6 @@ interface AudioSinkTabProps {
   localIdentity: { deviceId: string; deviceName: string; ipAddress?: string; ipAddresses?: string[] };
   isMobile: boolean;
 }
-
-type ListenerPhase = 'idle' | 'connecting' | 'waiting-pin' | 'listening' | 'rejected';
 
 const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMobile }) => {
   // While open, guests' join requests show here rather than app-wide.
@@ -43,19 +41,19 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
   });
   const { hosting, setHosting, listeners, setListeners, pendingGuests, setPendingGuests, hostError, setHostError, stopped } = host;
 
-  // Listener state
-  const [joinIpInput, setJoinIpInput] = useState('');
-  const [listenerPhase, setListenerPhase] = useState<ListenerPhase>('idle');
-  const [pin, setPin] = useState<string | null>(null);
+  const listener = useListenerJoin({
+    joinGuest: (host) => linkApi.joinAudioSinkGuest(host),
+    joinPaired: (s) => linkApi.joinAudioSinkPaired(s.deviceId, s.token, s.deviceName),
+    leave: () => linkApi.leaveAudioSink(),
+    querySessions: () => linkApi.queryAudioSinkSessions(),
+  });
+  const {
+    joinIpInput, setJoinIpInput, listenerPhase, setListenerPhase, pin, setPin, listenerError, setListenerError,
+    activeHostLabel, setActiveHostLabel, setPairedSessions, showScannerModal, setShowScannerModal,
+  } = listener;
   const [volume, setVolume] = useState(1);
-  // Playback telemetry (latency, buffer, underruns); only the Android listener reports it.
-  const [stats, setStats] = useState<AudioStatsValues | null>(null);
-  // Shown inline on the connect page: failed joins, rejections and removals.
-  const [listenerError, setListenerError] = useState<string | null>(null);
-  const [activeHostLabel, setActiveHostLabel] = useState<string | null>(null);
-  // Sessions hosted by paired devices that this device has not joined.
-  const [pairedSessions, setPairedSessions] = useState<Map<string, PairedSession>>(new Map());
-  const [showScannerModal, setShowScannerModal] = useState(false);
+  // How far behind the sound plays here, reported once a second while listening.
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   const qrDataUrl = useHostQrCode(hosting, localIdentity, AUDIO_SINK_PORT);
 
@@ -64,12 +62,8 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
   const hostingRef = useRef(hosting);
   useEffect(() => { hostingRef.current = hosting; }, [hosting]);
 
-  // ScannerModal captures onDecoded when it opens and calls it later, and a session token can
-  // arrive in between, so the latest map is read through a ref.
-  const pairedSessionsRef = useRef(pairedSessions);
   const peersRef = useRef(peers);
   useEffect(() => { peersRef.current = peers; }, [peers]);
-  useEffect(() => { pairedSessionsRef.current = pairedSessions; }, [pairedSessions]);
 
   useEffect(() => {
     const [events, unsubscribeAll] = collectSubscriptions(linkApi);
@@ -103,7 +97,7 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
       removePairedSession(setPairedSessions, deviceId);
     });
 
-    events.onAudioSinkStats?.((s) => setStats(s));
+    events.onAudioSinkLatency?.(setLatencyMs);
 
     events.onAudioSinkAdmitted?.((hostLabel: string) => {
       if (hostLabel) setActiveHostLabel(hostLabel);
@@ -148,8 +142,8 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
     });
 
     return unsubscribeAll;
-    // The setters come from useAudioHost and never change, so this still runs once per platform.
-  }, [isMobile, setHostError, setHosting, setListeners, setPendingGuests, stopped]);
+    // The setters come from useAudioHost and useListenerJoin and never change, so this still runs once per platform.
+  }, [isMobile, setHostError, setHosting, setListeners, setPendingGuests, stopped, setActiveHostLabel, setListenerError, setListenerPhase, setPairedSessions, setPin]);
 
   useEffect(() => {
     // `?.()` does not guard the property read on an undefined linkApi, and a throw here would
@@ -166,78 +160,6 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
     reportFailure(linkApi.switchAudioSinkDevice(id || undefined), (reason) => t('tools.audio.switchFailed', { reason }));
   };
 
-  // A join that could not even be sent ends the connecting card with the reason.
-  const failJoin = (err: unknown) => {
-    setListenerPhase('idle');
-    setPin(null);
-    setListenerError(t('tools.joinFailed', { reason: errorMessage(err) }));
-  };
-
-  const joinAsGuest = async (overrideHost?: string) => {
-    const host = (overrideHost || joinIpInput).trim();
-    if (!host) return;
-    setListenerError(null);
-    setListenerPhase('connecting');
-    setPin(null);
-    setActiveHostLabel(host);
-    try {
-      await linkApi.joinAudioSinkGuest(host);
-    } catch (err) {
-      failJoin(err);
-    }
-  };
-
-  const joinPaired = async (session: PairedSession) => {
-    setListenerError(null);
-    setListenerPhase('connecting');
-    setActiveHostLabel(session.deviceName);
-    // A paired join skips the PIN; 'admitted' fires once the host verifies the token.
-    removePairedSession(setPairedSessions, session.deviceId);
-    try {
-      await linkApi.joinAudioSinkPaired(session.host, session.token, session.deviceName);
-    } catch (err) {
-      failJoin(err);
-      // Still hosted, so it stays joinable.
-      setPairedSessions((prev) => new Map(prev).set(session.deviceId, session));
-    }
-  };
-
-  // Joining by a typed IP or scanned QR. Pairing is already the trust decision, so an address that
-  // belongs to a paired host with a session token uses the token; unknown hosts get the PIN flow.
-  const joinByAddress = (rawHost: string) => {
-    // A QR can carry several addresses for the same machine, and only some may be routable.
-    const candidates = rawHost.split(',').map((s) => s.trim()).filter(Boolean);
-    if (candidates.length === 0) return;
-
-    const paired = Array.from(pairedSessionsRef.current.values()).find((s) => candidates.includes(s.host));
-    if (paired) {
-      setJoinIpInput(paired.host);
-      void joinPaired(paired);
-      return;
-    }
-
-    setJoinIpInput(candidates[0]);
-    void joinAsGuest(rawHost);
-  };
-
-  const handleDecodedHost = (host: string) => {
-    setShowScannerModal(false);
-    joinByAddress(host);
-  };
-
-  const leaveListening = async () => {
-    try {
-      await linkApi.leaveAudioSink();
-    } catch (err) {
-      toast.error(t('tools.stopFailed', { reason: errorMessage(err) }));
-    }
-    setListenerPhase('idle');
-    setActiveHostLabel(null);
-    setPin(null);
-    // Re-query sessions so the user can join again straight away.
-    Promise.resolve(linkApi.queryAudioSinkSessions()).catch(() => {});
-  };
-
   // Join and host sections are both shown while idle, separated by a divider.
   const showDivider = !hosting && listenerPhase === 'idle';
 
@@ -249,17 +171,17 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
             <>
               <ToolText kind="title">{t('tools.joinSession')}</ToolText>
               <PairedSessionList
-                sessions={pairedSessions}
+                sessions={listener.pairedSessions}
                 describe={(s) => t('tools.audio.pairedSession', { name: s.deviceName })}
                 joinLabel={t('tools.join')}
-                onJoin={(s) => void joinPaired(s)}
+                onJoin={(s) => void listener.joinPaired(s)}
               />
               <JoinByAddress
                 hint={t('tools.audio.joinHint')}
                 value={joinIpInput}
                 onChange={setJoinIpInput}
                 onScan={() => setShowScannerModal(true)}
-                onJoin={() => joinByAddress(joinIpInput)}
+                onJoin={() => listener.joinByAddress(joinIpInput)}
               />
             </>
           )}
@@ -269,15 +191,19 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
               targetLabel={activeHostLabel || ''}
               phase={listenerPhase}
               pin={pin}
-              onCancel={leaveListening}
+              onCancel={listener.leaveListening}
               waitingLabel={t('tools.connecting')}
             />
           )}
 
           {listenerPhase === 'listening' && (
             <div className="tt-receiving-view">
-              <ReceivingHeader live label={t('tools.audio.receiving', { name: activeHostLabel ?? '' })} onDisconnect={leaveListening} />
-              {stats && <AudioStats stats={stats} />}
+              <ReceivingHeader live label={t('tools.audio.receiving', { name: activeHostLabel ?? '' })} onDisconnect={listener.leaveListening} />
+              {latencyMs !== null && (
+                <p className="tt-stats" title={t('tools.audio.delayHint')}>
+                  {t('tools.audio.delay', { latency: formatNumber(latencyMs, { style: 'unit', unit: 'millisecond' }) })}
+                </p>
+              )}
               {!isMobile && <VolumeSlider value={volume} max={2} onChange={setVolume} showValue />}
             </div>
           )}
@@ -336,10 +262,17 @@ const AudioSinkTab: React.FC<AudioSinkTabProps> = ({ peers, localIdentity, isMob
         </div>
       )}
 
+      {!isMobile && linkApi.supports('localOutputs') && (
+        <>
+          <div className="tt-divider tt-divider--flush" />
+          <LocalOutputs />
+        </>
+      )}
+
       <ScannerModal
         open={showScannerModal}
         onClose={() => setShowScannerModal(false)}
-        onDecoded={handleDecodedHost}
+        onDecoded={listener.handleDecodedHost}
         title={t('tools.scanSessionQr')}
       />
     </div>

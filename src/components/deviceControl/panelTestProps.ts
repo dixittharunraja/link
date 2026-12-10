@@ -26,7 +26,6 @@ export function panelHandlers() {
     onMprisPrev: vi.fn(),
     onMprisPlay: vi.fn(),
     onMprisNext: vi.fn(),
-    onRenameTrustedDevice: vi.fn(),
   };
   return handlers;
 }

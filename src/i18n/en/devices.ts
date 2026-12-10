@@ -50,6 +50,8 @@ export const devices = {
   'devices.remote': 'Remote',
   'devices.permissions': 'Permissions',
   'devices.permissionsFor': 'Permissions for {name}',
+  'devices.renameNamed': 'Rename {name}',
+  'devices.renameInput': 'New name for {name}',
   'devices.remove': 'Remove',
   'devices.removeNamed': 'Remove {name}',
   'devices.pair': 'Pair',

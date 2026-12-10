@@ -234,7 +234,7 @@ describe('FileTransferTab sending', () => {
     await user.click(screen.getByRole('button', { name: 'Add files' }));
     expect(await screen.findByText('Your shared files (1)')).toBeInTheDocument();
 
-    act(() => fakeLink.emit('onPortalFileStarted', 0, 1, 'big.iso'));
+    act(() => fakeLink.emit('onPortalFileStarted', 'big.iso'));
     expect(screen.getByText('Preparing…')).toBeInTheDocument();
     act(() => fakeLink.emit('onPortalSendProgress', 512, 1024));
     expect(screen.getByRole('progressbar', { name: 'Uploading big.iso' })).toHaveAttribute('aria-valuenow', '50');
@@ -308,7 +308,7 @@ describe('FileTransferTab on a phone', () => {
 
     fakeLink.mock('pickPortalFiles').mockResolvedValueOnce(['content://docs/report.pdf']);
     await user.click(screen.getByRole('button', { name: 'Add files' }));
-    expect(fakeLink.mock('pickPortalFiles')).toHaveBeenLastCalledWith();
+    expect(fakeLink.mock('pickPortalFiles')).toHaveBeenLastCalledWith('file');
     expect(await screen.findByText('report.pdf')).toBeInTheDocument();
 
     // A phone saves into its Downloads without asking for a folder.

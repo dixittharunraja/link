@@ -15,11 +15,13 @@ pub(super) struct Feedback {
     pub(super) share: AtomicU32,
     /// The viewer's own estimate of what it can receive (REMB), in bits a second; 0 until it sends one.
     pub(super) estimate: AtomicU32,
+    /// Woken whenever the viewer reports, so the session acts on it at once.
+    pub(super) changed: tokio::sync::Notify,
 }
 
 impl Default for Feedback {
     fn default() -> Self {
-        Self { seen: AtomicBool::new(false), keyframe_wanted: AtomicBool::new(false), share: AtomicU32::new(1000), estimate: AtomicU32::new(0) }
+        Self { seen: AtomicBool::new(false), keyframe_wanted: AtomicBool::new(false), share: AtomicU32::new(1000), estimate: AtomicU32::new(0), changed: tokio::sync::Notify::new() }
     }
 }
 
@@ -159,6 +161,7 @@ pub(super) async fn read_feedback(mut packets: mpsc::UnboundedReceiver<RtcpPacke
                 continue;
             }
             feedback.seen.store(true, Ordering::Relaxed);
+            feedback.changed.notify_one();
         }
     }
 }

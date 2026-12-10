@@ -1,6 +1,5 @@
 // Per-device permissions, run commands, settings, the block list, starting at login.
 
-#[allow(unused_imports)]
 use super::*;
 
 /// Devices whose setup step (what they may do here) the user has not answered yet.
@@ -32,12 +31,14 @@ pub async fn set_permissions(permissions: serde_json::Value, state: State<'_, Ap
     Ok(true)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn get_commands(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     let commands = state.device_manager.stores.run_commands.lock().map_err(|e| e.to_string())?.all();
     serde_json::to_value(commands).map_err(|e| e.to_string()).map_err(LinkError::from)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn set_command(key: String, name: String, command: String, app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     // A stored command runs through the command interpreter when a paired device taps it, so a new or
@@ -67,6 +68,7 @@ pub async fn set_command(key: String, name: String, command: String, app: tauri:
     get_commands(state).await
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn remove_command(key: String, state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     state.device_manager.stores.run_commands.lock().map_err(|e| e.to_string())?.remove(&key);
@@ -74,6 +76,8 @@ pub async fn remove_command(key: String, state: State<'_, AppState>) -> CmdResul
     get_commands(state).await
 }
 
+// The phone runs no commands of its own (it only triggers a PC's), so it never picks one.
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn pick_command_file(app: tauri::AppHandle) -> CmdResult<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
@@ -165,7 +169,7 @@ pub async fn unblock_device(id: String, app: tauri::AppHandle, state: State<'_, 
     };
     let Some(label) = label else { return get_blocklist(state).await };
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-    let text = format!("Unblock {}? It will be able to find and contact this PC again.", label);
+    let text = format!("Unblock {}? It will be able to find and contact this device again.", label);
     let confirmed = on_dialog_thread(move || {
         app.dialog()
             .message(text)
@@ -182,15 +186,32 @@ pub async fn unblock_device(id: String, app: tauri::AppHandle, state: State<'_, 
     get_blocklist(state).await
 }
 
+// Open at login on the desktop (the system's autostart entry); on the phone, "Start with the phone": the core's
+// startAtBoot setting, which the boot receiver asks about (ffi.rs, starts_at_boot).
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn get_open_at_login(app: tauri::AppHandle) -> CmdResult<bool> {
     use tauri_plugin_autostart::ManagerExt;
     app.autolaunch().is_enabled().map_err(|e| e.to_string()).map_err(LinkError::from)
 }
 
+#[cfg(desktop)]
 #[tauri::command]
 pub async fn set_open_at_login(enabled: bool, app: tauri::AppHandle) -> CmdResult<()> {
     use tauri_plugin_autostart::ManagerExt;
     let launcher = app.autolaunch();
     if enabled { launcher.enable() } else { launcher.disable() }.map_err(|e| e.to_string()).map_err(LinkError::from)
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn get_open_at_login(state: State<'_, AppState>) -> CmdResult<bool> {
+    Ok(state.device_manager.stores.settings.lock().map_err(|e| e.to_string())?.get_bool("startAtBoot", true))
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn set_open_at_login(enabled: bool, state: State<'_, AppState>) -> CmdResult<()> {
+    state.device_manager.stores.settings.lock().map_err(|e| e.to_string())?.set_bool("startAtBoot", enabled);
+    Ok(())
 }

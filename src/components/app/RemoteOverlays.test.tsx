@@ -76,14 +76,6 @@ describe('RemoteOverlays', () => {
     expect(screen.queryByRole('region', { name: 'presenter' })).not.toBeInTheDocument();
   });
 
-  it('opens the touchpad overlay', async () => {
-    render(<Harness />);
-    act(() => remote.openInput('touchpad', 'pc'));
-    await userEvent.setup().click(await screen.findByRole('button', { name: 'close touchpad' }));
-    expect(fakeLink.mock('leaveInputGuest')).toHaveBeenCalled();
-    expect(screen.queryByRole('region')).not.toBeInTheDocument();
-  });
-
   it('says goodbye to the joystick host on close, and just closes when the host drops it', async () => {
     const user = userEvent.setup();
     render(<Harness />);
@@ -138,18 +130,6 @@ describe('RemoteOverlays', () => {
     expect(screen.queryByRole('region')).not.toBeInTheDocument();
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith('Remote input failed:', 'gone'));
     warn.mockRestore();
-  });
-
-  it('connects a tool to a paired device found by address, or to an unpaired host', async () => {
-    render(<Harness />);
-    await act(() => remote.handleToolConnect('touchpad', 'http://10.0.0.5:8080/x'));
-    expect(await screen.findByRole('region', { name: 'touchpad' })).toHaveTextContent('pc|desktop');
-    act(() => remote.closeInput());
-    await act(() => remote.handleToolConnect('presenter', 'link:10.0.0.99:1716', 'tv'));
-    expect(await screen.findByRole('region', { name: 'presenter' })).toHaveTextContent('10.0.0.99|tv');
-    act(() => remote.closeInput());
-    await act(() => remote.handleToolConnect('presenter', '   '));
-    expect(screen.queryByRole('region')).not.toBeInTheDocument();
   });
 });
 

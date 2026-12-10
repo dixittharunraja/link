@@ -6,13 +6,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::{Emitter, Manager};
-use tauri_plugin_notification::NotificationExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
 use crate::core::packet::LinkPacket;
+use crate::core::platform::{self, Platform};
 use crate::core::transport::DeviceManager;
 
 // File sharing between paired devices. Wire protocol shared with the Android core (LinkShare.java):
@@ -40,6 +39,10 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const SERVE_TIMEOUT: Duration = Duration::from_secs(60);
 const DONE_TIMEOUT: Duration = Duration::from_secs(3600);
+// Reaching the sender (TCP connect and TLS handshake), and the longest wait for the next bytes of a file.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_IDLE: Duration = Duration::from_secs(60);
+const NO_ROOM: &str = "There is not enough free space for these files";
 
 struct Incoming {
     device_id: String,
@@ -69,8 +72,15 @@ struct Outgoing {
 
 struct OutFile {
     name: String,
-    path: PathBuf,
+    source: OutSource,
     size: u64,
+}
+
+enum OutSource {
+    Path(PathBuf),
+    // A provider document, opened when it was offered: the caller's grant to read it may not outlive the screen
+    // that shared it, so the descriptor is held until it is sent.
+    Held(std::fs::File),
 }
 
 /// Offers in flight, both ways, by transfer id. Owned by DeviceManager (files.shares).
@@ -164,7 +174,7 @@ fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<OutFile>) {
         let name = format!("{}/{}", prefix, entry.file_name().to_string_lossy());
         if kind.is_file() {
             if let Ok(meta) = entry.metadata() {
-                out.push(OutFile { name, path: entry.path(), size: meta.len() });
+                out.push(OutFile { name, source: OutSource::Path(entry.path()), size: meta.len() });
             }
         } else if kind.is_dir() {
             walk(&entry.path(), &name, depth + 1, out);
@@ -172,17 +182,23 @@ fn walk(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<OutFile>) {
     }
 }
 
-// Files are sent as they are; a folder is sent with its structure. Links are not followed.
-fn collect(paths: Vec<PathBuf>) -> Vec<OutFile> {
+// Files are sent as they are; a folder is sent with its structure. Links are not followed. A provider
+// document is opened now. Blocking: the caller runs it off the runtime.
+fn collect(platform: &Platform, sources: Vec<String>) -> Vec<OutFile> {
     let mut out = Vec::new();
-    for path in paths {
+    for source in sources {
         if out.len() >= MAX_FILES {
             break;
         }
+        if platform::is_document(&source) {
+            out.extend(open_document(platform, &source));
+            continue;
+        }
+        let path = PathBuf::from(source);
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
         if meta.is_file() {
-            out.push(OutFile { name, path, size: meta.len() });
+            out.push(OutFile { name, source: OutSource::Path(path), size: meta.len() });
         } else if meta.is_dir() {
             walk(&path, &name, 1, &mut out);
         }
@@ -190,14 +206,40 @@ fn collect(paths: Vec<PathBuf>) -> Vec<OutFile> {
     out
 }
 
+/// A provider document, named by its provider and opened for the whole transfer. One with no length (a pipe,
+/// a virtual file) is copied to the cache first, so the offer states its real size.
+fn open_document(platform: &Platform, uri: &str) -> Option<OutFile> {
+    let named = platform.storage.describe(uri.to_string()).map(|d| d.name).filter(|n| !n.trim().is_empty());
+    let name = clean_component(&named.unwrap_or_else(|| uri.rsplit('/').next().unwrap_or_default().to_string()));
+    let file = platform::take_fd(platform.storage.open_document(uri.to_string(), false)?).ok()?;
+    let meta = file.metadata().ok()?;
+    if meta.is_file() {
+        return Some(OutFile { name, source: OutSource::Held(file), size: meta.len() });
+    }
+    let dir = platform.cache_dir.join("share-out");
+    std::fs::create_dir_all(&dir).ok()?;
+    let copy = dir.join(uuid::Uuid::new_v4().simple().to_string());
+    let size = std::io::copy(&mut &file, &mut std::fs::File::create(&copy).ok()?).ok();
+    let held = std::fs::File::open(&copy).ok();
+    // Removed now; the open handle still reads it, and nothing is left behind if the share never runs.
+    let _ = std::fs::remove_file(&copy);
+    Some(OutFile { name, source: OutSource::Held(held?), size: size? })
+}
+
 // Each tokio::fs read or write is a hop to the blocking pool, so the buffers are large enough to keep
 // those hops rare at LAN speeds.
 const IO_BUFFER: usize = 512 * 1024;
 
-async fn stream_files<W: AsyncWrite + Unpin>(files: &[OutFile], out: &mut W) -> Result<(), LinkError> {
+/// Sends the files' bytes in order. A receiver that takes nothing for `idle` ends the send, rather than holding
+/// it (and its files) open for good.
+async fn stream_files<W: AsyncWrite + Unpin>(files: Vec<OutFile>, out: &mut W, idle: Duration) -> Result<(), LinkError> {
+    let stalled = || LinkError::from("The other device stopped receiving");
     let mut buf = vec![0u8; IO_BUFFER];
     for f in files {
-        let mut file = tokio::fs::File::open(&f.path).await.map_err(|e| format!("Could not read {}: {}", f.name, e))?;
+        let mut file = match f.source {
+            OutSource::Path(path) => tokio::fs::File::open(&path).await.map_err(|e| format!("Could not read {}: {}", f.name, e))?,
+            OutSource::Held(file) => tokio::fs::File::from_std(file),
+        };
         let mut left = f.size;
         while left > 0 {
             let want = buf.len().min(left as usize);
@@ -205,17 +247,17 @@ async fn stream_files<W: AsyncWrite + Unpin>(files: &[OutFile], out: &mut W) -> 
             if n == 0 {
                 return Err(format!("{} changed while it was being sent", f.name).into());
             }
-            out.write_all(&buf[..n]).await.map_err(LinkError::other)?;
+            tokio::time::timeout(idle, out.write_all(&buf[..n])).await.map_err(|_| stalled())?.map_err(LinkError::other)?;
             left -= n as u64;
         }
     }
-    out.flush().await.map_err(LinkError::other)?;
-    out.shutdown().await.map_err(LinkError::other)
+    tokio::time::timeout(idle, out.flush()).await.map_err(|_| stalled())?.map_err(LinkError::other)?;
+    tokio::time::timeout(idle, out.shutdown()).await.map_err(|_| stalled())?.map_err(LinkError::other)
 }
 
 // Writes the incoming byte stream to disk as <name>.part files, renaming each when complete. Returns
-// the number of files written. A half-written file is removed on failure.
-async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<String>, u64)], dir: &Path) -> Result<usize, LinkError> {
+// the files written. A half-written file is removed on failure.
+async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<String>, u64)], dir: &Path, idle: Duration) -> Result<Vec<PathBuf>, LinkError> {
     // Resolve each top-level name once so a folder's files stay together.
     let mut tops: HashMap<String, String> = HashMap::new();
     for (parts, _) in files {
@@ -227,7 +269,7 @@ async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<Str
     }
 
     let mut buf = vec![0u8; IO_BUFFER];
-    let mut saved = 0;
+    let mut saved = Vec::new();
     for (parts, size) in files {
         let mut target = dir.join(&tops[&parts[0]]);
         for part in &parts[1..] {
@@ -245,7 +287,10 @@ async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<Str
             let mut left = *size;
             while left > 0 {
                 let want = buf.len().min(left as usize);
-                let n = reader.read(&mut buf[..want]).await.map_err(LinkError::other)?;
+                let n = tokio::time::timeout(idle, reader.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| LinkError::from("The other device stopped sending"))?
+                    .map_err(LinkError::other)?;
                 if n == 0 {
                     return Err("The connection closed before the file was complete".into());
                 }
@@ -259,7 +304,7 @@ async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<Str
         match result {
             Ok(()) => {
                 tokio::fs::rename(&part_path, &target).await.map_err(LinkError::other)?;
-                saved += 1;
+                saved.push(target);
             }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
@@ -270,17 +315,39 @@ async fn receive_to_disk<R: AsyncRead + Unpin>(reader: &mut R, files: &[(Vec<Str
     Ok(saved)
 }
 
+/// A TLS connection to a paired device's payload port, refused unless it presents the pinned certificate
+/// (`pinned`: its fingerprint). Reaching it and the handshake together must finish within `timeout`.
+pub(crate) async fn connect_pinned(
+    connector: &tokio_rustls::TlsConnector,
+    addr: std::net::SocketAddr,
+    pinned: &str,
+    timeout: Duration,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, LinkError> {
+    let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(LinkError::other)?;
+    let tls = tokio::time::timeout(timeout, async {
+        let stream = TcpStream::connect(addr).await.map_err(LinkError::other)?;
+        connector.connect(server_name, stream).await.map_err(LinkError::other)
+    })
+    .await
+    .map_err(|_| LinkError::from("The other device did not answer"))??;
+    check_pinned(&tls, pinned)?;
+    Ok(tls)
+}
+
 impl DeviceManager {
     async fn share_emit(&self, event: &str, payload: Value) {
-        if let Some(app) = self.app_handle().await {
-            let _ = app.emit(event, payload);
-        }
+        crate::core::events::emit(event, payload);
     }
 
     async fn share_toast(&self, title: &str, body: &str) {
-        if let Some(app) = self.app_handle().await {
-            let _ = app.notification().builder().title(title).body(body).show();
-        }
+        self.share_notify(title, body, None).await;
+    }
+
+    /// A notification through the platform (shown with no window open); tapping it opens `open` when given.
+    async fn share_notify(&self, title: &str, body: &str, open: Option<String>) {
+        let shell = self.platform().shell.clone();
+        let (title, body) = (title.to_string(), body.to_string());
+        platform::blocking(move || shell.notify(title, body, open)).await;
     }
 
     async fn share_status(&self, id: &str, device_id: &str, state: &str, message: &str) {
@@ -302,6 +369,7 @@ impl DeviceManager {
         let port = listener.local_addr().map_err(LinkError::other)?.port();
         let acceptor = self.tls_acceptor();
         let (tx, rx) = oneshot::channel();
+        let offer = self.offer_one_shot(port);
         tokio::spawn(async move {
             // Concurrent handshakes with a deadline each (core/pinned_accept.rs).
             let deadline = tokio::time::Instant::now() + SERVE_TIMEOUT;
@@ -309,34 +377,23 @@ impl DeviceManager {
                 let _ = tx.send(Err("The other device never connected".into()));
                 return;
             };
-            drop(listener);
-            let _ = tx.send(stream_files(&files, &mut tls).await);
+            drop((listener, offer));
+            let _ = tx.send(stream_files(files, &mut tls, READ_IDLE).await);
         });
         Ok((port, rx))
     }
 
     async fn connect_payload(self: &Arc<Self>, device_id: &str, port: u16) -> Result<tokio_rustls::client::TlsStream<TcpStream>, LinkError> {
-        let (host, pinned) = self.peer_endpoint(device_id).await.ok_or_else(|| "Missing host or pinned certificate for peer".to_string())?;
-        let stream = TcpStream::connect((host.as_str(), port)).await.map_err(LinkError::other)?;
-        let server_name = rustls::pki_types::ServerName::try_from("link.local".to_string()).map_err(LinkError::other)?;
-        let tls = self.tls_connector().connect(server_name, stream).await.map_err(LinkError::other)?;
-        let presented = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .map(|c| hex::encode(Sha256::digest(c.as_ref())))
-            .ok_or("Payload connection presented no certificate")?;
-        if presented != pinned {
-            return Err("Payload connection certificate does not match pinned device — refusing transfer".into());
-        }
-        Ok(tls)
+        let (_, pinned) = self.peer_endpoint(device_id).await.ok_or_else(|| "Missing host or pinned certificate for peer".to_string())?;
+        let addr = self.one_shot_endpoint(device_id, port).await.ok_or("The other device is not connected")?;
+        connect_pinned(&self.tls_connector(), addr, &pinned, CONNECT_TIMEOUT).await
     }
 
     /// Offers files or folders to a paired device and, once it accepts, streams them. Returns the
     /// transfer id right away; progress and the outcome arrive as notifications.
-    pub async fn send_files(self: &Arc<Self>, device_id: &str, paths: Vec<PathBuf>) -> Result<String, LinkError> {
-        let files = tokio::task::spawn_blocking(move || collect(paths)).await.map_err(LinkError::other)?;
+    pub async fn send_files(self: &Arc<Self>, device_id: &str, sources: Vec<String>) -> Result<String, LinkError> {
+        let platform = self.platform();
+        let files = platform::blocking(move || collect(&platform, sources)).await.unwrap_or_default();
         if files.is_empty() {
             return Err("There is nothing to send".into());
         }
@@ -396,6 +453,7 @@ impl DeviceManager {
             return Err(match answer.reason.as_str() {
                 "permission" => format!("{} does not allow file transfers from this PC", name),
                 "expired" => format!("{} did not respond in time", name),
+                "space" => format!("{} does not have enough free space", name),
                 "invalid" => format!("{} could not read the file list", name),
                 _ => format!("{} declined the files", name),
             }
@@ -468,17 +526,31 @@ impl DeviceManager {
         let count = files.len();
         lock(&self.files.shares.incoming).insert(id.clone(), Incoming { device_id: from.to_string(), device_name: device_name.clone(), files, total, save_dir: None });
 
+        // A phone or TV takes the files into its download folder: it may have no screen open to ask on, and the
+        // sender already holds this device's file-access switch. The desktop asks (below).
+        if self.identity.device_type != "desktop" {
+            let dir = self.platform().save_dir.clone();
+            let accepted = match tokio::fs::create_dir_all(&dir).await {
+                Ok(()) => self.accept_share(&id, &dir.display().to_string()).await,
+                Err(e) => Err(LinkError::other(e)),
+            };
+            if let Err(e) = accepted {
+                let reason = if e.message == NO_ROOM { "space" } else { "declined" };
+                if lock(&self.files.shares.incoming).remove(&id).is_some() {
+                    reject(reason).await;
+                }
+            } else {
+                self.share_toast(&format!("Receiving files from {}", device_name), &plural(count)).await;
+            }
+            return;
+        }
+
         self.share_emit(
             "share-offer",
             json!({ "transferId": id, "deviceId": from, "deviceName": device_name, "count": count, "totalSize": total, "names": names }),
         )
         .await;
-        if let Some(app) = self.app_handle().await
-            && let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+        crate::core::events::show_main_window();
         self.share_toast(&format!("{} wants to send you files", device_name), &format!("{} · open Link to accept", plural(count))).await;
 
         // Refuse the offer if nobody answers, so the sender is not left waiting.
@@ -507,6 +579,10 @@ impl DeviceManager {
         let dir = PathBuf::from(save_dir);
         if !dir.is_dir() {
             return Err("That folder does not exist".into());
+        }
+        let total = lock(&self.files.shares.incoming).get(id).map(|i| i.total).ok_or_else(|| "This offer has expired".to_string())?;
+        if !platform::has_room(&self.platform(), &dir, total).await {
+            return Err(NO_ROOM.into());
         }
         let device_id = {
             let mut map = lock(&self.files.shares.incoming);
@@ -584,17 +660,22 @@ impl DeviceManager {
         self.share_status(&id, from, "receiving", &format!("Receiving {} from {}", plural(files.len()), device_name)).await;
         let result = async {
             let mut tls = self.connect_payload(from, port).await?;
-            let saved = receive_to_disk(&mut tls, &files, &dir).await?;
-            Ok::<usize, LinkError>(saved)
+            receive_to_disk(&mut tls, &files, &dir, READ_IDLE).await
         }
         .await;
 
         match result {
             Ok(saved) => {
-                let _ = self.send_link_packet(from, LinkPacket::new(DONE, json!({ "transferId": id, "ok": true, "saved": saved }))).await;
-                let message = format!("Received {} from {}", plural(saved), device_name);
+                let count = saved.len();
+                let _ = self.send_link_packet(from, LinkPacket::new(DONE, json!({ "transferId": id, "ok": true, "saved": count }))).await;
+                let message = format!("Received {} from {}", plural(count), device_name);
                 self.share_emit("share-status", json!({ "transferId": id, "deviceId": from, "state": "received", "message": message, "savedTo": dir.display().to_string(), "bytes": total })).await;
-                self.share_toast("Files received", &format!("{} saved to {}", plural(saved), dir.display())).await;
+                let saved: Vec<String> = saved.iter().map(|p| p.display().to_string()).collect();
+                // A single file opens from the notification; several open the app.
+                let open = if count == 1 { saved.first().cloned() } else { None };
+                let storage = self.platform().storage.clone();
+                platform::blocking(move || saved.into_iter().for_each(|p| storage.media_saved(p))).await;
+                self.share_notify("Files received", &format!("{} saved to {}", plural(count), dir.display()), open).await;
             }
             Err(error) => {
                 let _ = self.send_link_packet(from, LinkPacket::new(DONE, json!({ "transferId": id, "ok": false, "saved": 0, "error": error.message }))).await;
@@ -603,6 +684,21 @@ impl DeviceManager {
             }
         }
     }
+}
+
+/// Refuses a payload connection whose certificate is not the paired device's (SHA-256, hex).
+pub(crate) fn check_pinned<IO>(tls: &tokio_rustls::client::TlsStream<IO>, pinned: &str) -> Result<(), LinkError> {
+    let presented = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .map(|c| hex::encode(Sha256::digest(c.as_ref())))
+        .ok_or("Payload connection presented no certificate")?;
+    if presented != pinned {
+        return Err("Payload connection certificate does not match pinned device — refusing transfer".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -641,23 +737,50 @@ mod tests {
         std::fs::write(src.join("one.txt"), b"hello").unwrap();
         std::fs::write(src.join("album").join("two.bin"), vec![7u8; 300_000]).unwrap();
 
-        let files = collect(vec![src.join("one.txt"), src.join("album")]);
+        let files = collect(&Platform::default(), vec![src.join("one.txt").display().to_string(), src.join("album").display().to_string()]);
         assert_eq!(files.len(), 2);
-        let mut wire = Vec::new();
-        stream_files(&files, &mut wire).await.unwrap();
         let listing: Vec<(Vec<String>, u64)> = files.iter().map(|f| (safe_relative(&f.name).unwrap(), f.size)).collect();
-        let saved = receive_to_disk(&mut wire.as_slice(), &listing, &dst).await.unwrap();
-        assert_eq!(saved, 2);
+        let mut wire = Vec::new();
+        stream_files(files, &mut wire, READ_IDLE).await.unwrap();
+        let saved = receive_to_disk(&mut wire.as_slice(), &listing, &dst, READ_IDLE).await.unwrap();
+        assert_eq!(saved.len(), 2);
         assert_eq!(std::fs::read(dst.join("one.txt")).unwrap(), b"hello");
         assert_eq!(std::fs::read(dst.join("album").join("two.bin")).unwrap().len(), 300_000);
 
         // A truncated stream fails and leaves no .part file behind.
         let dst2 = dst.join("again");
         std::fs::create_dir_all(&dst2).unwrap();
-        let err = receive_to_disk(&mut &wire[..100], &listing, &dst2).await;
+        let err = receive_to_disk(&mut &wire[..100], &listing, &dst2, READ_IDLE).await;
         assert!(err.is_err());
         assert!(std::fs::read_dir(&dst2).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn a_payload_sender_that_stalls_mid_file_times_out() {
+        let dst = std::env::temp_dir().join(format!("link-share-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dst).unwrap();
+        let (mut sender, mut receiver) = tokio::io::duplex(1024);
+        sender.write_all(b"half").await.unwrap();
+        let listing = vec![(vec!["big.bin".to_string()], 1_000u64)];
+        // The sender stays connected and sends nothing more.
+        let result = tokio::time::timeout(Duration::from_secs(5), receive_to_disk(&mut receiver, &listing, &dst, Duration::from_millis(200))).await;
+        assert!(matches!(result, Ok(Err(_))), "the receive ends with an error, not a hang");
+        drop(sender);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn a_receiver_that_stops_reading_times_the_sender_out() {
+        let src = std::env::temp_dir().join(format!("link-share-stalled-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("big.bin"), vec![1u8; 300_000]).unwrap();
+        let files = collect(&Platform::default(), vec![src.join("big.bin").display().to_string()]);
+        // The receiver stays connected and reads nothing.
+        let (mut sender, _receiver) = tokio::io::duplex(1024);
+        let result = tokio::time::timeout(Duration::from_secs(5), stream_files(files, &mut sender, Duration::from_millis(200))).await;
+        assert!(matches!(result, Ok(Err(_))), "the send ends with an error, not a hang");
+        let _ = std::fs::remove_dir_all(&src);
     }
 }

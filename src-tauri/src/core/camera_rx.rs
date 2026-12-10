@@ -41,8 +41,15 @@ use webrtc::peer_connection::{
 };
 
 use crate::core::packet::LinkPacket;
-use crate::core::plugins::vcam::{self, HEIGHT, WIDTH};
+use crate::core::platform::VirtualCamera;
 use crate::core::transport::DeviceManager;
+
+/// The virtual camera's size, fixed when it is created: 1080p, what the phone sends while an app reads the
+/// camera (Quality).
+pub const WIDTH: u32 = 1920;
+pub const HEIGHT: u32 = 1080;
+/// How long after a decoded picture the stream still counts as live.
+const LIVE_FOR: Duration = Duration::from_secs(1);
 
 /// How long to wait for ICE gathering before answering with whatever was found.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(3);
@@ -192,6 +199,8 @@ impl Quality {
 pub struct Status {
     offered: AtomicBool,
     error: Mutex<Option<String>>,
+    /// When the decoder last finished a picture.
+    last_picture: Mutex<Option<Instant>>,
 }
 
 impl Status {
@@ -206,15 +215,15 @@ impl Status {
     pub fn to_json(&self) -> Value {
         json!({
             "offered": self.offered.load(Ordering::Relaxed),
-            "live": vcam::native_frames_flowing(),
+            "live": self.last_picture.lock().ok().and_then(|at| *at).is_some_and(|at| at.elapsed() < LIVE_FOR),
             "error": self.error.lock().ok().and_then(|e| e.clone()),
         })
     }
 }
 
-/// Whether this PC can decode a phone's camera itself: it needs the H.264 component.
-pub fn available(config_dir: &std::path::Path) -> bool {
-    cfg!(windows) && crate::core::openh264_lib::is_installed(config_dir)
+/// Whether this PC can decode a phone's camera itself: it needs a virtual webcam to feed and the H.264 component.
+pub fn available(camera: &dyn crate::core::platform::VirtualCamera, config_dir: &std::path::Path) -> bool {
+    camera.supported() && crate::core::openh264_lib::is_installed(config_dir)
 }
 
 pub enum CamSignal {
@@ -352,12 +361,13 @@ async fn session_inner(
     let (frames_tx, frames_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(FRAME_QUEUE);
     let config_dir = manager.stores.config_dir.clone();
     let decode_status = status.clone();
+    let camera = manager.platform().drivers.camera.clone();
     // The decoder reports whether a program reads the webcam whenever that changes, and the phone is
     // asked for the quality that needs (Quality).
     let (webcam_tx, mut webcam_rx) = mpsc::unbounded_channel::<bool>();
     std::thread::Builder::new()
         .name("link-camera-decode".into())
-        .spawn(move || decode_loop(config_dir, frames_rx, decode_status, webcam_tx))
+        .spawn(move || decode_loop(config_dir, frames_rx, decode_status, webcam_tx, camera))
         .map_err(|e| format!("could not start the decoder: {e}"))?;
 
     let (gathered_tx, mut gathered_rx) = mpsc::unbounded_channel();
@@ -620,7 +630,7 @@ fn has_keyframe(unit: &[u8]) -> bool {
 
 /// Decodes pictures and sends each to the camera. When several are waiting, all are decoded (later ones
 /// depend on earlier ones) but only the newest is drawn, so a slow moment never turns into lasting delay.
-fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Status>, webcam: mpsc::UnboundedSender<bool>) {
+fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Status>, webcam: mpsc::UnboundedSender<bool>, camera: Arc<dyn VirtualCamera>) {
     let mut reported: Option<bool> = None;
     let api = match crate::core::openh264_lib::load_api(&config_dir) {
         Ok(api) => api,
@@ -653,7 +663,10 @@ fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Sta
                     let (width, height) = yuv.dimensions();
                     // Every picture is decoded (later ones depend on it), but turning it into a camera
                     // frame is only worth it while some program is reading the camera.
-                    let to_camera = vcam::want_native_frame();
+                    if let Ok(mut at) = status.last_picture.lock() {
+                        *at = Some(Instant::now());
+                    }
+                    let to_camera = camera.connected();
                     if reported != Some(to_camera) {
                         reported = Some(to_camera);
                         let _ = webcam.send(to_camera);
@@ -664,7 +677,7 @@ fn decode_loop(config_dir: PathBuf, pictures: Receiver<Vec<u8>>, status: Arc<Sta
                         yuv.write_rgb8(&mut rgb);
                         compose_bgr(&rgb, width as u32, height as u32, &mut bgr, compose_now());
                         if to_camera
-                            && let Err(e) = vcam::send_bgr_frame(&bgr) {
+                            && let Err(e) = camera.send_bgr(&bgr) {
                                 errors += 1;
                                 if errors <= 3 {
                                     log::warn!("[CameraRx] frame not sent: {e}");
@@ -860,7 +873,6 @@ mod tests {
     /// The receiving chain without a phone: encode 720p H.264, cut it into RTP-sized payloads the way a
     /// sender does, put it back together the way `read_video` does, decode it and place it on the camera
     /// frame. Uses the H.264 component installed for the app; skipped when this PC does not have it.
-    #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn a_packetized_stream_decodes_and_lands_on_the_camera_frame() {
         use bytes::Bytes;

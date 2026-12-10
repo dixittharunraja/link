@@ -22,7 +22,7 @@ const DPAD: Record<Direction, { bit: number; glyph: string }> = {
 };
 
 const FACE_BITS: Record<Face, number> = { a: BTN.A, b: BTN.B, x: BTN.X, y: BTN.Y };
-const FACE_LABELS: Record<Skin, Record<Face, string>> = {
+export const FACE_LABELS: Record<Skin, Record<Face, string>> = {
   xbox: { a: 'A', b: 'B', x: 'X', y: 'Y' },
   ps: { a: '✕', b: '○', x: '□', y: '△' },
 };
@@ -41,7 +41,7 @@ const DPAD_FONT = 15;
 const FACE_CELL = 48;
 const FACE_FONT = 16;
 
-const hold = (pad: PadInput, bit: number) => ({ onDown: () => pad.button(bit, true), onUp: () => pad.button(bit, false) });
+const hold = (pad: PadInput, bit: number) => ({ bit, onDown: () => pad.button(bit, true), onUp: () => pad.button(bit, false) });
 
 interface PieceProps {
   pad: PadInput;

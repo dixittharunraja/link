@@ -1,22 +1,22 @@
 // The virtual webcam and the H.264 component it may need.
 
-#[allow(unused_imports)]
 use super::*;
 
 #[tauri::command]
-pub fn vcam_status(app: tauri::AppHandle) -> serde_json::Value {
-    crate::core::plugins::vcam::status(&app)
+pub fn vcam_status(state: State<'_, AppState>) -> serde_json::Value {
+    state.device_manager.platform().drivers.camera.status()
 }
 
 #[tauri::command]
-pub async fn vcam_start(app: tauri::AppHandle) -> CmdResult<serde_json::Value> {
+pub async fn vcam_start(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     // Registration waits on a UAC prompt, so it must not run on the async executor.
-    tokio::task::spawn_blocking(move || crate::core::plugins::vcam::start(&app)).await.map_err(|e| LinkError::from(e.to_string()))?
+    let camera = state.device_manager.platform().drivers.camera.clone();
+    tokio::task::spawn_blocking(move || camera.start()).await.map_err(|e| LinkError::from(e.to_string()))?
 }
 
 #[tauri::command]
-pub fn vcam_stop() {
-    crate::core::plugins::vcam::stop();
+pub fn vcam_stop(state: State<'_, AppState>) {
+    state.device_manager.platform().drivers.camera.stop();
 }
 
 /// Starts receiving a phone's camera natively (no WebView, no JPEG); fails when the H.264 component is
@@ -53,14 +53,14 @@ pub fn camera_preview_frame(since: u64) -> tauri::ipc::Response {
 
 /// Opens the virtual camera if it is already installed (never prompts for administrator rights).
 #[tauri::command]
-pub fn vcam_open(app: tauri::AppHandle) -> CmdResult<serde_json::Value> {
-    crate::core::plugins::vcam::open(&app)
+pub fn vcam_open(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
+    state.device_manager.platform().drivers.camera.open()
 }
 
 /// Whether another program currently has the virtual camera open.
 #[tauri::command]
-pub fn vcam_connected() -> bool {
-    crate::core::plugins::vcam::connected()
+pub fn vcam_connected(state: State<'_, AppState>) -> bool {
+    state.device_manager.platform().drivers.camera.connected()
 }
 
 /// Lets the UI write a line to the app log (Link.log), for diagnosing the virtual camera.

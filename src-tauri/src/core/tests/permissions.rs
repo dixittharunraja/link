@@ -4,7 +4,7 @@
 use serde_json::json;
 
 use super::helpers::TempDir;
-use crate::core::permissions::{PairRoute, PermissionStore, ALL_PERMISSION_KEYS, IMPLEMENTED_KEYS, RECOMMENDED_KEYS, UNGATED_KEYS};
+use crate::core::permissions::{implemented, PairRoute, PermissionStore, ALL_PERMISSION_KEYS, CORE_KEYS, RECOMMENDED_KEYS, UNGATED_KEYS};
 
 const PHONE: &str = "phone-0123456789abcdef0123456789ab";
 
@@ -91,7 +91,7 @@ fn turning_a_switch_off_blocks_that_feature_only() {
 
     assert!(!store.check(PHONE, "fileaccess"));
     assert!(store.check(PHONE, "clipboard"), "other switches are untouched");
-    assert!(!store.effective(PHONE).contains(&"fileaccess".to_string()));
+    assert!(!store.effective(PHONE, &implemented(&[])).contains(&"fileaccess".to_string()));
 
     let reloaded = PermissionStore::load(dir.path());
     assert!(!reloaded.check(PHONE, "fileaccess"), "the change is saved");
@@ -123,12 +123,15 @@ fn effective_lists_only_features_this_pc_implements() {
     let dir = TempDir::new("perm-effective");
     let mut store = PermissionStore::load(dir.path());
     store.init_defaults(PHONE, PairRoute::Here);
-    let effective = store.effective(PHONE);
+    let keys = implemented(&["systemvolume".to_string(), "lock".to_string(), "nonsense".to_string()]);
+    assert!(keys.iter().all(|k| ALL_PERMISSION_KEYS.contains(&k.as_str())), "only known keys are advertised");
+    assert!(CORE_KEYS.iter().all(|k| keys.contains(&k.to_string())));
+    let effective = store.effective(PHONE, &keys);
     for key in &effective {
-        assert!(IMPLEMENTED_KEYS.contains(&key.as_str()), "{key} is advertised but not implemented");
+        assert!(keys.contains(key), "{key} is advertised but not implemented");
     }
     // A device paired here gets the implemented features that are simple controls or in the Recommended set.
-    let expected = IMPLEMENTED_KEYS.iter().filter(|k| UNGATED_KEYS.contains(k) || RECOMMENDED_KEYS.contains(k)).count();
+    let expected = keys.iter().filter(|k| UNGATED_KEYS.contains(&k.as_str()) || RECOMMENDED_KEYS.contains(&k.as_str())).count();
     assert_eq!(effective.len(), expected);
 }
 
@@ -142,18 +145,36 @@ fn a_corrupt_permissions_file_denies_rather_than_crashes() {
 }
 
 #[test]
-fn devices_stored_before_the_setup_step_keep_their_access_once() {
-    let dir = TempDir::new("perm-carry-over");
-    // The old rule: a key with no value was on. This device had only clipboard switched off.
+fn a_record_missing_keys_keeps_them_off() {
+    // No carry-over from the old "unset means on" rule: installed copies are not kept compatible.
+    let dir = TempDir::new("perm-no-carry-over");
     std::fs::write(dir.path().join("device-permissions.json"), json!({ PHONE: { "clipboard": false } }).to_string()).unwrap();
     let store = PermissionStore::load(dir.path());
-    assert!(!store.check(PHONE, "clipboard"), "an explicit off is kept");
-    assert!(store.check(PHONE, "fileaccess"), "what was on by omission is written out as on");
-    assert!(!store.is_setup_pending(PHONE));
+    assert!(!store.check(PHONE, "fileaccess"));
+    assert!(!dir.path().join("permission-model-v2").exists(), "no migration marker");
+}
 
-    // Only once: after that, a key with no value stays off across restarts.
-    drop(store);
-    std::fs::write(dir.path().join("device-permissions.json"), json!({ "tv-1": {} }).to_string()).unwrap();
+#[test]
+fn forgetting_a_device_also_drops_its_pending_setup() {
+    let dir = TempDir::new("perm-forget-setup");
+    let mut store = PermissionStore::load(dir.path());
+    store.init_defaults(PHONE, PairRoute::Here);
+    assert!(store.is_setup_pending(PHONE));
+    store.delete(PHONE);
+    assert!(!store.is_setup_pending(PHONE));
+}
+
+#[test]
+fn a_non_boolean_stored_value_counts_as_off() {
+    let dir = TempDir::new("perm-non-bool");
+    std::fs::write(dir.path().join("device-permissions.json"), json!({ PHONE: { "fileaccess": "yes", "clipboard": 1 } }).to_string()).unwrap();
     let store = PermissionStore::load(dir.path());
-    assert!(!store.check("tv-1", "fileaccess"));
+    assert!(!store.check(PHONE, "fileaccess"));
+    assert!(!store.check(PHONE, "clipboard"));
+}
+
+#[test]
+fn the_seeded_keys_have_no_duplicates() {
+    let unique: std::collections::BTreeSet<_> = ALL_PERMISSION_KEYS.iter().collect();
+    assert_eq!(unique.len(), ALL_PERMISSION_KEYS.len());
 }

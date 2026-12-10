@@ -99,8 +99,8 @@ const DevicePermissionsModal: React.FC<DevicePermissionsModalProps> = ({
           />
 
           {/* Low-risk features (lock, volume, media, presenter, touchpad, flashlight, DND) are
-              always allowed for a paired device (UNGATED_KEYS in core/permissions.rs and
-              LinkDevicePermissions.java), so they have no toggle. */}
+              always allowed for a paired device (UNGATED_KEYS in core/permissions.rs), so they
+              have no toggle. */}
           <ToggleRow
             title={t('devices.perm.files')}
             description={t('devices.perm.filesDesc')}

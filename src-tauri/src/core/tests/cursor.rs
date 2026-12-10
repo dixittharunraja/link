@@ -1,7 +1,7 @@
 // The mouse pointer drawn into captured frames: its shape is recovered from the pointer drawn over
 // black and over white, then blended into the frame (BGRA, as captured) at the pointer's position.
 
-use crate::core::cursor::{blend, shape_from, Px, Shape};
+use crate::core::platform::windows::cursor::{blend, shape_from, Px, Shape};
 
 fn bgra(b: u8, g: u8, r: u8) -> [u8; 4] {
     [b, g, r, 255]

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::core::guest::{close_with, connect_guest_client, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_REJECTED, CLOSE_UNKNOWN_JOIN};
+use crate::core::guest::{first_message, release_client, close_with, connect_guest_client, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_REJECTED, CLOSE_UNKNOWN_JOIN};
 use crate::core::handlers::{place_on_monitor, remote_control_lines};
 
 use crate::core::rtc_share;
@@ -65,23 +65,15 @@ struct InputGuest {
 pub struct InputGuests {
     admitted: Mutex<HashMap<String, InputGuest>>,
     client: Mutex<Option<mpsc::Sender<ClientCmd>>>,
+    /// The host this device joined as a guest and was let in by: its address and the token our input to it
+    /// is sealed with. Cleared when the session ends.
+    joined: Mutex<Option<(String, String)>>,
 }
 
 impl InputGuests {
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<String, InputGuest>) -> T) -> Option<T> {
         self.admitted.lock().ok().map(|mut m| f(&mut m))
     }
-}
-
-async fn read_join(guest: &mut GuestSocket) -> Option<Value> {
-    while let Some(Ok(message)) = guest.ws.next().await {
-        match message {
-            Message::Text(text) => return serde_json::from_str(text.as_str()).ok(),
-            Message::Close(_) => return None,
-            _ => {}
-        }
-    }
-    None
 }
 
 /// A remote-control guest's screen-share session. Dropping it ends the session.
@@ -121,13 +113,31 @@ async fn start_share(
         Some(screen) => (rtc_share::Display::Extended, screen),
         None => (rtc_share::Display::Primary, Arc::new(AtomicU32::new(0))),
     };
-    let task = tokio::spawn(rtc_share::run(manager.clone(), viewer, display, screen, rtc_share::viewport_from_request(request), signals_rx));
+    let task = tokio::spawn(rtc_share::run(manager.clone(), viewer, display.source(), screen, rtc_share::viewport_from_request(request), signals_rx, None));
     // Replacing an older session ends it.
     *share = Some(GuestShare { task, started: Instant::now(), signals });
 }
 
+/// Why a guest asking for `mode` is refused by this kind of device, before any PIN: a close code and reason.
+/// Extending a screen makes a new display, which only a desktop can.
+/// `asks_before_sharing`: this device's user starts every share of its screen (a phone), so no guest views or steers it.
+pub(crate) fn refusal(mode: &str, host_type: &str, asks_before_sharing: bool) -> Option<(u16, &'static str)> {
+    if mode == "extendscreen" && host_type != "desktop" {
+        return Some((CLOSE_NOT_A_DESKTOP, "extending a screen needs a desktop host"));
+    }
+    (mode == "remotecontrol" && asks_before_sharing).then_some((CLOSE_SHARED_BY_ITS_USER, "this device's screen is shared from the device itself"))
+}
+
+/// The message that lets a guest in: its mode, this device's type, and the token its UDP input is sealed with.
+pub(crate) fn admitted_message(mode: &str, token: &str, host_type: &str) -> Value {
+    json!({ "type": "admitted", "mode": mode, "hostDeviceType": host_type, "inputToken": token })
+}
+
+const CLOSE_NOT_A_DESKTOP: u16 = 4011;
+const CLOSE_SHARED_BY_ITS_USER: u16 = 4012;
+
 async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
-    let Some(first) = read_join(&mut guest).await else {
+    let Some(first) = first_message(&mut guest).await else {
         return close_with(&mut guest.ws, CLOSE_MALFORMED, "malformed first message").await;
     };
     if first["type"].as_str() != Some("join-guest") {
@@ -139,6 +149,9 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
         Some("extendscreen") => "extendscreen",
         _ => "touchpad",
     };
+    if let Some((code, reason)) = refusal(mode, &manager.identity.device_type, manager.platform().video.asks_before_sharing()) {
+        return close_with(&mut guest.ws, code, reason).await;
+    }
     // Extending is remote control of an extra screen made for this guest, so it shares that path.
     let streams = matches!(mode, "remotecontrol" | "extendscreen");
     // A paired device is let in without the PIN, but only while its own switch for the mode is on; the
@@ -188,7 +201,7 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
         guests.insert(guest.remote_ip.clone(), InputGuest { id: id.clone(), name: name.clone(), mode, token: token.clone(), device_id: paired_id.clone(), kick: kick_tx });
     });
     manager.net.input_relay.input_tokens_changed();
-    send_json(&mut guest.ws, json!({ "type": "admitted", "mode": mode, "hostDeviceType": "desktop", "inputToken": token })).await;
+    send_json(&mut guest.ws, admitted_message(mode, &token, &manager.identity.device_type)).await;
     manager.emit_event("input-guest-roster-changed", Value::Null).await;
 
     // The screen-share session's signalling on its way to the guest, and the session itself.
@@ -222,7 +235,7 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
                                 continue;
                             }
                             for line in remote_control_lines(body) {
-                                manager.effects().input(&place_on_monitor(line, monitor));
+                                manager.effects().input(&manager, &place_on_monitor(line, monitor));
                             }
                         }
                         Some("link.remotecontrol.signal") => match body["type"].as_str() {
@@ -261,8 +274,8 @@ async fn connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
                     log::info!("Input guest {} idle for {:?}; dropping it", guest.remote_ip, GUEST_IDLE);
                     // A guest that vanished mid-drag must not leave the button held down.
                     if mode != "presenter" {
-                        manager.effects().input("release left");
-                        manager.effects().input("touch false");
+                        manager.effects().input(&manager, "release left");
+                        manager.effects().input(&manager, "touch false");
                     }
                     break;
                 }
@@ -383,6 +396,7 @@ impl DeviceManager {
             None => self.paired_device_at(&ip).await,
         };
         if let Some(device_id) = paired_id {
+            self.stop_screen_share(&device_id).await;
             self.clear_input_activity(&device_id).await;
             let _ = self.send_packet(&device_id, "link.input.kicked", json!({})).await;
             self.rotate_input_token(&device_id).await;
@@ -425,6 +439,8 @@ impl DeviceManager {
         send_json(&mut ws, json!({ "type": "join-guest", "deviceName": name, "mode": mode })).await;
 
         let (tx, mut commands) = mpsc::channel(32);
+        // A session ending late (a join replaced it) must not clear the newer one: it clears only its own.
+        let mine = tx.downgrade();
         self.features.input_guests.client.lock().map(|mut c| *c = Some(tx)).ok();
         let manager = self.clone();
         tokio::spawn(async move {
@@ -439,9 +455,14 @@ impl DeviceManager {
                         Some(Ok(Message::Text(text))) => {
                             let Ok(msg) = serde_json::from_str::<Value>(text.as_str()) else { continue };
                             match msg["type"].as_str() {
-                                Some("admitted") => manager.emit_event("input-guest-admitted", json!({
-                                    "mode": msg["mode"], "host": peer.ip().to_string(), "hostDeviceType": msg["hostDeviceType"],
-                                })).await,
+                                Some("admitted") => {
+                                    if let Some(token) = msg["inputToken"].as_str() {
+                                        manager.admit_guest_session(&peer.ip().to_string(), token);
+                                    }
+                                    manager.emit_event("input-guest-admitted", json!({
+                                        "mode": msg["mode"], "host": peer.ip().to_string(), "hostDeviceType": msg["hostDeviceType"],
+                                    })).await;
+                                }
                                 // Remote control: the host's WebRTC signalling for the viewer.
                                 Some("packet") => manager.emit_event("input-guest-packet", json!({ "packetType": msg["packetType"], "body": msg["body"] })).await,
                                 _ => {}
@@ -466,17 +487,38 @@ impl DeviceManager {
                     }
                 }
             };
-            manager.features.input_guests.client.lock().map(|mut c| *c = None).ok();
+            let current = release_client(&manager.features.input_guests.client, &mine);
+            if !current {
+                return;
+            }
+            manager.features.input_guests.joined.lock().map(|mut j| *j = None).ok();
             manager.emit_event("input-guest-closed", json!({ "reason": reason })).await;
         });
         Ok(())
     }
 
     pub async fn leave_input_guest(&self) {
+        self.features.input_guests.joined.lock().map(|mut j| *j = None).ok();
         let session = self.features.input_guests.client.lock().ok().and_then(|mut c| c.take());
         if let Some(tx) = session {
             let _ = tx.send(ClientCmd::Leave).await;
         }
+    }
+
+    /// A host let this device in as a guest: input to `host` is sealed with `token` until the session ends.
+    pub(crate) fn admit_guest_session(&self, host: &str, token: &str) {
+        self.features.input_guests.joined.lock().map(|mut j| *j = Some((host.to_string(), token.to_string()))).ok();
+    }
+
+    /// The token of the host joined as a guest, if any.
+    pub(crate) fn joined_guest_token(&self) -> Option<String> {
+        self.features.input_guests.joined.lock().ok()?.as_ref().map(|(_, token)| token.clone())
+    }
+
+    /// The token of the host joined as a guest, when `host` is it.
+    pub(crate) fn guest_session_token(&self, host: &str) -> Option<String> {
+        let joined = self.features.input_guests.joined.lock().ok()?;
+        joined.as_ref().filter(|(h, _)| h == host).map(|(_, token)| token.clone())
     }
 
     pub async fn send_input_guest_packet(&self, packet_type: String, body: Value) {

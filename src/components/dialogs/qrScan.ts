@@ -1,17 +1,26 @@
 // The non-visual half of the QR scanner: which camera to open, how a frame is decoded, and what a decoded
 // code means. Kept apart from ScannerModal.tsx so the component is only layout.
-import type jsQRFn from 'jsqr';
+import type { readBarcodes as ReadBarcodes } from 'zxing-wasm/reader';
 import { parseToolQr } from '../../utils/qr';
 import { link } from '../../bridge/link';
 
-// jsQR is the fallback decoder for webviews without BarcodeDetector, so it is loaded only when a scanner needs it.
-let jsQRModule: Promise<typeof jsQRFn> | null = null;
-export function loadJsQR(): Promise<typeof jsQRFn> {
-  jsQRModule ??= import('jsqr').then((m) => (m as { default?: typeof jsQRFn }).default ?? (m as unknown as typeof jsQRFn)).catch((err) => {
-    jsQRModule = null; // let the next frame retry
-    throw err;
-  });
-  return jsQRModule;
+// The decoder every device shares where no system scanner is used (PCs, TVs, phones without Play services): ZXing
+// compiled to WebAssembly, far quicker and more tolerant of blur, angle and dense codes than a JavaScript decoder.
+// Its .wasm ships inside the app and is loaded from there, never from the internet, and only once a scanner opens.
+let decoder: Promise<typeof ReadBarcodes> | null = null;
+export function loadDecoder(): Promise<typeof ReadBarcodes> {
+  decoder ??= Promise.all([import('zxing-wasm/reader'), import('zxing-wasm/reader/zxing_reader.wasm?url')])
+    .then(([zxing, wasm]) => {
+      zxing.prepareZXingModule({
+        overrides: { locateFile: (path: string, prefix: string) => (path.endsWith('.wasm') ? wasm.default : prefix + path) },
+      });
+      return zxing.readBarcodes;
+    })
+    .catch((err) => {
+      decoder = null; // let the next frame retry
+      throw err;
+    });
+  return decoder;
 }
 
 /** What a scanned code points at: a whole pairing code, a tool's addresses, or a bare host. */
@@ -115,16 +124,15 @@ export function frameSize(width: number, height: number): { w: number; h: number
     : { w: Math.round((width * MAX_FRAME_DIM) / height), h: MAX_FRAME_DIM };
 }
 
-/** Decodes one video frame with jsQR through `canvas`; null when the frame holds no readable code. */
-export async function decodeWithJsQR(video: HTMLVideoElement, canvas: HTMLCanvasElement): Promise<string | null> {
-  const jsQR = await loadJsQR();
+/** Decodes one video frame through `canvas`; null when the frame holds no readable code. */
+export async function decodeFrame(video: HTMLVideoElement, canvas: HTMLCanvasElement): Promise<string | null> {
+  const readBarcodes = await loadDecoder();
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return null;
   const { w, h } = frameSize(video.videoWidth, video.videoHeight);
   canvas.width = w;
   canvas.height = h;
   ctx.drawImage(video, 0, 0, w, h);
-  const imageData = ctx.getImageData(0, 0, w, h);
-  const code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'dontInvert' });
-  return code ? code.data : null;
+  const found = await readBarcodes(ctx.getImageData(0, 0, w, h), { formats: ['QRCode'], maxNumberOfSymbols: 1, tryInvert: false });
+  return found.find((code) => code.isValid)?.text ?? null;
 }

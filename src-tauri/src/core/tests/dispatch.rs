@@ -11,16 +11,12 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::helpers::TempDir;
-use crate::core::discovery::DiscoveryManager;
 use crate::core::handlers::{self, Effects, Gate};
-use crate::core::identity::load_or_create_identity;
 use crate::core::packet::LinkPacket;
 use crate::core::plugins::gamepad;
 use crate::core::plugins::location::Unavailable;
-use crate::core::plugins::media::Session;
-use crate::core::plugins::volume::Sink;
+use crate::core::platform::{Session, Sink};
 use crate::core::transport::DeviceManager;
-use crate::core::trust::TrustStore;
 
 const PHONE: &str = "phone-dispatch-0123456789abcdef01";
 
@@ -40,16 +36,19 @@ impl Recorder {
 
 #[async_trait::async_trait]
 impl Effects for Recorder {
-    fn input(&self, line: &str) {
+    fn input(&self, _: &DeviceManager, line: &str) {
         self.note(format!("input:{line}"));
     }
-    fn presenter_move(&self, _: Option<&tauri::AppHandle>, _: f64, _: f64) {
-        self.note("presenter_move".into());
+    fn presenter_move(&self, _: &DeviceManager, dx: f64, dy: f64) {
+        self.note(format!("presenter_move {dx} {dy}"));
     }
-    fn presenter_stop(&self, _: Option<&tauri::AppHandle>) {
+    fn presenter_stop(&self, _: &DeviceManager) {
         self.note("presenter_stop".into());
     }
-    fn set_clipboard(&self, text: &str) {
+    fn text(&self, _: &DeviceManager, text: &str) {
+        self.note(format!("text:{text}"));
+    }
+    fn set_clipboard(&self, _: &DeviceManager, text: &str) {
         self.note(format!("clipboard:{text}"));
     }
     fn run_command(&self, _: &DeviceManager, key: &str) {
@@ -58,32 +57,32 @@ impl Effects for Recorder {
     fn gamepad(&self, _: &DeviceManager, _: gamepad::Command) {
         self.note("gamepad".into());
     }
-    async fn media_sessions(&self) -> Vec<Session> {
+    async fn media_sessions(&self, _: &DeviceManager) -> Vec<Session> {
         Vec::new()
     }
-    async fn media_control(&self, _: String, action: String) {
+    async fn media_control(&self, _: &DeviceManager, _: String, action: String) {
         self.note(format!("media:{action}"));
     }
-    async fn volume_sinks(&self) -> Vec<Sink> {
+    async fn volume_sinks(&self, _: &DeviceManager) -> Vec<Sink> {
         Vec::new()
     }
-    async fn set_volume(&self, sink: String, percent: u32) {
+    async fn set_volume(&self, _: &DeviceManager, sink: String, percent: u32) {
         self.note(format!("volume:{sink}:{percent}"));
     }
-    async fn set_muted(&self, sink: String, muted: bool) {
+    async fn set_muted(&self, _: &DeviceManager, sink: String, muted: bool) {
         self.note(format!("mute:{sink}:{muted}"));
     }
-    fn lock_screen(&self) -> bool {
+    async fn lock_screen(&self, _: &DeviceManager) -> bool {
         self.note("lock".into());
         true
     }
-    fn ring(&self, on: bool) {
+    fn ring(&self, _: &DeviceManager, on: bool) {
         self.note(format!("ring:{on}"));
     }
-    fn toast(&self, _: Option<&tauri::AppHandle>, title: &str, _: &str) {
+    fn toast(&self, title: &str, _: &str) {
         self.note(format!("toast:{title}"));
     }
-    async fn locate(&self, _: Duration, _: Duration, _: bool) -> Result<Value, Unavailable> {
+    async fn locate(&self, _: &DeviceManager, _: Duration, _: Duration, _: bool) -> Result<Value, Unavailable> {
         self.note("locate".into());
         Err(Unavailable::NoFix)
     }
@@ -104,10 +103,9 @@ struct Pc {
 
 async fn pc(label: &str, ip: &str) -> Pc {
     let dir = TempDir::new(label);
-    let identity = load_or_create_identity(dir.path()).expect("an identity");
-    let trust = Arc::new(tokio::sync::RwLock::new(TrustStore::new(dir.path())));
-    let discovery = Arc::new(DiscoveryManager::new(identity.clone()));
-    let mgr = DeviceManager::new(identity, trust, discovery, dir.path()).expect("a device manager");
+    let mgr = super::helpers::manager_in(dir.path());
+    // A PC: it shares its screen on a permitted request.
+    mgr.set_platform(crate::core::platform::Platform { video: Arc::new(super::helpers::RecordingVideo::default()), ..Default::default() });
     let effects = Recorder::default();
     assert!(mgr.effects.set(Box::new(effects.clone())).is_ok());
     {
@@ -179,6 +177,8 @@ fn feature(key: &str) -> Vec<Item> {
             Packet("link.touchpad.request", json!({ "specialKey": 12 }), "input:special 12"),
             Packet("link.digitizer", json!({ "touching": true }), "input:touch true"),
             Packet("link.digitizer.session", json!({ "action": "stop" }), "input:touch false"),
+            Packet("link.remoteinput.send", json!({ "text": "hi" }), "text:hi"),
+            Packet("link.remoteinput.send", json!({ "specialKey": "BACK" }), "input:key BACK"),
             Line("move 3 4", "input:move 3 4"),
             Line("click left", "input:click left"),
             Line("hold left", "input:hold left"),
@@ -275,24 +275,6 @@ async fn a_device_with_no_permission_record_gets_nothing_behind_a_switch() {
 }
 
 #[tokio::test]
-async fn file_access_off_refuses_the_file_server_and_on_hands_out_its_port() {
-    let mut pc = pc("dispatch-files", "127.0.12.2").await;
-    pc.switch("fileaccess", false);
-    pc.packet("link.fs.request", json!({ "action": "open", "requestId": 7 })).await;
-    let replies = pc.replies(Duration::from_secs(2)).await;
-    assert_eq!(replies.len(), 1);
-    assert_eq!(replies[0].packet_type, "link.fs.response");
-    assert_eq!(replies[0].body["success"], false);
-    assert_eq!(replies[0].body["requestId"], 7);
-
-    pc.switch("fileaccess", true);
-    pc.packet("link.fs.request", json!({ "action": "open", "requestId": 8 })).await;
-    let replies = pc.replies(Duration::from_secs(5)).await;
-    assert_eq!(replies[0].body["success"], true, "{:?}", replies[0].body);
-    assert!(replies[0].body["result"]["port"].as_u64().is_some_and(|p| p > 0));
-}
-
-#[tokio::test]
 async fn the_joystick_switch_decides_a_paired_controllers_reports() {
     let pc = pc("dispatch-joystick", "127.0.12.3").await;
     let token = crate::core::input_relay::new_input_token();
@@ -321,8 +303,15 @@ async fn a_presenter_can_change_slides_but_not_type() {
         pc.line(line).await;
         assert_eq!(pc.effects.take(), vec![format!("input:{line}")], "{line} is a slide key");
     }
-    pc.line("pmove 1 1").await;
-    assert_eq!(pc.effects.take(), vec!["presenter_move"]);
+    pc.line("pmove 0.5 -0.25").await;
+    assert_eq!(pc.effects.take(), vec!["presenter_move 0.5 -0.25"]);
+    // A step is a fraction of the screen: an endless or huge one is not passed on as it is.
+    for line in ["pmove NaN 0", "pmove inf 0", "pmove 0"] {
+        pc.line(line).await;
+        assert!(pc.effects.take().is_empty(), "{line}");
+    }
+    pc.line("pmove 9 -9").await;
+    assert_eq!(pc.effects.take(), vec!["presenter_move 1 -1"]);
     pc.line("pstop").await;
     assert_eq!(pc.effects.take(), vec!["presenter_stop"]);
     for line in TYPING_LINES {
@@ -362,11 +351,24 @@ async fn a_paired_device_joining_as_a_guest_is_held_to_its_switches() {
 }
 
 #[tokio::test]
-async fn a_line_with_a_wrong_token_or_from_another_address_does_nothing() {
+async fn a_wrong_token_from_a_paired_address_is_refused() {
     let pc = pc("dispatch-token", "127.0.12.9").await;
     pc.mgr.handle_input_line(&pc.ip, &crate::core::input_relay::new_input_token(), "move 1 1").await;
-    pc.mgr.handle_input_line("127.0.12.10", &pc.token, "move 1 1").await;
     assert!(pc.effects.take().is_empty());
+}
+
+#[tokio::test]
+async fn two_tunnelled_devices_are_told_apart_by_their_token() {
+    // Both reached over the internet, so both show at the tunnel's address; the token's key is who sent it.
+    const OTHER: &str = "other-phone";
+    let pc = pc("dispatch-two-tunnels", "127.0.0.1").await;
+    let (_packets, other_token) = pc.mgr.insert_test_peer(OTHER, "127.0.0.1").await;
+    pc.mgr.permissions().lock().unwrap().merge(&json!({ OTHER: { "remoteinput": true } }), &[OTHER.to_string()], true);
+    pc.switch("remoteinput", false);
+    pc.mgr.handle_input_line("127.0.0.1", &pc.token, "move 1 1").await;
+    assert!(pc.effects.take().is_empty(), "the first phone's line is its own, and its remote input is off");
+    pc.mgr.handle_input_line("127.0.0.1", &other_token, "move 1 1").await;
+    assert_eq!(pc.effects.take(), vec!["input:move 1 1"], "the other phone's line is the other phone's");
 }
 
 #[test]
@@ -377,12 +379,12 @@ fn every_packet_that_acts_is_routed_with_the_permission_it_needs() {
         ("link.runcommand.request", json!({}), Gate::Permission("runcommand")),
         ("link.touchpad.request", json!({}), Gate::Permission("remoteinput")),
         ("link.digitizer", json!({}), Gate::Permission("remoteinput")),
+        ("link.remoteinput.send", json!({}), Gate::Permission("remoteinput")),
         ("link.digitizer.session", json!({}), Gate::Permission("remoteinput")),
         ("link.remotecontrol.input", json!({}), Gate::Permission("remotecontrol")),
         ("link.remotecontrol.signal", json!({ "type": "request" }), Gate::Permission("remotecontrol")),
         ("link.remotecontrol.signal", json!({ "type": "webrtc_answer" }), Gate::Paired),
         ("link.presenter", json!({}), Gate::Permission("presenter")),
-        ("link.fs.request", json!({}), Gate::Permission("fileaccess")),
         ("link.location.request", json!({}), Gate::Permission("location")),
         ("link.telephony", json!({}), Gate::Permission("telephony")),
         ("link.notification", json!({}), Gate::Permission("notification")),
@@ -398,7 +400,7 @@ fn every_packet_that_acts_is_routed_with_the_permission_it_needs() {
     // new route cannot slip in ungated unnoticed.
     let open = [
         "link.input.token", "link.findmydevice.request", "link.rename.request", "link.rename", "link.resync.request",
-        "link.audiosink.query", "link.capabilities", "link.remotecontrol.signal",
+        "link.audiosink.query", "link.remotemic.query", "link.capabilities", "link.remotecontrol.signal",
     ];
     for route in handlers::all_routes() {
         if route.gate == Gate::Paired {

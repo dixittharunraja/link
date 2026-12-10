@@ -1,13 +1,13 @@
 // The shapes LinkApi hands the UI, read from untrusted JSON. Field names follow the Rust serializers
 // (src-tauri/src/commands/ and the emit sites in src-tauri/src/core) and the JSON the Android plugin builds;
 // where the two platforms differ, the platform module picks the fields apart and these readers check the rest.
-import { isPermissionKey, type PermissionKey } from '../types/link';
+import { isPermissionKey, type NativeScan, type PermissionKey } from '../types/link';
 import { asErrorCode } from '../utils/errors';
 import type { CommandEntry, VolumeSink } from '../types/peer';
 import type {
-  AudioDevice, AudioListener, AudioSinkStats, AudioSinkStatus, BlockEntry, ConnectedDevice, DeviceApp,
+  AudioDevice, AudioListener, AudioSinkStatus, BlockEntry, ConnectedDevice, DeviceApp,
   DeviceMountConfig, DevicePermissions, DiscoveredDevice, FsEntryInfo, FsRootInfo, FsTransferProgress, H264Status,
-  InputGuestMode, InputGuestStatus, JoystickDriverStatus, JoystickStatus, LocalIdentity, LocationReport, MprisBody,
+  InputGuestMode, InputGuestStatus, JoystickDriverStatus, JoystickStatus, LocalIdentity, LocalOutput, LocalOutputs, LocationReport, MprisBody,
   NotificationBody, OpenExternalResult, PairingProof, PortalFile, PortalPeerFile, PortalStatus, RecentPhoto,
   RemoteControlSignal, RemoteMicStatus, ShareOffer, ShareStatus, SpeedTestResult, StartResult, SystemInsets, TailscaleStatus,
   TrustedDevice, VcamNativeStatus, VcamStatus, WalkieTalkieBody,
@@ -112,6 +112,14 @@ export function parseDevicePermissions(v: unknown): DevicePermissions {
 // ---- Small status replies ----
 
 export const parseEnabled = (v: unknown) => ({ enabled: bool(obj(v), 'enabled') });
+
+/** The system QR scanner's answer: the code's text, or that it was cancelled or is not on this device. */
+export function parseNativeScan(v: unknown): NativeScan {
+  const o = obj(v);
+  if (optBool(o, 'unavailable')) return { kind: 'unavailable' };
+  if (optBool(o, 'cancelled')) return { kind: 'cancelled' };
+  return { kind: 'scanned', text: str(o, 'text') };
+}
 export const parseInternetConnect = (v: unknown) => {
   const o = obj(v);
   return { enabled: bool(o, 'enabled'), server: str(o, 'server'), defaultServer: str(o, 'defaultServer') };
@@ -244,6 +252,16 @@ export function parseAudioDevice(v: unknown): AudioDevice {
   return { id: str(o, 'id'), name: str(o, 'name'), isDefault: optBool(o, 'isDefault') ?? false };
 }
 
+function parseLocalOutput(v: unknown): LocalOutput {
+  const o = obj(v);
+  return { id: str(o, 'id'), name: str(o, 'name'), on: bool(o, 'on'), delayMs: num(o, 'delayMs'), volume: num(o, 'volume') };
+}
+
+export function parseLocalOutputs(v: unknown): LocalOutputs {
+  const o = obj(v);
+  return { source: optStr(o, 'source'), outputs: list(o.outputs, parseLocalOutput, 'outputs') };
+}
+
 export function parseAudioSinkStatus(v: unknown): AudioSinkStatus {
   if (v == null) return {};
   const o = obj(v);
@@ -259,17 +277,6 @@ export function parseRemoteMicStatus(v: unknown): RemoteMicStatus {
   if (v == null) return {};
   const o = obj(v);
   return { hosting: optBool(o, 'hosting'), streaming: optBool(o, 'streaming'), listeners: list(o.listeners, parseAudioListener, 'listeners') };
-}
-
-export function parseAudioSinkStats(v: unknown): AudioSinkStats {
-  const o = obj(v);
-  return {
-    latencyMs: num(o, 'latencyMs'),
-    bufferMs: num(o, 'bufferMs'),
-    underruns: num(o, 'underruns'),
-    dropped: num(o, 'dropped'),
-    clockSynced: bool(o, 'clockSynced'),
-  };
 }
 
 // ---- File portal, sharing, file explorer ----
@@ -488,6 +495,8 @@ export function parsePeerPacket(v: unknown): { deviceId: string; type: string; b
 
 /** A required string field, e.g. `{ deviceId }`. */
 export const strField = (key: string) => (v: unknown): string => str(obj(v), key);
+/** A required number field, e.g. `{ latencyMs }`. */
+export const numField = (key: string) => (v: unknown): number => num(obj(v), key);
 /** An optional string field of a payload that may itself be null. */
 export const optStrField = (key: string) => (v: unknown): string | undefined => (v == null ? undefined : optStr(obj(v), key));
 /** Events that carry nothing the UI reads. */

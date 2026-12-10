@@ -11,6 +11,7 @@ import { useJoystickHost } from './joystick/useJoystickHost';
 import { useJoystickConnection } from './joystick/useJoystickConnection';
 import { useHostQrCode } from '../utils/qr';
 import { JOYSTICK_PORT } from '../utils/ports';
+import { link } from '../bridge/link';
 import './joystick/joystick.css';
 import '../i18n/en/tools';
 
@@ -25,7 +26,8 @@ interface JoystickTabProps {
  */
 const JoystickTab: React.FC<JoystickTabProps> = ({ localIdentity, isMobile }) => {
   useClaimGuestRequests('joystick');
-  const host = useJoystickHost(!isMobile);
+  const hosts = link.supports('joystickHost');
+  const host = useJoystickHost(hosts);
   const qrDataUrl = useHostQrCode(true, localIdentity, JOYSTICK_PORT);
   const session = useJoystickConnection(localIdentity?.deviceName);
   const [joinIpInput, setJoinIpInput] = useState('');
@@ -52,11 +54,11 @@ const JoystickTab: React.FC<JoystickTabProps> = ({ localIdentity, isMobile }) =>
 
   return (
     <div className="jo-tab">
-      {(host.driverStatus === 'missing' || host.driverStatus === 'error') && (
-        <DriverAlert isMobile={isMobile} driverError={host.driverError} checking={host.checkingDriver} onVerify={() => void host.verifyDriver()} />
+      {hosts && (host.driverStatus === 'missing' || host.driverStatus === 'error') && (
+        <DriverAlert checking={host.checkingDriver} onVerify={() => void host.verifyDriver()} />
       )}
 
-      {!isMobile && (
+      {hosts && (
         <HostPanel
           qrDataUrl={qrDataUrl}
           ipAddress={localIdentity?.ipAddress}

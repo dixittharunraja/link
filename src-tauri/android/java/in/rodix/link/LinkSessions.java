@@ -4,7 +4,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 // Which paired devices this phone is busy with right now. Two things follow from it:
-//  - the heartbeat to that device runs at the short interval (LinkHeartbeat), so a dropped
+//  - the core watches that connection closely (LinkRustCore.markSession), so a dropped
 //    connection is noticed in seconds while something is happening, and in about a minute otherwise;
 //  - a low-latency Wi-Fi lock is held while a stream or input session runs (LinkForegroundService),
 //    and at no other time.
@@ -78,17 +78,21 @@ public final class LinkSessions {
     }
 
     private static final Table TABLE = new Table();
-    private static volatile Runnable onBecameActive;
+    // Peers with a session, re-marked in the core every TICK_S while it lasts; empty when idle, and then
+    // nothing ticks.
+    private static final java.util.Set<String> BUSY = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final long TICK_S = 30;
+    private static java.util.concurrent.ScheduledFuture<?> ticking;
 
-    /** Called when a peer that had no session gets one, so the heartbeat can switch to its short
-     *  interval at once. */
-    static void setOnBecameActive(Runnable listener) {
-        onBecameActive = listener;
-    }
-
-    private static void becameActive() {
-        Runnable r = onBecameActive;
-        if (r != null) r.run();
+    private static void becameActive(String peer) {
+        BUSY.add(peer);
+        LinkRustCore.markSession(peer, (int) (TOUCH_MS / 1000));
+        synchronized (BUSY) {
+            if (ticking == null || ticking.isDone()) {
+                ticking = in.rodix.link.util.LinkExecutors.timer().scheduleWithFixedDelay(
+                        LinkSessions::tick, TICK_S, TICK_S, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        }
     }
     private static volatile boolean realtimeHeld;
 
@@ -103,7 +107,7 @@ public final class LinkSessions {
         boolean was = TABLE.isActive(peer, now());
         TABLE.begin(peer, kind);
         updateRealtime();
-        if (!was) becameActive();
+        if (!was) becameActive(peer);
     }
 
     public static void end(String peer, Kind kind) {
@@ -119,21 +123,41 @@ public final class LinkSessions {
         boolean was = TABLE.isActive(peer, now);
         TABLE.touch(peer, kind, now);
         if (kind.realtime && !realtimeHeld) updateRealtime();
-        if (!was) becameActive();
+        if (!was) becameActive(peer);
     }
 
     static boolean isActive(String peer) {
         return peer != null && TABLE.isActive(peer, now());
     }
 
-    /** Called from the heartbeat tick: lets touched sessions lapse and drops the lock when they have. */
+    /** Every TICK_S while a session runs: keeps the core watching busy peers, lets touched sessions lapse and
+     *  drops the low-latency lock when they have; stops once nothing is busy. */
     static void tick() {
-        TABLE.prune(now());
+        long now = now();
+        TABLE.prune(now);
+        for (String peer : BUSY) {
+            if (TABLE.isActive(peer, now)) LinkRustCore.markSession(peer, (int) (TOUCH_MS / 1000));
+            else BUSY.remove(peer);
+        }
         updateRealtime();
+        synchronized (BUSY) {
+            if (BUSY.isEmpty() && ticking != null) {
+                ticking.cancel(false);
+                ticking = null;
+            }
+        }
     }
 
-    private static void updateRealtime() {
-        boolean want = TABLE.anyRealtime(now());
+    /** This phone streams audio or video for the core (LinkAudio.kt, LinkVideo.kt; one [owner] each): no peer of its
+     *  own, same Wi-Fi lock. */
+    public static void setLocalMedia(String owner, boolean on) {
+        if (on) LOCAL_MEDIA.add(owner); else LOCAL_MEDIA.remove(owner);
+        updateRealtime();
+    }
+    private static final java.util.Set<String> LOCAL_MEDIA = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+    private static synchronized void updateRealtime() {
+        boolean want = !LOCAL_MEDIA.isEmpty() || TABLE.anyRealtime(now());
         if (want == realtimeHeld) return;
         realtimeHeld = want;
         LinkForegroundService.setLowLatency(want);

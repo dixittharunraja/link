@@ -28,7 +28,6 @@ export interface DeviceControlPanelProps {
   onMprisPrev: () => void;
   onMprisPlay: () => void;
   onMprisNext: () => void;
-  onRenameTrustedDevice?: (deviceId: string, newName: string) => void;
 }
 
 // What a device action can call: the panel's handlers, plus opening the Locate screen.

@@ -1,6 +1,5 @@
 // What the window may send to paired devices, and the speed test.
 
-#[allow(unused_imports)]
 use super::*;
 
 /// The packet types the UI has handlers for (prefixes end in "*"); only those reach it as 'peer-packet'.
@@ -29,6 +28,8 @@ const UI_PACKETS: &[&str] = &[
     "link.target.display",
     "link.presenter",
     "link.digitizer.session",
+    "link.apps.request",
+    "link.apps.launch",
 ];
 const UI_PACKET_PREFIXES: &[&str] = &["link.walkietalkie."];
 

@@ -15,8 +15,8 @@
 // (LinkInputRelay.java and the guest / joystick clients); the fixed vector in core/tests/input_crypto.rs
 // pins it down.
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-use ring::hkdf::{KeyType, Salt, HKDF_SHA256};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA256};
 
 pub const VERSION: u8 = 0x01;
 pub const HEADER_LEN: usize = 1 + 8 + 8;

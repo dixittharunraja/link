@@ -37,11 +37,6 @@ pub fn parse_status(json: &str) -> Vec<TailnetPeer> {
         .collect()
 }
 
-#[cfg(windows)]
-const CLI_CANDIDATES: &[&str] = &["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"];
-#[cfg(not(windows))]
-const CLI_CANDIDATES: &[&str] = &["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale"];
-
 // A Tailscale client that is starting up, signing in or wedged can leave `status` hanging; the
 // reconnect loop waits on this, so the child is killed past this long.
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,7 +44,7 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 /// The tailnet's online devices, or none when Tailscale is not installed or not signed in. Blocks while
 /// the client answers (at most CLI_TIMEOUT per candidate), so call it off the async runtime.
 pub fn peers() -> Vec<TailnetPeer> {
-    for cli in CLI_CANDIDATES {
+    for cli in crate::core::platform::os::TAILSCALE_CLI {
         if let Some(stdout) = run_status(cli) {
             return parse_status(&String::from_utf8_lossy(&stdout));
         }
@@ -61,11 +56,7 @@ pub fn peers() -> Vec<TailnetPeer> {
 fn run_status(cli: &str) -> Option<Vec<u8>> {
     let mut command = std::process::Command::new(cli);
     command.args(["status", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    crate::core::platform::os::no_window(&mut command);
     let mut child = command.spawn().ok()?;
     // Drained on its own thread so a large status cannot fill the pipe and stall the child.
     let mut stdout = child.stdout.take()?;

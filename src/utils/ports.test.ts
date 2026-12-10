@@ -32,26 +32,9 @@ describe('port constants', () => {
     known.REMOTE_MIC_PORT = evaluate(constant(audio, 'REMOTE_MIC_PORT'), known);
     known.PORTAL_PORT = evaluate(constant(read('src-tauri/src/core/portal.rs'), 'PORTAL_PORT'), known);
     known.WALKIE_TALKIE_PORT = evaluate(constant(read('src-tauri/src/core/walkie_talkie.rs'), 'WALKIE_TALKIE_PORT'), known);
-    known.JOYSTICK_PORT = evaluate(constant(read('src-tauri/src/core/joystick.rs'), 'JOYSTICK_PORT'), known);
+    known.JOYSTICK_PORT = evaluate(constant(read('src-tauri/src/core/joystick_client.rs'), 'JOYSTICK_PORT'), known);
     known.INPUT_GUEST_PORT = evaluate(constant(read('src-tauri/src/core/input_guest.rs'), 'INPUT_GUEST_PORT'), known);
 
     expect(known).toEqual({ ...ports });
-  });
-
-  it('match the Android servers', () => {
-    const java = read('src-tauri/android/java/in/rodix/link/LinkTransport.java');
-    const known: Record<string, number> = {};
-    for (const name of ['LINK_PORT', 'AUDIO_RELAY_PORT', 'PORTAL_TRANSFER_PORT', 'WALKIE_TALKIE_PORT', 'JOYSTICK_PORT', 'INPUT_GUEST_PORT']) {
-      known[name] = evaluate(constant(java, name), known);
-    }
-
-    expect(known.LINK_PORT).toBe(ports.LINK_PORT);
-    expect(known.AUDIO_RELAY_PORT).toBe(ports.AUDIO_SINK_PORT);
-    // LinkPlugin.java starts the Remote Mic server on AUDIO_RELAY_PORT + 2.
-    expect(known.AUDIO_RELAY_PORT + 2).toBe(ports.REMOTE_MIC_PORT);
-    expect(known.PORTAL_TRANSFER_PORT).toBe(ports.PORTAL_PORT);
-    expect(known.WALKIE_TALKIE_PORT).toBe(ports.WALKIE_TALKIE_PORT);
-    expect(known.JOYSTICK_PORT).toBe(ports.JOYSTICK_PORT);
-    expect(known.INPUT_GUEST_PORT).toBe(ports.INPUT_GUEST_PORT);
   });
 });

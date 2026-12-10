@@ -100,16 +100,25 @@ export const ActionKeys: React.FC<ActionKeysProps> = ({ keyboardButton, numpad, 
 interface VolumeControlProps {
   mediaVolume?: VolumeSink;
   onSetVolume?: (sinkName: string, volume: number) => void;
-  onKey: SendKey;
+  /** The target's volume keys. Without them (a PC) the steps move the slider instead. */
+  onKey?: SendKey;
 }
+
+const STEP = 5;
 
 /** A slider when the target shares its media volume; otherwise a label between the step keys. */
 export const VolumeControl: React.FC<VolumeControlProps> = ({ mediaVolume, onSetVolume, onKey }) => {
   const max = mediaVolume?.maxVolume || 100;
   const percent = mediaVolume ? Math.round((mediaVolume.volume / max) * 100) : 0;
+  const step = (direction: 1 | -1) => {
+    if (onKey) onKey(direction > 0 ? 'VOLUME_UP' : 'VOLUME_DOWN');
+    else if (mediaVolume && onSetVolume) {
+      onSetVolume(mediaVolume.name, Math.max(0, Math.min(max, mediaVolume.volume + direction * Math.max(1, Math.round((max * STEP) / 100)))));
+    }
+  };
   return (
     <div className="ov-volume">
-      <IconButton title={t('tools.kbd.volumeDown')} onClick={() => onKey('VOLUME_DOWN')} style={VOLUME_STEP_STYLE}><VolumeDownIcon /></IconButton>
+      <IconButton title={t('tools.kbd.volumeDown')} onClick={() => step(-1)} style={VOLUME_STEP_STYLE}><VolumeDownIcon /></IconButton>
       {mediaVolume && onSetVolume ? (
         <>
           <input
@@ -117,7 +126,7 @@ export const VolumeControl: React.FC<VolumeControlProps> = ({ mediaVolume, onSet
             min="0"
             max={max}
             value={mediaVolume.volume}
-            onChange={(e) => onSetVolume('media', parseInt(e.target.value, 10))}
+            onChange={(e) => onSetVolume(mediaVolume.name, parseInt(e.target.value, 10))}
             className="volume-slider ov-volume-slider"
             aria-label={t('tools.volume')}
             // The filled part of the track follows the value, and a muted level is dimmed.
@@ -131,7 +140,7 @@ export const VolumeControl: React.FC<VolumeControlProps> = ({ mediaVolume, onSet
       ) : (
         <span className="ov-volume-label">{t('tools.volume')}</span>
       )}
-      <IconButton title={t('tools.kbd.volumeUp')} onClick={() => onKey('VOLUME_UP')} style={VOLUME_STEP_STYLE}><VolumeUpIcon /></IconButton>
+      <IconButton title={t('tools.kbd.volumeUp')} onClick={() => step(1)} style={VOLUME_STEP_STYLE}><VolumeUpIcon /></IconButton>
     </div>
   );
 };

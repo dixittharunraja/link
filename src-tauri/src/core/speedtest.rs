@@ -3,8 +3,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
-use tauri::Emitter;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -29,6 +27,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 // A payload connection that moves nothing for this long has stalled.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+// A leg measures for at most this long: a slow link (mobile data) gets a figure instead of a timeout.
+const MEASURE_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,11 +70,12 @@ impl DeviceManager {
         let listener = TcpListener::bind("0.0.0.0:0").await.map_err(LinkError::other)?;
         let port = listener.local_addr().map_err(LinkError::other)?.port();
         let acceptor = self.tls_acceptor();
+        let offer = self.offer_one_shot(port);
         tokio::spawn(async move {
             let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
             // Handshakes side by side with a deadline each, so one that stalls cannot hold off the receiver.
             let Some(mut tls) = crate::core::pinned_accept::accept_pinned(&listener, &acceptor, &pinned, deadline).await else { return };
-            drop(listener);
+            drop((listener, offer));
             let chunk = vec![0u8; 64 * 1024];
             let mut sent = 0;
             while sent < bytes {
@@ -93,11 +94,12 @@ impl DeviceManager {
     /// Pulls a payload from the peer's payload server, refusing it unless the certificate it
     /// presents is the one pinned for that device. Returns the byte count.
     async fn fetch_payload(self: &Arc<Self>, device_id: &str, port: u16) -> Result<usize, LinkError> {
-        let (host, pinned) = self
+        let (_, pinned) = self
             .peer_endpoint(device_id)
             .await
             .ok_or_else(|| "Missing host or pinned certificate for peer".to_string())?;
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
+        let addr = self.one_shot_endpoint(device_id, port).await.ok_or("The other device is not connected")?;
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| "The payload connection did not answer".to_string())?
             .map_err(LinkError::other)?;
@@ -108,18 +110,10 @@ impl DeviceManager {
             .map_err(|_| "The payload connection did not finish its handshake".to_string())?
             .map_err(LinkError::other)?;
 
-        let presented = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .map(|c| hex::encode(Sha256::digest(c.as_ref())))
-            .ok_or("Payload connection presented no certificate")?;
-        if presented != pinned {
-            return Err("Payload connection certificate does not match pinned device — refusing transfer".into());
-        }
+        crate::core::share::check_pinned(&tls, &pinned)?;
 
-        // Counted, never kept; a peer that sends past the cap or goes quiet ends the leg.
+        // Counted, never kept; a peer that sends past the cap or goes quiet ends the leg, and MEASURE_FOR ends it early.
+        let started = Instant::now();
         let mut total = 0;
         let mut buf = vec![0u8; 128 * 1024];
         loop {
@@ -128,6 +122,9 @@ impl DeviceManager {
                 Ok(Ok(0)) => break,
                 Ok(Ok(n)) => total += n,
                 Ok(Err(e)) => return Err(e.to_string().into()),
+            }
+            if started.elapsed() >= MEASURE_FOR {
+                break;
             }
             if total > MAX_PAYLOAD_MB * 1024 * 1024 {
                 return Err("The payload was larger than a speed test sends".into());
@@ -239,8 +236,6 @@ impl DeviceManager {
     }
 
     async fn emit_speedtest_progress(&self, device_id: &str, message: &str) {
-        if let Some(app) = self.app_handle().await {
-            let _ = app.emit("speed-test-progress", serde_json::json!({ "deviceId": device_id, "message": message }));
-        }
+        crate::core::events::emit("speed-test-progress", serde_json::json!({ "deviceId": device_id, "message": message }));
     }
 }

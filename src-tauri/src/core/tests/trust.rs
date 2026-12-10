@@ -1,6 +1,4 @@
-// The trust store is the list of paired devices. The pool hash summarises it so devices can tell whether
-// they agree on who is in the pool; it must not depend on the order devices were added in, and it must
-// match the Android implementation. Expected values were computed independently (Node's crypto).
+// The trust store is the list of paired devices: kept across restarts, renamed and unpaired by device id.
 
 use super::helpers::{pem, TempDir};
 use crate::core::identity::compute_cert_fingerprint;
@@ -60,52 +58,6 @@ fn renaming_is_saved_and_unknown_devices_are_ignored() {
     let reloaded = TrustStore::new(dir.path());
     assert_eq!(reloaded.get("aaa").unwrap().device_name, "Shadow");
     assert!(!reloaded.is_paired("nobody"));
-}
-
-#[test]
-fn the_pool_hash_matches_an_independent_implementation() {
-    let dir = TempDir::new("trust-pool-vector");
-    let mut store = TrustStore::new(dir.path());
-    assert_eq!(store.compute_pool_hash(), "e3b0c44298fc1c14", "empty pool");
-    store.pair(device("aaa", "A", "AQID"));
-    store.pair(device("bbb", "B", "BAUG"));
-    assert_eq!(store.compute_pool_hash(), "ed444f404ab70d19");
-}
-
-#[test]
-fn the_pool_hash_does_not_depend_on_pairing_order() {
-    let one = TempDir::new("trust-order-1");
-    let two = TempDir::new("trust-order-2");
-    let mut first = TrustStore::new(one.path());
-    first.pair(device("aaa", "A", "AQID"));
-    first.pair(device("bbb", "B", "BAUG"));
-    let mut second = TrustStore::new(two.path());
-    second.pair(device("bbb", "B", "BAUG"));
-    second.pair(device("aaa", "A", "AQID"));
-    assert_eq!(first.compute_pool_hash(), second.compute_pool_hash());
-}
-
-#[test]
-fn the_pool_hash_changes_when_membership_changes() {
-    let dir = TempDir::new("trust-pool-change");
-    let mut store = TrustStore::new(dir.path());
-    store.pair(device("aaa", "A", "AQID"));
-    let before = store.compute_pool_hash();
-    store.pair(device("bbb", "B", "BAUG"));
-    assert_ne!(before, store.compute_pool_hash());
-    store.unpair("bbb");
-    assert_eq!(before, store.compute_pool_hash());
-}
-
-#[test]
-fn a_device_name_change_does_not_change_the_pool_hash() {
-    // Only identity (device id and certificate) defines membership; names are cosmetic.
-    let dir = TempDir::new("trust-pool-name");
-    let mut store = TrustStore::new(dir.path());
-    store.pair(device("aaa", "A", "AQID"));
-    let before = store.compute_pool_hash();
-    store.rename("aaa", "Renamed");
-    assert_eq!(before, store.compute_pool_hash());
 }
 
 #[test]

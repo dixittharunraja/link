@@ -119,11 +119,10 @@ export const common = {
   'common.update.none': 'No releases published yet.',
   'common.update.noVersion': 'The latest release does not say which version it is.',
   'common.update.failed': 'Failed to check for updates. Check your internet connection.',
-  // Features the phone does not have
+  // Features this device does not have
+  'common.unsupported.generic': 'This is not available on this device.',
   'common.unsupported.vcam': 'The virtual webcam is only available on Windows.',
   'common.unsupported.h264': 'The H.264 video component is only available on Windows.',
-  'common.unsupported.vcamNative': 'Native camera receiving is only available on Windows.',
   'common.unsupported.recentPhotos': 'Recent photos are shown on the desktop only.',
-  'common.unsupported.sendFiles': 'Sending files to a paired device starts on the desktop.',
   'common.err.connectFailed': 'Failed to connect',
 } satisfies Catalog;

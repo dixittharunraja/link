@@ -57,8 +57,6 @@ export const control = {
   'devices.panel.camera': 'Camera',
   'devices.panel.joystick': 'Joystick',
   'devices.panel.connected': 'Connected',
-  'devices.panel.rename': 'Rename device',
-  'devices.panel.renameLabel': 'New device name',
   'devices.panel.unpaired': 'This device is not paired. Pair it to trust it and see its controls.',
   'devices.panel.pairDevice': 'Pair device',
   'devices.panel.offline': '{name} is offline. These controls work again when it reconnects.',

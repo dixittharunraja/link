@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { fakeLink } from '../test/fakeLink';
@@ -148,6 +148,9 @@ describe('JoystickTab on a computer', () => {
 });
 
 describe('JoystickTab on a phone', () => {
+  // A phone does not report joystickHost (the core's capability report).
+  beforeEach(() => fakeLink.unsupport('joystickHost'));
+
   async function connect(user: ReturnType<typeof userEvent.setup>) {
     await user.type(screen.getByPlaceholderText(/Computer IP address/), '192.168.1.5');
     await user.click(screen.getByRole('button', { name: 'Connect gamepad' }));

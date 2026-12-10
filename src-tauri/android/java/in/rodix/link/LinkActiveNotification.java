@@ -1,11 +1,12 @@
 package in.rodix.link;
 
-// The persistent "Link is active" notification. Its own class because two owners post it: the
-// core when it starts and LinkForegroundService via startForeground(), with the same NOTIFICATION_ID so
-// both are one notification.
+// The persistent "Link is active" notification. Its own class because two owners post it: LinkProcess when it
+// starts and LinkForegroundService via startForeground(), with the same ID so both are one notification.
 
 final class LinkActiveNotification {
     private static final String CHANNEL_ID = "link_foreground_channel";
+    /** Shared with LinkForegroundService's startForeground, so both post the same notification. */
+    static final int ID = 9991;
 
     private LinkActiveNotification() {}
 
@@ -56,6 +57,6 @@ final class LinkActiveNotification {
 
     static void show(android.content.Context context) {
         android.app.NotificationManager notificationManager = (android.app.NotificationManager) context.getSystemService(android.content.Context.NOTIFICATION_SERVICE);
-        notificationManager.notify(LinkCore.NOTIFICATION_ID, build(context));
+        notificationManager.notify(ID, build(context));
     }
 }

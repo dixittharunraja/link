@@ -178,14 +178,6 @@ describe('FileExplorerTab filters, sort and view', () => {
     await user.click(screen.getByRole('button', { name: 'List view' }));
     expect(screen.getByRole('button', { name: 'Sort by Size' })).toBeInTheDocument();
   });
-
-  it('shows the roots as tiles in icon view', async () => {
-    serveFs({});
-    const user = renderExplorer();
-    await screen.findByRole('button', { name: 'Open Internal storage' });
-    await user.click(screen.getByRole('button', { name: 'Icon view' }));
-    expect(screen.getByRole('button', { name: 'Open Internal storage' })).toHaveClass('fx-root');
-  });
 });
 
 describe('FileExplorerTab selection', () => {

@@ -12,75 +12,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::RwLock;
 
-use super::helpers::TempDir;
-use crate::core::discovery::DiscoveryManager;
-use crate::core::identity::{load_or_create_identity, DeviceIdentity};
+use super::helpers::{eventually, listen, node, sees, trusted_record, Node};
 use crate::core::packet::{LinkPacket, PacketStreamReader, PACKET_TYPE_IDENTITY, PACKET_TYPE_PAIR};
 use crate::core::pairing::{pair_commitment, PAIR_VERSION_MISMATCH_MESSAGE};
-use crate::core::transport::DeviceManager;
-use crate::core::trust::{TrustStore, TrustedDevice};
-
-struct Node {
-    mgr: Arc<DeviceManager>,
-    identity: DeviceIdentity,
-    _dir: TempDir,
-}
-
-fn node(label: &str) -> Node {
-    let dir = TempDir::new(label);
-    let identity = load_or_create_identity(dir.path()).expect("an identity");
-    let trust = Arc::new(RwLock::new(TrustStore::new(dir.path())));
-    let discovery = Arc::new(DiscoveryManager::new(identity.clone()));
-    let mgr = DeviceManager::new(identity.clone(), trust, discovery, dir.path()).expect("a device manager");
-    Node { mgr, identity, _dir: dir }
-}
-
-/// Accepts TLS connections for `mgr` on an ephemeral loopback port (start_server uses the fixed one).
-async fn listen(mgr: &Arc<DeviceManager>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mgr = mgr.clone();
-    tokio::spawn(async move {
-        while let Ok((stream, addr)) = listener.accept().await {
-            let mgr = mgr.clone();
-            tokio::spawn(async move {
-                let Ok(tls) = mgr.tls_acceptor().accept(stream).await else { return };
-                let cert = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec());
-                let (r, w) = tokio::io::split(tls);
-                mgr.handle_connection(r, w, addr.ip().to_string(), cert, false, None).await;
-            });
-        }
-    });
-    port
-}
-
-async fn eventually<F: Fn() -> Fut, Fut: std::future::Future<Output = bool>>(check: F) -> bool {
-    for _ in 0..250 {
-        if check().await {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    false
-}
-
-async fn sees(mgr: &DeviceManager, id: &str) -> Option<bool> {
-    mgr.net.active_peers.read().await.get(id).map(|p| p.trusted)
-}
-
-fn trusted_record(identity: &DeviceIdentity) -> TrustedDevice {
-    TrustedDevice {
-        device_id: identity.device_id.clone(),
-        device_name: identity.device_name.clone(),
-        cert_pem: identity.cert_pem.clone(),
-        paired_at: chrono::Utc::now().timestamp_millis(),
-        ip_address: None,
-        tailscale_ip: None,
-        device_type: None,
-    }
-}
 
 type Tls<S> = tokio_rustls::TlsStream<S>;
 
@@ -198,12 +133,12 @@ async fn a_connection_without_a_client_certificate_is_dropped() {
             Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+            crate::core::transport::tls::crypto_provider().signature_verification_algorithms.supported_schemes()
         }
     }
     let b = node("tls-b4");
     let port = listen(&b.mgr).await;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(crate::core::transport::tls::crypto_provider()))
         .with_safe_default_protocol_versions()
         .unwrap()
         .dangerous()
@@ -413,4 +348,84 @@ async fn both_ends_of_a_guest_session_show_the_same_code_and_a_relay_cannot_matc
     assert_ne!(guest_sees, host_sees);
     // Even a fresh session between the same two devices has a code of its own.
     assert_ne!(guest_codes(&guest, &host).await.0, guest_side);
+}
+
+#[tokio::test]
+async fn an_identity_packet_with_a_malformed_id_is_refused() {
+    let (a, b) = (node("tls-badid-a"), node("tls-badid-b"));
+    let port = listen(&b.mgr).await;
+    // The id keys the trust store, the permissions file and file names: path characters never get that far.
+    let bad = format!("../../{}", "x".repeat(30));
+    let mut raw = RawPeer::dial(&a, &bad, port, [127, 0, 0, 1]).await;
+    assert!(raw.closed_within(Duration::from_secs(5)).await, "a malformed id ends the connection");
+    assert_eq!(sees(&b.mgr, &bad).await, None);
+}
+
+#[tokio::test]
+async fn a_payload_server_that_never_answers_times_out() {
+    let a = node("payload-silent");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Accepts and then says nothing: no TLS handshake ever comes.
+    tokio::spawn(async move {
+        let _held = listener.accept().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let connector = a.mgr.tls_connector();
+    let attempt = crate::core::share::connect_pinned(&connector, ([127, 0, 0, 1], port).into(), "00", Duration::from_millis(200));
+    let result = tokio::time::timeout(Duration::from_secs(5), attempt).await;
+    assert!(matches!(result, Ok(Err(_))), "an error within the timeout, not a hang");
+}
+
+#[tokio::test]
+async fn the_payload_client_refuses_a_server_with_another_certificate() {
+    let (a, b, c) = (node("payload-a"), node("payload-b"), node("payload-c"));
+    let port = listen(&b.mgr).await;
+    // A pinned C, but B answers.
+    let result = crate::core::share::connect_pinned(&a.mgr.tls_connector(), ([127, 0, 0, 1], port).into(), &c.identity.fingerprint, Duration::from_secs(5)).await;
+    assert!(result.is_err());
+    let ok = crate::core::share::connect_pinned(&a.mgr.tls_connector(), ([127, 0, 0, 1], port).into(), &b.identity.fingerprint, Duration::from_secs(5)).await;
+    assert!(ok.is_ok(), "the pinned server is accepted");
+}
+
+#[tokio::test]
+async fn refused_pair_requests_do_not_use_up_the_qr_token() {
+    let (b, x, y) = (node("adm-b"), node("adm-x"), node("adm-y"));
+    b.mgr.discovery.set_visibility(false);
+    let token = b.mgr.open_pairing_window();
+    let port = listen(&b.mgr).await;
+    let request = |timestamp: i64| json!({ "pair": true, "v": 2, "commit": pair_commitment(&[0x11; 32]), "timestamp": timestamp, "token": token });
+
+    let mut raw = RawPeer::dial(&x, &x.identity.device_id, port, [127, 0, 0, 31]).await;
+    // A stale timestamp, an older protocol, and a replayed timestamp: each refused, each carrying the token.
+    raw.send(PACKET_TYPE_PAIR, request(now_secs() - 600)).await;
+    assert_eq!(raw.next_pair(Duration::from_secs(5)).await, Some(json!({ "pair": false })), "stale");
+    raw.send(PACKET_TYPE_PAIR, json!({ "pair": true, "timestamp": now_secs(), "token": token })).await;
+    assert_eq!(raw.next_pair(Duration::from_secs(5)).await, Some(json!({ "pair": false, "error": "version" })), "old");
+    // Then the address runs into the rate limit.
+    for _ in 0..6 {
+        raw.send(PACKET_TYPE_PAIR, request(now_secs() - 700)).await;
+        let _ = raw.next_pair(Duration::from_secs(5)).await;
+    }
+
+    let still = b.mgr.pairing.pairing_window.lock().unwrap().current_token(std::time::Instant::now());
+    assert_eq!(still.as_deref(), Some(token.as_str()), "no refused request used the token");
+    // And the token still admits a real request from another device.
+    let mut real = RawPeer::dial(&y, &y.identity.device_id, port, [127, 0, 0, 32]).await;
+    // Its own timestamp: the replay guard rightly refuses one another certificate already used.
+    real.send(PACKET_TYPE_PAIR, request(now_secs() - 5)).await;
+    let answer = real.next_pair(Duration::from_secs(5)).await.expect("an answer");
+    assert!(answer.get("nonce").is_some() || answer.get("pairNonce").is_some(), "admitted: {answer}");
+}
+
+#[test]
+fn the_rate_limiter_keeps_its_memory_bounded() {
+    let limiter = crate::core::ratelimit::PromptLimiter::new(5, Duration::from_secs(60));
+    let now = std::time::Instant::now();
+    // A flood of addresses within one window (easy with IPv6): every entry is fresh, so pruning stale ones
+    // is not enough.
+    for i in 0..10_000 {
+        limiter.allow(&format!("10.0.{}.{}", i / 256, i % 256), now);
+    }
+    assert!(limiter.len() <= 256, "kept {}", limiter.len());
 }

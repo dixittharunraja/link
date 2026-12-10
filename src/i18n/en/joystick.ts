@@ -36,7 +36,6 @@ export const joystick = {
   'joystick.err.kick': 'Could not disconnect the controller: {reason}',
   'joystick.err.block': 'Could not block the controller: {reason}',
   'joystick.err.guest': 'Could not answer the controller request: {reason}',
-  'joystick.err.shizuku': 'Could not ask Shizuku for permission: {reason}',
 } satisfies Catalog;
 
 registerMessages(joystick);

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::{parse, truthy, Denied, Gate, Handler, Route};
 use crate::core::packet::LinkPacket;
-use crate::core::plugins::{location, power};
+use crate::core::plugins::location;
 use crate::core::transport::DeviceManager;
 
 const RING_AUTO_STOP: Duration = Duration::from_secs(60);
@@ -26,6 +26,7 @@ pub(super) const ROUTES: &[Route] = &[
     // A peer's UI reloaded and wants the full state again; initial_sync sends only what is allowed.
     Route { packet_type: "link.resync.request", gate: Gate::Paired, denied: Denied::Drop, handler: Handler::Resync, to_ui: false },
     Route { packet_type: "link.audiosink.query", gate: Gate::Paired, denied: Denied::Drop, handler: Handler::AudioSinkQuery, to_ui: false },
+    Route { packet_type: "link.remotemic.query", gate: Gate::Paired, denied: Denied::Drop, handler: Handler::RemoteMicQuery, to_ui: false },
     Route { packet_type: "link.capabilities", gate: Gate::Paired, denied: Denied::Drop, handler: Handler::Capabilities, to_ui: true },
 ];
 
@@ -62,10 +63,11 @@ struct Capabilities {
 pub(super) async fn on_lock(manager: &DeviceManager, device_id: &str, kind: &str, body: &Value) {
     let Some(request) = parse::<LockRequest>(kind, body) else { return };
     let reply = if request.set_locked {
-        let ok = manager.effects().lock_screen();
-        crate::core::host::lock_packet(ok || power::is_locked(), Some(ok))
+        let ok = manager.effects().lock_screen(manager).await;
+        let locked = manager.read_device(|d| d.locked()).await.unwrap_or(false);
+        crate::core::host::lock_packet(ok || locked, Some(ok))
     } else {
-        crate::core::host::lock_packet(power::is_locked(), None)
+        crate::core::host::lock_packet(manager.read_device(|d| d.locked()).await.unwrap_or(false), None)
     };
     let _ = manager.send_link_packet(device_id, reply).await;
 }
@@ -77,7 +79,7 @@ pub(super) async fn on_find_my_device(manager: &Arc<DeviceManager>, device_id: &
         return;
     }
     manager.plugin_state.lock().await.ringer = Some(device_id.to_string());
-    manager.effects().ring(true);
+    manager.effects().ring(manager, true);
     manager.emit_event("find-my-device-triggered", json!({ "deviceId": device_id })).await;
     let (mgr, id) = (manager.clone(), device_id.to_string());
     tokio::spawn(async move {
@@ -98,7 +100,7 @@ pub(super) async fn on_location(manager: &Arc<DeviceManager>, device_id: &str) {
                 let _ = host.send_link_packet(&id, LinkPacket::new("link.location", body)).await;
             }
         };
-        match host.effects().locate(Duration::from_secs(1800), Duration::from_secs(3), false).await {
+        match host.effects().locate(&host, Duration::from_secs(1800), Duration::from_secs(3), false).await {
             Err(e @ (location::Unavailable::NoPermission | location::Unavailable::Off)) => {
                 send(location::status_body(e.status())).await;
                 return;
@@ -106,7 +108,7 @@ pub(super) async fn on_location(manager: &Arc<DeviceManager>, device_id: &str) {
             Ok(fix) => send(fix).await,
             Err(_) => {}
         }
-        let status = match host.effects().locate(Duration::ZERO, Duration::from_secs(25), true).await {
+        let status = match host.effects().locate(&host, Duration::ZERO, Duration::from_secs(25), true).await {
             Ok(fix) => {
                 send(fix).await;
                 "done"

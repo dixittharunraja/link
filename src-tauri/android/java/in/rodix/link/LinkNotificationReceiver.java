@@ -6,21 +6,21 @@ import android.service.notification.StatusBarNotification;
 public class LinkNotificationReceiver extends NotificationListenerService {
     public static volatile LinkNotificationReceiver instance = null;
 
+    // Kept until the Java notification feature is removed; notifications now go to the Rust core
+    // (LinkPhoneNotifications), so this listener is no longer called.
     public interface Listener {
         void onNotificationPosted(StatusBarNotification sbn);
         void onNotificationRemoved(StatusBarNotification sbn);
     }
 
-    private static volatile Listener listener = null;
-
     public static void setListener(Listener l) {
-        listener = l;
     }
 
     @Override
     public void onListenerConnected() {
         super.onListenerConnected();
         instance = this;
+        LinkPhoneNotifications.listenerConnected();
     }
 
     @Override
@@ -31,16 +31,12 @@ public class LinkNotificationReceiver extends NotificationListenerService {
 
     @Override
     public void onNotificationPosted(StatusBarNotification sbn) {
-        if (listener != null) {
-            listener.onNotificationPosted(sbn);
-        }
+        LinkPhoneNotifications.posted(this, sbn);
     }
 
     @Override
     public void onNotificationRemoved(StatusBarNotification sbn) {
-        if (listener != null) {
-            listener.onNotificationRemoved(sbn);
-        }
+        LinkPhoneNotifications.removed(this, sbn);
     }
 
     public static boolean isPermissionGranted(android.content.Context context) {

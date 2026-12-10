@@ -19,6 +19,9 @@ export function useRemoteControlHost() {
     };
 
     let isPromptingRemoteControl = false;
+    // The viewer this phone shares with. A stop from another device (a PC this phone watches) is about that
+    // device's own stream, never this one.
+    let sharingWith: string | null = null;
     events.onRemoteControlSignal?.(async (deviceId: string, signal) => {
       console.log('[RemoteControl] Received signal:', signal, 'from:', deviceId);
       if (!signal) return;
@@ -34,7 +37,8 @@ export function useRemoteControlHost() {
             // permission before opening the camera.
             try {
               const granted = await linkApi.requestCameraHost(deviceId, signal.facing === 'front' ? 'front' : 'back');
-              if (!granted) deny(deviceId, { type: 'denied', reason: 'camera' });
+              if (granted) sharingWith = deviceId;
+              else deny(deviceId, { type: 'denied', reason: 'camera' });
             } catch (err) {
               console.error('[Camera] requestCameraHost error:', err);
               // Allowed, but the camera would not start (Android 14+ refuses it while Link is in the background).
@@ -62,7 +66,9 @@ export function useRemoteControlHost() {
               timeout,
             ]).finally(() => clearTimeout(timer));
             console.log('[RemoteControl] MediaProjection consent result:', granted);
-            if (!granted) {
+            if (granted) {
+              sharingWith = deviceId;
+            } else {
               deny(deviceId, { type: 'denied' });
             }
             // LinkRemoteControlServer keeps streaming until stopRemoteControlHost() is called.
@@ -74,7 +80,8 @@ export function useRemoteControlHost() {
           }
         }
       } else if (signal.type === 'stop') {
-        if (linkApi.isMobile) {
+        if (linkApi.isMobile && (sharingWith === null || sharingWith === deviceId)) {
+          sharingWith = null;
           isPromptingRemoteControl = false;
           // Best effort: the stream also ends when the viewer disconnects.
           linkApi.stopRemoteControlHost().catch(() => {});

@@ -1,6 +1,6 @@
-// Native playback of a received stream (a phone's audio sink or microphone) through a WASAPI
-// shared-mode render client, on a thread of its own registered with MMCSS as "Pro Audio" and woken
-// by the engine's event each period.
+// Playback of a received stream (another device's audio sink or microphone) through the platform
+// (core/platform `Audio`): the platform pulls from an `AudioOutput` each period (WASAPI's render event,
+// Android's AudioTrack writes), and the core fills it from the network.
 //
 // Audio arrives from the network in 10 ms packets with jitter, so it passes through a small adaptive
 // buffer: playback starts once START_BUFFER_MS is queued, the target grows a step each time the
@@ -9,8 +9,10 @@
 // backlog left by a burst would otherwise never drain).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+
+use super::delay::DelayLine;
 
 const START_BUFFER_MS: u32 = 30;
 const MAX_BUFFER_MS: u32 = 120;
@@ -26,11 +28,13 @@ pub struct OutputSettings {
     volume_bits: AtomicU32,
     device: Mutex<Option<String>>,
     generation: AtomicU32,
+    // Only a local output's copy is delayed (delay.rs); a received stream plays as soon as it can.
+    delay_ms: AtomicU32,
 }
 
 impl Default for OutputSettings {
     fn default() -> Self {
-        Self { volume_bits: AtomicU32::new(1.0f32.to_bits()), device: Mutex::new(None), generation: AtomicU32::new(0) }
+        Self { volume_bits: AtomicU32::new(1.0f32.to_bits()), device: Mutex::new(None), generation: AtomicU32::new(0), delay_ms: AtomicU32::new(0) }
     }
 }
 
@@ -55,9 +59,22 @@ impl OutputSettings {
     fn device(&self) -> Option<String> {
         self.device.lock().ok().and_then(|d| d.clone())
     }
+
+    pub fn set_delay_ms(&self, delay_ms: u32) {
+        self.delay_ms.store(delay_ms.min(super::delay::MAX_DELAY_MS), Ordering::Relaxed);
+    }
+
+    fn delay_ms(&self) -> u32 {
+        self.delay_ms.load(Ordering::Relaxed)
+    }
 }
 
-/// The adaptive buffer between the network and the render thread, in interleaved f32 samples.
+enum Buffer {
+    Network(Jitter),
+    Local(DelayLine),
+}
+
+/// The adaptive buffer between the network and the platform's playback, in interleaved f32 samples.
 pub(crate) struct Jitter {
     channels: usize,
     queue: VecDeque<f32>,
@@ -142,197 +159,168 @@ impl Jitter {
     }
 }
 
-struct Shared {
+/// One stream's audio as the platform plays it: the jitter buffer, with the listener's volume and output device.
+#[derive(uniffi::Object)]
+pub struct AudioOutput {
     settings: Arc<OutputSettings>,
-    jitter: Mutex<Jitter>,
-    stop: AtomicBool,
+    buffer: Mutex<Buffer>,
     sample_rate: u32,
     channels: u16,
+    // A local output plays only on its own device: falling back to the default would copy the captured
+    // sound back into the capture.
+    #[cfg_attr(not(desktop), allow(dead_code))]
+    exact_device: bool,
 }
 
-/// Plays until dropped.
-pub struct Player {
-    shared: Arc<Shared>,
-}
-
-impl Player {
-    pub fn start(settings: Arc<OutputSettings>, sample_rate: u32, channels: u16) -> Self {
+impl AudioOutput {
+    pub fn new(settings: Arc<OutputSettings>, sample_rate: u32, channels: u16) -> Self {
         let channels = channels.clamp(1, 8);
-        let shared = Arc::new(Shared { settings, jitter: Mutex::new(Jitter::new(sample_rate, channels as usize)), stop: AtomicBool::new(false), sample_rate, channels });
-        let thread_shared = shared.clone();
-        let spawned = std::thread::Builder::new().name("link-audio-out".into()).spawn(move || imp::run(&thread_shared));
-        if let Err(e) = spawned {
-            log::warn!("Audio playback thread could not start: {}", e);
+        Self {
+            settings,
+            buffer: Mutex::new(Buffer::Network(Jitter::new(sample_rate, channels as usize))),
+            sample_rate,
+            channels,
+            exact_device: false,
         }
-        Self { shared }
+    }
+
+    /// A copy of this device's own sound for one extra output (local.rs), on that output only.
+    pub(crate) fn local(settings: Arc<OutputSettings>, sample_rate: u32, channels: u16) -> Self {
+        let channels = channels.clamp(1, 8);
+        Self {
+            settings,
+            buffer: Mutex::new(Buffer::Local(DelayLine::new(sample_rate, channels as usize))),
+            sample_rate,
+            channels,
+            exact_device: true,
+        }
     }
 
     /// Queues decoded interleaved 16-bit samples.
     pub fn push(&self, samples: &[i16]) {
-        if let Ok(mut jitter) = self.shared.jitter.lock() {
-            jitter.push(samples);
+        if let Ok(mut buffer) = self.buffer.lock() {
+            match &mut *buffer {
+                Buffer::Network(jitter) => jitter.push(samples),
+                Buffer::Local(line) => line.push(&samples.iter().map(|&s| s as f32 / 32768.0).collect::<Vec<_>>()),
+            }
         }
+    }
+
+    /// Queues captured interleaved float samples (a local output's copy).
+    pub(crate) fn push_float(&self, samples: &[f32]) {
+        if let Ok(mut buffer) = self.buffer.lock()
+            && let Buffer::Local(line) = &mut *buffer
+        {
+            line.push(samples);
+        }
+    }
+
+    /// Fills `out` (interleaved, whole frames) with the next audio at the listener's volume, or silence.
+    pub(crate) fn pull_into(&self, out: &mut [f32]) {
+        let gain = self.settings.volume();
+        match self.buffer.lock() {
+            Ok(mut buffer) => match &mut *buffer {
+                Buffer::Network(jitter) => jitter.pull(out, gain),
+                Buffer::Local(line) => line.pull(out, gain, self.settings.delay_ms()),
+            },
+            Err(_) => out.fill(0.0),
+        }
+    }
+
+    /// Whether the player must stay on the chosen device, never falling back to the default.
+    #[cfg(desktop)]
+    pub(crate) fn exact_device(&self) -> bool {
+        self.exact_device
+    }
+
+    /// How much audio waits to be played.
+    pub fn queued_ms(&self) -> u32 {
+        let frames = self.buffer.lock().map(|b| match &*b {
+            Buffer::Network(jitter) => jitter.queued_frames(),
+            Buffer::Local(line) => line.queued_frames(),
+        });
+        frames.map(|f| (f as u64 * 1000 / self.sample_rate.max(1) as u64) as u32).unwrap_or(0)
+    }
+
+    /// Changes whenever the output device is chosen again; a running player reopens its endpoint.
+    #[cfg(desktop)]
+    pub(crate) fn generation(&self) -> u32 {
+        self.settings.generation.load(Ordering::Relaxed)
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// The next `frames` frames (interleaved float), silence where nothing has arrived.
+    pub(crate) fn read_samples(&self, frames: u32) -> Vec<f32> {
+        let mut out = vec![0.0; frames.min(48_000) as usize * self.channels as usize];
+        self.pull_into(&mut out);
+        out
+    }
+}
+
+#[uniffi::export]
+impl AudioOutput {
+    /// The next `frames` frames as little-endian 32-bit float bytes (interleaved), silence where nothing has
+    /// arrived.
+    pub fn read(&self, frames: u32) -> Vec<u8> {
+        self.read_samples(frames).iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    /// The output device the listener chose; None follows the system default.
+    pub fn device_id(&self) -> Option<String> {
+        self.settings.device()
+    }
+}
+
+/// Plays a stream through the platform until dropped.
+pub struct Player {
+    audio: Arc<dyn crate::core::platform::Audio>,
+    id: u32,
+    output: Arc<AudioOutput>,
+}
+
+impl Player {
+    pub fn start(audio: Arc<dyn crate::core::platform::Audio>, settings: Arc<OutputSettings>, sample_rate: u32, channels: u16) -> Result<Self, String> {
+        Self::start_output(audio, Arc::new(AudioOutput::new(settings, sample_rate, channels)))
+    }
+
+    /// Plays `output`, which the caller keeps filling.
+    pub(crate) fn start_output(audio: Arc<dyn crate::core::platform::Audio>, output: Arc<AudioOutput>) -> Result<Self, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let (sample_rate, channels) = (output.sample_rate, output.channels);
+        let (adapter, handed) = (audio.clone(), output.clone());
+        match crate::core::platform::guarded(move || adapter.playback_start(id, sample_rate, channels, handed)) {
+            Some(None) => Ok(Self { audio, id, output }),
+            Some(Some(reason)) => Err(reason),
+            None => Err("the platform's audio adapter failed".into()),
+        }
+    }
+
+    /// Queues decoded interleaved 16-bit samples.
+    pub fn push(&self, samples: &[i16]) {
+        self.output.push(samples);
+    }
+
+    /// How far behind the sound is on this device: what waits in the buffer.
+    pub fn latency_ms(&self) -> u32 {
+        self.output.queued_ms()
     }
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        let (audio, id) = (self.audio.clone(), self.id);
+        let _ = crate::core::platform::guarded(move || audio.playback_stop(id));
     }
-}
-
-#[cfg(windows)]
-mod imp {
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
-
-    use windows::core::Result;
-    use windows::Win32::Media::Audio::{IAudioRenderClient, AUDCLNT_SHAREMODE_SHARED};
-
-    use super::Shared;
-    use crate::core::plugins::loopback::imp::{activate, default_render_id, float_format, open_device, Event, ProAudioThread, STREAMFLAGS_EVENT_CONVERTED};
-
-    // Bounds how long a stop or a device change takes to be noticed; the engine's event normally
-    // wakes the thread every period (10 ms).
-    const EVENT_WAIT_MS: u32 = 50;
-    // How often a player that follows the system default checks whether the default changed.
-    const DEFAULT_CHECK: Duration = Duration::from_secs(1);
-    const REOPEN_DELAY: Duration = Duration::from_millis(500);
-
-    enum Exit {
-        Stopped,
-        Reopen,
-    }
-
-    pub(super) fn run(shared: &Shared) {
-        // Not having it is only a scheduling hint lost, never a reason to fail playback.
-        let _pro_audio = ProAudioThread::register();
-        while !shared.stop.load(Ordering::Relaxed) {
-            match play(shared) {
-                Ok(Exit::Stopped) => break,
-                Ok(Exit::Reopen) => {}
-                // A device unplugged or disabled mid-stream lands here: the selected device (or the
-                // new default) is opened again shortly.
-                Err(e) => {
-                    log::warn!("Audio playback: {}; reopening the output", e);
-                    std::thread::sleep(REOPEN_DELAY);
-                }
-            }
-        }
-    }
-
-    /// Plays on one endpoint until stopped, until the device selection or the default changes, or
-    /// until the endpoint fails.
-    fn play(shared: &Shared) -> Result<Exit> {
-        let generation = shared.settings.generation.load(Ordering::Relaxed);
-        let selected = shared.settings.device();
-        let device = open_device(selected.as_deref())?;
-        // SAFETY: GetId on a live device; the string is freed exactly once.
-        let opened_id = unsafe {
-            let id = device.GetId()?;
-            let text = id.to_string().ok();
-            windows::Win32::System::Com::CoTaskMemFree(Some(id.0 as _));
-            text
-        };
-        let follows_default = selected.is_none() || selected != opened_id;
-
-        let client = activate(&device)?;
-        let format = float_format(shared.sample_rate, shared.channels);
-        let ready = Event::new().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-        // SAFETY: `format` is complete and outlives the call. A zero buffer duration asks for the
-        // smallest buffer the engine allows in event mode. The event outlives the stream: it is
-        // dropped after `client`, which is stopped first.
-        let (buffer_frames, render) = unsafe {
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, STREAMFLAGS_EVENT_CONVERTED, 0, 0, &format, None)?;
-            client.SetEventHandle(ready.handle())?;
-            (client.GetBufferSize()?, client.GetService::<IAudioRenderClient>()?)
-        };
-        let channels = shared.channels as usize;
-        // SAFETY: starts the initialised stream; the buffer starts out as silence.
-        unsafe { client.Start()? };
-
-        let mut last_default_check = Instant::now();
-        let result = loop {
-            ready.wait(EVENT_WAIT_MS);
-            if shared.stop.load(Ordering::Relaxed) {
-                break Ok(Exit::Stopped);
-            }
-            if shared.settings.generation.load(Ordering::Relaxed) != generation {
-                break Ok(Exit::Reopen);
-            }
-            if follows_default && last_default_check.elapsed() >= DEFAULT_CHECK {
-                last_default_check = Instant::now();
-                if default_render_id() != opened_id {
-                    break Ok(Exit::Reopen);
-                }
-            }
-            // SAFETY: GetBuffer/ReleaseBuffer are paired; the engine's buffer holds exactly
-            // `available` frames of `channels` f32 samples while it is held.
-            let filled = unsafe {
-                (|| -> Result<()> {
-                    let padding = client.GetCurrentPadding()?;
-                    let available = buffer_frames.saturating_sub(padding);
-                    if available == 0 {
-                        return Ok(());
-                    }
-                    let data = render.GetBuffer(available)?;
-                    let out = std::slice::from_raw_parts_mut(data as *mut f32, available as usize * channels);
-                    let gain = shared.settings.volume();
-                    match shared.jitter.lock() {
-                        Ok(mut jitter) => jitter.pull(out, gain),
-                        Err(_) => out.fill(0.0),
-                    }
-                    render.ReleaseBuffer(available, 0)
-                })()
-            };
-            if let Err(e) = filled {
-                break Err(e);
-            }
-        };
-        // SAFETY: stops the stream started above.
-        unsafe {
-            let _ = client.Stop();
-        }
-        result
-    }
-
-    /// Opens `device_id` (or the default) and plays `duration` of silence through the same path a
-    /// stream uses. Used by an ignored test that needs a real audio device.
-    #[cfg(test)]
-    pub(super) fn play_silence(device_id: Option<&str>, duration: Duration) -> Result<()> {
-        let device = open_device(device_id)?;
-        let client = activate(&device)?;
-        let format = float_format(48_000, 2);
-        let ready = Event::new().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-        // SAFETY: as in `play`.
-        unsafe {
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, STREAMFLAGS_EVENT_CONVERTED, 0, 0, &format, None)?;
-            client.SetEventHandle(ready.handle())?;
-            let buffer_frames = client.GetBufferSize()?;
-            let render = client.GetService::<IAudioRenderClient>()?;
-            client.Start()?;
-            let started = Instant::now();
-            let mut jitter = super::Jitter::new(48_000, 2);
-            while started.elapsed() < duration {
-                ready.wait(EVENT_WAIT_MS);
-                let available = buffer_frames - client.GetCurrentPadding()?;
-                if available == 0 {
-                    continue;
-                }
-                let data = render.GetBuffer(available)?;
-                let out = std::slice::from_raw_parts_mut(data as *mut f32, available as usize * 2);
-                jitter.pull(out, 1.0);
-                render.ReleaseBuffer(available, 0)?;
-            }
-            client.Stop()?;
-        }
-        Ok(())
-    }
-}
-
-#[cfg(not(windows))]
-mod imp {
-    pub(super) fn run(_shared: &super::Shared) {}
 }
 
 #[cfg(test)]
@@ -401,10 +389,4 @@ mod tests {
         assert!(out.iter().all(|&s| s == 1.0));
     }
 
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "needs a real audio output device"]
-    fn the_default_render_endpoint_plays_200_ms_of_silence() {
-        imp::play_silence(None, std::time::Duration::from_millis(200)).expect("the default output plays");
-    }
 }

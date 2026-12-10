@@ -42,7 +42,7 @@ Both apps take a default address at build time. Users can always enter another s
 
 ```bash
 LINK_RENDEZVOUS_URL=wss://link.example.com npm run build:windows
-LINK_RENDEZVOUS_URL=wss://link.example.com npm run build:android
+LINK_RENDEZVOUS_URL=wss://link.example.com npm run build:android:phone
 ```
 
 ### Test

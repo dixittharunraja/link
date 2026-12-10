@@ -171,7 +171,7 @@ describe('AudioSinkTab hosting', () => {
 });
 
 describe('AudioSinkTab listening', () => {
-  it('joins by address with a PIN, plays, reports stats and leaves', async () => {
+  it('joins by address with a PIN, plays, shows the delay and leaves', async () => {
     const user = userEvent.setup();
     renderTab();
     const connect = screen.getByRole('button', { name: 'Connect' });
@@ -187,10 +187,8 @@ describe('AudioSinkTab listening', () => {
     act(() => fakeLink.emit('onAudioSinkAdmitted', 'Living Room PC'));
     expect(screen.getByRole('status')).toHaveTextContent('Receiving audio from Living Room PC');
 
-    act(() => fakeLink.emit('onAudioSinkStats', { latencyMs: 42, bufferMs: 60, underruns: 1, dropped: 0, clockSynced: false }));
-    const stats = screen.getByRole('group', { name: 'Stream statistics' });
-    expect(stats).toHaveTextContent('Pipeline 42 ms (unsynced)');
-    expect(stats).toHaveTextContent('Underruns 1');
+    act(() => fakeLink.emit('onAudioSinkLatency', 42));
+    expect(screen.getByText('Delay 42 ms')).toBeInTheDocument();
 
     const volume = screen.getByRole('slider', { name: 'Volume' });
     fireEvent.change(volume, { target: { value: '1.5' } });
@@ -208,13 +206,13 @@ describe('AudioSinkTab listening', () => {
     act(() => fakeLink.emit('onAudioSinkPairedSessionStarted', 'p1', 'tok-1', '10.0.0.21'));
     expect(screen.getByText('Pixel has an audio session')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Join' }));
-    expect(fakeLink.mock('joinAudioSinkPaired')).toHaveBeenCalledWith('10.0.0.21', 'tok-1', 'Pixel');
+    expect(fakeLink.mock('joinAudioSinkPaired')).toHaveBeenCalledWith('p1', 'tok-1', 'Pixel');
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
 
     // Typing a paired host's address uses its token instead of the PIN flow.
     act(() => fakeLink.emit('onAudioSinkPairedSessionStarted', 'p2', 'tok-2', '10.0.0.22'));
     await user.type(screen.getByPlaceholderText("Host's IP address"), '10.0.0.99,10.0.0.22{Enter}');
-    expect(fakeLink.mock('joinAudioSinkPaired')).toHaveBeenLastCalledWith('10.0.0.22', 'tok-2', 'Laptop');
+    expect(fakeLink.mock('joinAudioSinkPaired')).toHaveBeenLastCalledWith('p2', 'tok-2', 'Laptop');
     expect(fakeLink.mock('joinAudioSinkGuest')).not.toHaveBeenCalled();
   });
 
@@ -321,19 +319,6 @@ describe('AudioSinkTab when a request fails', () => {
     ]);
     toastError.mockRestore();
   });
-
-  it('explains each stream figure and marks only the ones that need attention', () => {
-    renderTab();
-    act(() => fakeLink.emit('onAudioSinkAdmitted', 'Den'));
-    act(() => fakeLink.emit('onAudioSinkStats', { latencyMs: 30, bufferMs: 80, underruns: 0, dropped: 2, clockSynced: true }));
-    const stats = screen.getByRole('group', { name: 'Stream statistics' });
-    expect(stats).toHaveTextContent('Pipeline 30 ms');
-    expect(stats).not.toHaveTextContent('unsynced');
-    expect(within(stats).getByText('Buffer 80 ms')).toHaveAttribute('title', expect.stringContaining('Playback buffer depth'));
-    expect(within(stats).getByText('Pipeline 30 ms')).not.toHaveClass('tt-stat--warn');
-    expect(within(stats).getByText('Underruns 0')).not.toHaveClass('tt-stat--warn');
-    expect(within(stats).getByText('Dropped 2')).toHaveClass('tt-stat--warn');
-  });
 });
 
 describe('AudioSinkTab scanning', () => {
@@ -344,5 +329,56 @@ describe('AudioSinkTab scanning', () => {
     await user.click(screen.getByRole('button', { name: 'Decoded' }));
     expect(screen.queryByRole('button', { name: 'Decoded' })).not.toBeInTheDocument();
     expect(fakeLink.mock('joinAudioSinkGuest')).toHaveBeenCalledWith('link:10.0.0.90:7003');
+  });
+});
+
+describe('AudioSinkTab local outputs', () => {
+  const outputs = {
+    source: 'Speakers',
+    outputs: [
+      { id: 'a', name: 'Headphones A', on: false, delayMs: 120, volume: 1 },
+      { id: 'b', name: 'Headphones B', on: true, delayMs: 0, volume: 0.5 },
+    ],
+  };
+
+  it('turns an output on with its saved delay and volume, and shows sliders only while it plays', async () => {
+    const user = userEvent.setup();
+    fakeLink.mock('getLocalOutputs').mockResolvedValue(outputs);
+    renderTab();
+    const a = await screen.findByRole('switch', { name: 'Headphones A' });
+    expect(a).not.toBeChecked();
+    expect(screen.getByText(/what Speakers plays/)).toBeInTheDocument();
+    expect(screen.queryByRole('slider', { name: 'Delay for Headphones A' })).not.toBeInTheDocument();
+    expect(screen.getByRole('slider', { name: 'Delay for Headphones B' })).toBeInTheDocument();
+
+    await user.click(a);
+    expect(fakeLink.mock('setLocalOutput')).toHaveBeenCalledWith('a', true, 120, 1);
+    expect(await screen.findByRole('slider', { name: 'Delay for Headphones A' })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole('slider', { name: 'Delay for Headphones A' }), { target: { value: '200' } });
+    expect(fakeLink.mock('setLocalOutput')).toHaveBeenLastCalledWith('a', true, 200, 1);
+    expect(screen.getByText('200 ms')).toBeInTheDocument();
+  });
+
+  it('keeps an output off and says why when it cannot start', async () => {
+    const user = userEvent.setup();
+    fakeLink.mock('getLocalOutputs').mockResolvedValue(outputs);
+    fakeLink.mock('setLocalOutput').mockRejectedValueOnce({ code: 'refused', message: 'This is the output being copied' });
+    renderTab();
+    const a = await screen.findByRole('switch', { name: 'Headphones A' });
+    await user.click(a);
+    expect(await screen.findByRole('alert')).toHaveTextContent('This is the output being copied');
+    expect(a).not.toBeChecked();
+  });
+
+  it('is not offered on a phone or where the platform cannot copy', async () => {
+    fakeLink.mock('getLocalOutputs').mockResolvedValue(outputs);
+    const { unmount } = renderTab(true);
+    await waitFor(() => expect(screen.getByText('Join a Session')).toBeInTheDocument());
+    expect(screen.queryByText('Play on more outputs')).not.toBeInTheDocument();
+    unmount();
+    fakeLink.unsupport('localOutputs');
+    renderTab();
+    expect(screen.queryByText('Play on more outputs')).not.toBeInTheDocument();
   });
 });

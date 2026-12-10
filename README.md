@@ -123,7 +123,7 @@ npm run doctor             # checks this machine and tells you exactly what is m
 
 npm run dev                # desktop app with hot reload (Tauri dev)
 npm run build:windows      # Windows installer (also rebuilds the drive driver when its code changed)
-npm run build:android      # signed Android APK
+npm run build:android:phone  # signed phone APK (build:android:tv: the TV APK); add -- --fast for a quick test build
 npm run clean              # delete build output (add --deep to drop the Rust cache too)
 ```
 
@@ -132,7 +132,7 @@ building), the Android SDK and NDK, the Android Rust target, Windows Developer M
 installed but missing from it, and sets `CMAKE_POLICY_VERSION_MINIMUM` for you, so those two common first-build
 failures are handled.
 
-`npm run install:windows` runs the installer just built, and `npm run install:android` installs the built APK over adb
+`npm run install:windows` runs the installer just built, and `npm run install:android:phone` (or `:tv`, add `-- --fast` for a test build) installs the built APK over adb
 (USB debugging on).
 
 ### Signing

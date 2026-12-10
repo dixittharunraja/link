@@ -57,7 +57,7 @@ export const Segmented: React.FC<{
   </div>
 );
 
-/** One group of settings: a small label above a single card of rows divided by hairlines (the Screentime look). */
+/** One group of settings: a small label above a single card of rows divided by hairlines. */
 export const SettingsGroup: React.FC<{ title: string; children: React.ReactNode }> = ({ title, children }) => (
   <section className="set-group" aria-label={title}>
     <h2 className="section-label">{title}</h2>

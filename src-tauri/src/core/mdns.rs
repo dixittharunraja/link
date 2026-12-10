@@ -8,7 +8,7 @@
 //     id = hex( SHA-256( "link-mdns-v1" || device_id || epoch )[0..8] )
 //
 // where `"link-mdns-v1"` is its 12 ASCII bytes, `device_id` its UTF-8 bytes and `epoch` an 8-byte
-// big-endian u64, unix_seconds / 3600. The Android core (LinkMdns.java) computes the same bytes. A
+// big-endian u64, unix_seconds / 3600. A
 // paired device derives the ids of every trusted device for the previous, current and next epoch and
 // reacts only to a match, so a passive observer sees a random-looking 16 hex digit name that changes
 // hourly and cannot be tied to a device name, type or to the same device an hour later.
@@ -125,7 +125,7 @@ impl State {
 /// only for a change of either, a record event, the hourly id rotation, and (while a paired device is
 /// heard) to keep that device listed.
 pub fn start(manager: Arc<DeviceManager>) {
-    tauri::async_runtime::spawn(async move {
+    crate::core::runtime::spawn(async move {
         let mut state = State { daemon: None, events: None, advertised: None, heard: HashMap::new() };
         let mut trust = manager.stores.trust_store.read().await.subscribe();
         let visibility = manager.discovery.visibility_signal();

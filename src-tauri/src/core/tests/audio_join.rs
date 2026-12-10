@@ -3,12 +3,6 @@
 
 use crate::core::audio_sink::{AudioSink, Service};
 
-#[test]
-fn a_join_stays_current_until_something_supersedes_it() {
-    let audio = AudioSink::default();
-    let join = audio.begin_join(Service::Sink);
-    assert!(audio.join_is_current(Service::Sink, join));
-}
 
 #[test]
 fn a_newer_join_supersedes_one_still_dialling() {

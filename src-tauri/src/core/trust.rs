@@ -2,8 +2,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use crate::core::identity::compute_cert_fingerprint;
 use crate::core::settings::FileWriter;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,27 +241,4 @@ impl TrustStore {
         }
     }
 
-    /// Computes the pool hash, which changes whenever the set of trusted devices changes:
-    /// 1. For each device, compute s_i = ID_i || ':' || FP_i
-    /// 2. Sort lexicographically by device_id
-    /// 3. Join with '|'
-    /// 4. Truncated SHA-256 (first 16 hex chars)
-    pub fn compute_pool_hash(&self) -> String {
-        let mut sorted: Vec<&TrustedDevice> = self.devices.values().collect();
-        sorted.sort_by(|a, b| a.device_id.cmp(&b.device_id));
-
-        let canonical: String = sorted
-            .iter()
-            .map(|d| {
-                let fp = compute_cert_fingerprint(&d.cert_pem);
-                format!("{}:{}", d.device_id, fp)
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-
-        let mut hasher = Sha256::new();
-        hasher.update(canonical.as_bytes());
-        let hash_hex = hex::encode(hasher.finalize());
-        hash_hex.chars().take(16).collect()
-    }
 }

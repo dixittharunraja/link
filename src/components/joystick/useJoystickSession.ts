@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { pushBackHandler } from '../../utils/backNav';
 import { link } from '../../bridge/link';
+import { DEFAULT_TURBO, TURBO_RATES, type TurboSettings } from '../../types/joystick';
 
 /** The full controller state sent to the host. */
 interface PadState {
@@ -34,6 +35,8 @@ const ignore = () => {};
 interface SessionOptions {
   host: string;
   haptics: boolean;
+  /** Buttons the host repeats on its own while held (core/plugins/gamepad.rs). */
+  turbo?: TurboSettings;
   /** True while a custom layout is being edited: the pad is released and nothing is held. */
   editing: boolean;
   onClose: () => void;
@@ -45,11 +48,13 @@ interface SessionOptions {
  * send loop (a change goes out at once, an unchanged state every 100 ms so a dropped UDP packet
  * cannot leave a button stuck), and the disconnect watchdog. Returns the PadInput the controls use.
  */
-export function useJoystickSession({ host, haptics, editing, onClose, onDisconnected }: SessionOptions): PadInput {
+export function useJoystickSession({ host, haptics, turbo = DEFAULT_TURBO, editing, onClose, onDisconnected }: SessionOptions): PadInput {
   const linkApi = link;
   const state = useRef<PadState>(idle());
   const hapticsRef = useRef(haptics);
   hapticsRef.current = haptics;
+  const turboRef = useRef(turbo);
+  turboRef.current = turbo;
 
   useEffect(() => {
     linkApi.setImmersiveMode(true).catch(ignore);
@@ -69,11 +74,14 @@ export function useJoystickSession({ host, haptics, editing, onClose, onDisconne
     const interval = setInterval(() => {
       const s = state.current;
       const now = Date.now();
-      const current = `${s.lx} ${s.ly} ${s.rx} ${s.ry} ${s.lt} ${s.rt} ${s.buttons}`;
+      // The host does the repeating, so a held turbo button is sent once like any other.
+      const { buttons: turboBits, speed } = turboRef.current;
+      const rate = turboBits ? TURBO_RATES[speed] : 0;
+      const current = `${s.lx} ${s.ly} ${s.rx} ${s.ry} ${s.lt} ${s.rt} ${s.buttons} ${turboBits} ${rate}`;
       if (current === lastSent && now - lastSentAt < JOYSTICK_HEARTBEAT_MS) return;
       lastSent = current;
       lastSentAt = now;
-      linkApi.sendJoystickState(host, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt, s.buttons).catch(ignore);
+      linkApi.sendJoystickState(host, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt, s.buttons, turboBits, rate).catch(ignore);
     }, SEND_CHECK_MS);
     return () => clearInterval(interval);
   }, [host, linkApi]);

@@ -9,7 +9,15 @@
 // When no direct path exists (both ends behind strict NATs or a firewall that blocks UDP) the
 // connection simply fails; a relay is documented in cloud/README.md for later.
 
+mod forward;
+mod service;
 mod tunnel;
+
+pub use service::Service;
+#[cfg(test)]
+pub(crate) use forward::{close_tunnel_for_test, open_raw_channel_for_test};
+#[cfg(test)]
+pub(crate) use tunnel::{link_in_process, restart_tunnel_for_test};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,6 +45,10 @@ const PING_EVERY: Duration = Duration::from_secs(90);
 // A paired device the service said was offline is not asked again for this long: when it comes
 // online it dials the devices it misses itself.
 const OFFLINE_BACKOFF: Duration = Duration::from_secs(10 * 60);
+// A dial that failed (no answer yet, or no path found this time) is tried again this soon, a couple of
+// times, before it waits for the next ping: the first try often meets a device that just changed network.
+const QUICK_RETRY: Duration = Duration::from_secs(10);
+const QUICK_RETRIES: u32 = 2;
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -72,6 +84,8 @@ pub(crate) fn signed_message(nonce: &str) -> String {
 pub(crate) enum SignalKind {
     Offer,
     Answer,
+    // A new offer for a kept connection, after a change of network.
+    Restart,
 }
 
 /// A WebRTC offer or answer one device sent another through the service.
@@ -87,6 +101,7 @@ pub(crate) fn parse_signal(data: &Value) -> Option<Signal> {
     let kind = match data["kind"].as_str()? {
         "offer" => SignalKind::Offer,
         "answer" => SignalKind::Answer,
+        "restart" => SignalKind::Restart,
         _ => return None,
     };
     let session = data["session"].as_str()?;
@@ -123,15 +138,71 @@ pub struct Internet {
     dialing: std::sync::Mutex<std::collections::HashSet<String>>,
     // Woken when a paired device disconnects, so a closed rendezvous connection opens again.
     missing: Notify,
+    // Failed dials in a row, per device address, and the wake-up for their quick retry.
+    failures: std::sync::Mutex<HashMap<String, u32>>,
+    redial: Notify,
+    // Set by a change of network: the open tunnels restart once the service is reached again.
+    restart_tunnels: std::sync::atomic::AtomicBool,
+    // Open tunnels, by device id. Two at once when both devices dialled: the transport keeps one session and
+    // the other's tunnel closes with its control connection.
+    tunnels: std::sync::Mutex<HashMap<String, Vec<Arc<tunnel::Tunnel>>>>,
+    // The one-shot listeners (transfers, the speed test) a tunnel may lead to while they wait.
+    one_shot: std::sync::Mutex<std::collections::HashSet<u16>>,
+    // Tests run each device's services on ports of their own; None is the control connection.
+    #[cfg(test)]
+    test_ports: std::sync::Mutex<HashMap<Option<Service>, u16>>,
 }
 
 impl Internet {
+    /// Where this device's own `service` listens (None: the control connection), for channels the other end opens.
+    fn local_port(&self, service: Option<Service>) -> u16 {
+        #[cfg(test)]
+        if let Some(port) = self.test_ports.lock().ok().and_then(|p| p.get(&service).copied()) {
+            return port;
+        }
+        service.map_or(crate::core::transport::LINK_PORT, Service::port)
+    }
+
+    /// The device's newest open tunnel.
+    fn tunnel(&self, device_id: &str) -> Option<Arc<tunnel::Tunnel>> {
+        self.tunnels.lock().ok()?.get(device_id)?.last().cloned()
+    }
+
+    fn offers_one_shot(&self, port: u16) -> bool {
+        self.one_shot.lock().is_ok_and(|ports| ports.contains(&port))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_port_for_test(&self, service: Option<Service>, port: u16) {
+        if let Ok(mut ports) = self.test_ports.lock() {
+            ports.insert(service, port);
+        }
+    }
+
     /// The setting or the network changed: reconnect to the service (or stop) and redial.
     pub fn restart(&self) {
         if let Ok(mut offline) = self.offline.lock() {
             offline.clear();
         }
+        if let Ok(mut failures) = self.failures.lock() {
+            failures.clear();
+        }
+        if self.tunnels.lock().is_ok_and(|t| !t.is_empty()) {
+            self.restart_tunnels.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         self.restart.notify_one();
+    }
+
+    /// Counts a dial to `addr`; a failure answers how soon to try again, if it is to be tried soon at all.
+    fn note_dial(&self, addr: &str, ok: bool) -> Option<Duration> {
+        let mut failures = self.failures.lock().ok()?;
+        if ok {
+            failures.remove(addr);
+            return None;
+        }
+        let count = failures.entry(addr.to_string()).or_default();
+        *count += 1;
+        (*count <= QUICK_RETRIES).then_some(QUICK_RETRY)
     }
 
     /// A paired device disconnected: it may now need reaching over the internet.
@@ -156,8 +227,12 @@ impl DeviceManager {
         self.stores.settings.lock().is_ok_and(|s| s.get_bool(SETTING, false)) && self.internet_server().is_some()
     }
 
-    /// Whether every paired device is connected by some route; then nobody needs the service.
+    /// Whether every paired device is connected by some route and none through a tunnel; then nobody
+    /// needs the service. A tunnel keeps it, to carry the tunnel's restart after a change of network.
     async fn all_paired_connected(&self) -> bool {
+        if self.net.internet.tunnels.lock().is_ok_and(|t| !t.is_empty()) {
+            return false;
+        }
         let trusted = self.stores.trust_store.read().await.list();
         let peers = self.net.active_peers.read().await;
         trusted.iter().all(|d| peers.contains_key(&d.device_id) || self.is_blocked(&d.device_id))
@@ -237,6 +312,16 @@ impl DeviceManager {
         if let Ok(mut outbox) = self.net.internet.outbox.lock() {
             *outbox = Some(tx);
         }
+        if self.net.internet.restart_tunnels.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let tunnels: Vec<_> = self.net.internet.tunnels.lock().map(|t| t.values().flatten().cloned().collect()).unwrap_or_default();
+            for tunnel in tunnels {
+                tokio::spawn(async move {
+                    if let Err(e) = tunnel.restart().await {
+                        log::info!("[Internet] restart failed, redialling: {}", e);
+                    }
+                });
+            }
+        }
         self.dial_missing_over_internet().await;
 
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
@@ -261,6 +346,7 @@ impl DeviceManager {
                     // A device that dropped since is asked again here rather than on a timer of its own.
                     self.dial_missing_over_internet().await;
                 }
+                _ = self.net.internet.redial.notified() => self.dial_missing_over_internet().await,
                 _ = self.net.internet.restart.notified() => {
                     let _ = sink.send(Message::Close(None)).await;
                     return Ok(());
@@ -286,6 +372,19 @@ impl DeviceManager {
                         }
                         let (manager, from) = (self.clone(), from.to_string());
                         tokio::spawn(async move { tunnel::answer(manager, from, device_id, session, sdp).await });
+                    }
+                    SignalKind::Restart => {
+                        let Some(device_id) = self.paired_device_with_address(from).await else { return };
+                        let Some(tunnel) = self.net.internet.tunnel(&device_id) else { return };
+                        let (manager, from) = (self.clone(), from.to_string());
+                        tokio::spawn(async move {
+                            match tunnel.answer_restart(sdp).await {
+                                Ok(sdp) => {
+                                    manager.net.internet.send(&from, json!({ "kind": "answer", "session": session, "sdp": sdp }));
+                                }
+                                Err(e) => log::info!("[Internet] could not answer a restart: {}", e),
+                            }
+                        });
                     }
                     SignalKind::Answer => {
                         if let Some(waiter) = self.net.internet.waiting.lock().ok().and_then(|mut w| w.remove(&session)) {
@@ -338,10 +437,16 @@ impl DeviceManager {
             }
             let manager = self.clone();
             tokio::spawn(async move {
-                if let Err(e) = tunnel::dial(&manager, &addr).await {
+                let result = tunnel::dial(&manager, &device.device_id, &addr).await;
+                manager.net.internet.dialing.lock().map(|mut d| d.remove(&addr)).ok();
+                let retry = manager.net.internet.note_dial(&addr, result.is_ok());
+                if let Err(e) = result {
                     log::info!("Internet connection to {} failed: {}", device.device_id, e);
                 }
-                manager.net.internet.dialing.lock().map(|mut d| d.remove(&addr)).ok();
+                if let Some(wait) = retry {
+                    tokio::time::sleep(wait).await;
+                    manager.net.internet.redial.notify_one();
+                }
             });
         }
     }
@@ -362,22 +467,112 @@ pub(crate) fn session_ice(remote: bool) -> (webrtc::peer_connection::RTCConfigur
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![RTCIceServer { urls: vec![STUN.to_string()], ..Default::default() }])
         .build();
-    (config, vec!["0.0.0.0:0".to_string(), "[::]:0".to_string()])
+    (config, internet_bind_addrs())
+}
+
+/// The addresses WebRTC binds to reach a device over the internet: the one this device's internet
+/// traffic leaves from, per family (IPv6 first-class: on most mobile networks it needs no NAT). A
+/// wildcard would bind every adapter, virtual machines' host-only networks and idle VPNs included,
+/// which can never reach the other device and only fill the log with failed sends.
+pub(crate) fn internet_bind_addrs() -> Vec<String> {
+    bind_addrs(outbound_ip("1.1.1.1:53"), outbound_ip("[2606:4700:4700::1111]:53"))
+}
+
+/// The local address the system would send from to reach `target`; connecting a UDP socket sends nothing.
+fn outbound_ip(target: &str) -> Option<std::net::IpAddr> {
+    let target: std::net::SocketAddr = target.parse().ok()?;
+    let socket = std::net::UdpSocket::bind(if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
+    socket.connect(target).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// One bind address per family with a route; with none at all, the wildcards, so the connection still binds.
+fn bind_addrs(v4: Option<std::net::IpAddr>, v6: Option<std::net::IpAddr>) -> Vec<String> {
+    let addrs: Vec<String> = [v4, v6].into_iter().flatten().map(|ip| std::net::SocketAddr::new(ip, 0).to_string()).collect();
+    if addrs.is_empty() { vec!["0.0.0.0:0".to_string(), "[::]:0".to_string()] } else { addrs }
 }
 
 impl DeviceManager {
+    /// Where a paired, connected device's `service` is reached from here: its own address on the LAN (or
+    /// Tailscale), and through the tunnel a loopback forwarder this device runs. None when the device is
+    /// not connected, not paired, or its tunnel is gone.
+    pub(crate) async fn endpoint(&self, device_id: &str, service: Service) -> Option<std::net::SocketAddr> {
+        let port = match self.route(device_id).await? {
+            Ok(ip) => return Some(std::net::SocketAddr::new(ip, service.port())),
+            Err(tunnel) => tunnel.forwarder_port(service).await,
+        };
+        let port = port.inspect_err(|e| log::warn!("[Internet] no {} forwarder: {}", service.label(), e)).ok()?;
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    /// Where the device's one-shot listener on `port` is reached from here, for one connection.
+    pub(crate) async fn one_shot_endpoint(&self, device_id: &str, port: u16) -> Option<std::net::SocketAddr> {
+        let port = match self.route(device_id).await? {
+            Ok(ip) => return Some(std::net::SocketAddr::new(ip, port)),
+            Err(tunnel) => tunnel.one_shot_port(port).await,
+        };
+        let port = port.inspect_err(|e| log::warn!("[Internet] no one-shot forwarder: {}", e)).ok()?;
+        Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    /// Lets the other device's tunnel reach this device's one-shot listener on `port` until the guard drops.
+    pub(crate) fn offer_one_shot(self: &Arc<Self>, port: u16) -> OneShot {
+        if let Ok(mut ports) = self.net.internet.one_shot.lock() {
+            ports.insert(port);
+        }
+        OneShot { manager: self.clone(), port }
+    }
+
+    /// A paired, connected device's own address, or its tunnel.
+    async fn route(&self, device_id: &str) -> Option<Result<std::net::IpAddr, Arc<tunnel::Tunnel>>> {
+        let ip = self.net.active_peers.read().await.get(device_id).filter(|p| p.trusted).map(|p| p.ip.clone())?;
+        let ip: std::net::IpAddr = ip.parse().ok()?;
+        if !ip.is_loopback() {
+            return Some(Ok(ip));
+        }
+        // A loopback peer with no tunnel is one whose tunnel is closing (or not registered yet): its address
+        // would lead to this device's own services. Tests run their devices on this machine.
+        match self.net.internet.tunnel(device_id) {
+            Some(tunnel) => Some(Err(tunnel)),
+            None if cfg!(test) => Some(Ok(ip)),
+            None => None,
+        }
+    }
+
+    /// Whether `cert` (DER) is the certificate pinned for paired, connected `device_id`. Over the internet whoever
+    /// relays the tunnel could answer a feature's connection in the device's place; this is how a client knows.
+    pub(crate) async fn is_pinned_cert(&self, device_id: &str, cert: &[u8]) -> bool {
+        use sha2::Digest;
+        self.peer_endpoint(device_id).await.is_some_and(|(_, pinned)| hex::encode(sha2::Sha256::digest(cert)) == pinned)
+    }
+
     /// Whether a connected device is reached through the internet tunnel.
     pub(crate) async fn reached_over_internet(&self, device_id: &str) -> bool {
         self.net.active_peers.read().await.get(device_id).is_some_and(|p| is_tunnel_addr(&p.ip))
     }
 }
 
+/// A one-shot listener offered through the tunnels; dropping it withdraws the offer.
+pub(crate) struct OneShot {
+    manager: Arc<DeviceManager>,
+    port: u16,
+}
+
+impl Drop for OneShot {
+    fn drop(&mut self) {
+        if let Ok(mut ports) = self.manager.net.internet.one_shot.lock() {
+            ports.remove(&self.port);
+        }
+    }
+}
+
 /// Signs SIGNED_PREFIX + nonce with this device's TLS key (ECDSA P-256, DER signature).
-fn sign(key_pem: &str, nonce: &str) -> Result<Vec<u8>, String> {
-    use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
-    let rng = ring::rand::SystemRandom::new();
+pub(crate) fn sign(key_pem: &str, nonce: &str) -> Result<Vec<u8>, String> {
+    use aws_lc_rs::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+    let rng = aws_lc_rs::rand::SystemRandom::new();
     let key_der = crate::core::transport::tls::parse_raw_der(key_pem);
-    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_der, &rng).map_err(|e| format!("unusable key: {e}"))?;
+    let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_der).map_err(|e| format!("unusable key: {e}"))?;
     let sig = pair.sign(&rng, signed_message(nonce).as_bytes()).map_err(|e| format!("signing failed: {e}"))?;
     Ok(sig.as_ref().to_vec())
 }
@@ -387,10 +582,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn address_is_the_certificate_hash_in_hex() {
-        assert_eq!(address(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    fn webrtc_binds_only_the_routed_addresses() {
+        let v4: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let v6: std::net::IpAddr = "2001:db8::5".parse().unwrap();
+        assert_eq!(bind_addrs(Some(v4), Some(v6)), ["192.0.2.10:0", "[2001:db8::5]:0"]);
+        assert_eq!(bind_addrs(Some(v4), None), ["192.0.2.10:0"]);
+        // With no route at all it still binds, as before.
+        assert_eq!(bind_addrs(None, None), ["0.0.0.0:0", "[::]:0"]);
+        // Traffic to this device's own loopback is not a way out.
+        assert_eq!(outbound_ip("127.0.0.1:9"), None);
     }
 
+    #[test]
+    fn a_failed_dial_is_retried_soon_twice_then_left_to_the_ping() {
+        let internet = Internet::default();
+        let retries: Vec<_> = (0..3).map(|_| internet.note_dial("a", false)).collect();
+        assert_eq!(retries, [Some(QUICK_RETRY), Some(QUICK_RETRY), None]);
+        // Success starts the count over.
+        assert_eq!(internet.note_dial("a", true), None);
+        assert_eq!(internet.note_dial("a", false), Some(QUICK_RETRY));
+        assert_eq!(internet.note_dial("b", false), Some(QUICK_RETRY), "each device counts on its own");
+    }
     #[test]
     fn a_server_must_be_a_wss_url() {
         assert!(valid_server(""));
@@ -412,8 +624,8 @@ mod tests {
 
     #[test]
     fn the_signature_verifies_with_the_certificate_key() {
-        use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
-        let key = rcgen::KeyPair::generate().unwrap();
+        use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let sig = sign(&key.serialize_pem(), "00ff").unwrap();
         let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key.public_key_raw());
         assert!(public.verify(b"link-rendezvous-v1:00ff", &sig).is_ok());

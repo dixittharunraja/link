@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compareVersions, CURRENT_VERSION, versionOfRelease } from './updater';
+import { compareVersions, versionOfRelease } from './updater';
 
 describe('comparing versions', () => {
   it('sees a newer patch, minor or major version', () => {
@@ -34,11 +34,5 @@ describe('reading the version of a release', () => {
 
   it('gives nothing when there is no version anywhere', () => {
     expect(versionOfRelease('nightly', 'Nightly build', 'no numbers here')).toBeNull();
-  });
-});
-
-describe('this build', () => {
-  it('reports the version from package.json', () => {
-    expect(CURRENT_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
   });
 });

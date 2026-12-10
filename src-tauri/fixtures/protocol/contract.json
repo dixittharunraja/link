@@ -39,6 +39,7 @@
   "rendezvousSignals": [
     { "name": "an offer", "data": { "kind": "offer", "session": "a1b2c3", "sdp": "v=0" }, "valid": true, "kind": "offer", "session": "a1b2c3", "sdp": "v=0" },
     { "name": "an answer", "data": { "kind": "answer", "session": "Z9", "sdp": "v=0" }, "valid": true, "kind": "answer", "session": "Z9", "sdp": "v=0" },
+    { "name": "a restart of a kept connection", "data": { "kind": "restart", "session": "r1", "sdp": "v=0" }, "valid": true, "kind": "restart", "session": "r1", "sdp": "v=0" },
     { "name": "an unknown kind", "data": { "kind": "candidate", "session": "a1", "sdp": "v=0" }, "valid": false },
     { "name": "no session", "data": { "kind": "offer", "sdp": "v=0" }, "valid": false },
     { "name": "a session with other characters", "data": { "kind": "offer", "session": "a-1", "sdp": "v=0" }, "valid": false },

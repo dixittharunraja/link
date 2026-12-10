@@ -157,6 +157,10 @@ impl Blocklist {
     }
 
     pub fn is_blocked(&self, id_or_ip: &str) -> bool {
+        // Every device reached over the internet shows at the tunnel's loopback address: it names no one.
+        if crate::core::internet::is_tunnel_addr(id_or_ip) {
+            return false;
+        }
         self.entries.iter().any(|e| e.id == id_or_ip || e.ip.as_deref() == Some(id_or_ip))
     }
 

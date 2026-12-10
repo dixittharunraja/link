@@ -194,10 +194,22 @@
   font-weight: 700;
   touch-action: none;
   user-select: none;
+  position: relative;
 }
 
 .jo-btn--round {
   border-radius: 50%;
+}
+
+/* Marks a turbo button, in its corner (.jo-btn is position: relative) without moving its label. */
+.jo-turbo-badge {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  font-size: 9px;
+  font-weight: 800;
+  color: var(--accent-solid);
+  pointer-events: none;
 }
 
 .jo-btn--pressed {

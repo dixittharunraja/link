@@ -44,7 +44,7 @@ struct Notification {
 /// that is allowed starts a pause; resuming one is always done.
 async fn follow_call_with_media(manager: &Arc<DeviceManager>, call: &CallEvent, allowed: bool) {
     let starts = !call.is_cancel && matches!(call.event.as_str(), "ringing" | "talking");
-    let any_playing = starts && allowed && manager.effects().media_sessions().await.iter().any(|s| s.is_playing);
+    let any_playing = starts && allowed && manager.effects().media_sessions(manager).await.iter().any(|s| s.is_playing);
     let action = {
         let mut state = manager.plugin_state.lock().await;
         if starts {
@@ -58,10 +58,10 @@ async fn follow_call_with_media(manager: &Arc<DeviceManager>, call: &CallEvent, 
     };
     if let Some(action) = action {
         manager.media_control_sent().await;
-        manager.effects().media_control(String::new(), action.to_string()).await;
+        manager.effects().media_control(manager, String::new(), action.to_string()).await;
     }
     if call.is_cancel || matches!(call.event.as_str(), "cancelled" | "talking") {
-        manager.effects().ring(false);
+        manager.effects().ring(manager, false);
     }
 }
 
@@ -81,7 +81,7 @@ pub(super) async fn on_telephony(manager: &Arc<DeviceManager>, _device_id: &str,
     let name = call.contact_name.as_deref().filter(|s| !s.is_empty()).or(number).unwrap_or("Unknown Caller").to_string();
     let text = match call.event.as_str() {
         "ringing" => {
-            manager.effects().ring(true);
+            manager.effects().ring(manager, true);
             number.map(|n| format!("Ringing: {}", n)).unwrap_or_else(|| "Incoming Call".into())
         }
         "talking" => number.map(|n| format!("On call - {}", n)).unwrap_or_else(|| "On call".into()),

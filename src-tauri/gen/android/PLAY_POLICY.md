@@ -44,10 +44,6 @@ device permissions).
   authorities are dropped (`LinkShareUris`), so another app cannot make Link read its private files. A share
   to a paired device's Direct Share tile is sent only after a one-tap confirmation that names the device
   and the files, because the activity cannot tell the system share sheet from another app calling it.
-- `rikka.shizuku.ShizukuProvider` is exported because the Shizuku API library requires it: the Shizuku
-  service (another app) hands its binder to it. It is protected by `INTERACT_ACROSS_USERS_FULL`, which
-  only the system and Shizuku running as shell hold. Shizuku is optional and used only for
-  game-controller input on devices where the user set it up.
 - The notification listener and accessibility services are exported with their system bind permissions,
   as Android requires.
 

@@ -15,7 +15,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify, RwLock};
-use tauri::{AppHandle, Emitter};
 use sha2::Digest;
 use rustls::pki_types::ServerName;
 use rustls::server::ServerConfig;
@@ -33,6 +32,7 @@ use crate::core::fs_transfer::Transfers;
 use crate::core::guest::GuestHub;
 use crate::core::handlers::Effects;
 use crate::core::input_guest::InputGuests;
+#[cfg(desktop)]
 use crate::core::joystick::Joystick;
 use crate::core::mount::MountService;
 use crate::core::audio_sink::AudioSink;
@@ -40,14 +40,14 @@ use crate::core::portal::Portal;
 use crate::core::walkie_talkie::WalkieTalkie;
 use crate::core::host::PluginState;
 use crate::core::permissions::PermissionStore;
+#[cfg(desktop)]
 use crate::core::plugins::runcommand::RunCommands;
 use crate::core::settings::{Blocklist, SettingsStore};
 
-// TCP port of the TLS control channel, shared with the Android core (LinkTransport.LINK_PORT).
-// Distinct from the UDP discovery port (discovery.rs), which Android also uses.
+// TCP port of the TLS control channel. Distinct from the UDP discovery port (discovery.rs).
 pub const LINK_PORT: u16 = 1739;
 
-// The heartbeat, the same on both sides (the Android core's LinkTransport follows this exactly): a side
+// The heartbeat: a side
 // sends a ping only when it has sent nothing at all on the connection for the interval, which is
 // HEARTBEAT_BUSY while it has a live session with that peer (screen or camera stream, input, a file
 // transfer, audio, a speed test) and HEARTBEAT_IDLE otherwise. A connection on which nothing at all
@@ -58,10 +58,8 @@ pub(crate) const HEARTBEAT_IDLE: Duration = Duration::from_secs(25);
 pub(crate) const DEAD_AFTER: Duration = Duration::from_secs(80);
 const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(not(windows))]
-const KEEPALIVE_PROBES: u32 = 3;
-// A connection silent this long loses a duplicate-connection tie-break to a fresh one (matches the
-// Android core's LinkTransport.STALE_AFTER_MS). Well above HEARTBEAT_IDLE, so a live connection that
+// A connection silent this long loses a duplicate-connection tie-break to a fresh one. Well above
+// HEARTBEAT_IDLE, so a live connection that
 // is merely between pings is never mistaken for a dead one.
 const STALE_AFTER_MS: i64 = 60_000;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -82,7 +80,7 @@ const MAX_SLOW_IN_FLIGHT: usize = 8;
 // requestId). They run off the read loop so a big directory listing does not hold up input,
 // heartbeats or audio. Anything order-sensitive (volume drags, media keys, input, signalling)
 // stays inline.
-const SPAWNED_PACKETS: &[&str] = &["link.fs.request", "link.resync.request", "link.audiosink.query"];
+const SPAWNED_PACKETS: &[&str] = &["link.resync.request", "link.audiosink.query", "link.remotemic.query"];
 // The scanned QR's addresses are dialled this far apart, the first to identify itself winning.
 const QR_DIAL_STAGGER: Duration = Duration::from_millis(250);
 // How long a dialled device has to identify itself.
@@ -161,11 +159,10 @@ fn now_ms() -> i64 {
 }
 
 /// TCP keepalive on a control connection, so a peer that vanished without closing is noticed even
-/// between heartbeats. Windows always sends ten probes; elsewhere three.
+/// between heartbeats. How many probes is the OS's (platform::os).
 fn enable_keepalive(stream: &TcpStream) {
     let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE_IDLE).with_interval(KEEPALIVE_INTERVAL);
-    #[cfg(not(windows))]
-    let keepalive = keepalive.with_retries(KEEPALIVE_PROBES);
+    let keepalive = crate::core::platform::os::keepalive_probes(keepalive);
     if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive) {
         log::debug!("Could not enable TCP keepalive: {}", e);
     }
@@ -224,6 +221,7 @@ impl PeerSession {
 pub struct Stores {
     pub(crate) trust_store: Arc<RwLock<TrustStore>>,
     pub(crate) permission_store: Arc<std::sync::Mutex<PermissionStore>>,
+    #[cfg(desktop)]
     pub(crate) run_commands: Arc<std::sync::Mutex<RunCommands>>,
     pub(crate) settings: Arc<std::sync::Mutex<SettingsStore>>,
     pub(crate) blocklist: Arc<std::sync::Mutex<Blocklist>>,
@@ -258,6 +256,8 @@ pub struct Net {
     pub(crate) ui_packets: std::sync::RwLock<Option<PacketSubscriptions>>,
     pub(crate) input_relay: crate::core::input_relay::InputRelay,
     pub(crate) internet: crate::core::internet::Internet,
+    // The host hearing devices come and go (core/peer_watch.rs); none on a PC.
+    pub(crate) peer_watch: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 /// Files: browsing other devices, transfers in flight, and mounted drives.
@@ -275,18 +275,26 @@ pub struct Files {
 pub struct Features {
     pub(crate) guests: Arc<GuestHub>,
     pub(crate) input_guests: Arc<InputGuests>,
+    // A PC hosting controllers (core/joystick.rs); any device as a controller (core/joystick_client.rs).
+    #[cfg(desktop)]
     pub(crate) joystick: Arc<Joystick>,
+    pub(crate) joystick_client: crate::core::joystick_client::JoystickClient,
     pub(crate) walkie: Arc<WalkieTalkie>,
     pub(crate) portal: Arc<Portal>,
     pub(crate) audio: Arc<AudioSink>,
     // Guest, joystick and web portal admission prompts per address.
     pub(crate) prompt_limiter: crate::core::ratelimit::PromptLimiter,
+    // Where the platform reports device changes (core/device.rs); set once when the watchers start.
+    pub(crate) device_news: std::sync::OnceLock<Arc<crate::core::platform::DeviceWatch>>,
+    /// Held across a whole refresh_device_watch, so a connect's start and a disconnect's stop reach the
+    /// platform in the order they were decided.
+    pub(crate) device_watch_turn: tokio::sync::Mutex<()>,
+    pub(crate) clipboard: crate::core::plugins::clipboard::Guard,
 }
 
 pub struct DeviceManager {
     pub(crate) identity: DeviceIdentity,
     pub(crate) discovery: Arc<DiscoveryManager>,
-    pub(crate) app_handle: Arc<RwLock<Option<AppHandle>>>,
     pub(crate) stores: Stores,
     pub(crate) pairing: Pairing,
     pub(crate) net: Net,
@@ -295,9 +303,42 @@ pub struct DeviceManager {
     pub(crate) plugin_state: Arc<tokio::sync::Mutex<PluginState>>,
     // What packets and input lines act through; the dispatch tests put a recorder here (handlers/effects.rs).
     pub(crate) effects: std::sync::OnceLock<Box<dyn Effects>>,
+    // The host's storage, shell and folders (core/platform); set once when the core starts, defaults in tests.
+    platform: std::sync::RwLock<Arc<crate::core::platform::Platform>>,
+}
+
+/// Binds `addr`, trying again (waits doubling from `first_wait` up to 30 s) while it is taken: the previous run
+/// still closing, or another program for a while. Without it the device stays unreachable until a restart.
+pub(crate) async fn bind_retrying(addr: SocketAddr, first_wait: Duration) -> TcpListener {
+    let mut wait = first_wait;
+    loop {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return listener,
+            Err(e) => {
+                log::warn!("Could not listen on {addr} ({e}); trying again in {} s", wait.as_secs_f32());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
 }
 
 impl DeviceManager {
+    pub(crate) fn platform(&self) -> Arc<crate::core::platform::Platform> {
+        self.platform.read().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    /// This app's own folders, which no peer may reach and the UI may not send (fs_server::own_dirs).
+    pub(crate) fn own_dirs(&self) -> Vec<std::path::PathBuf> {
+        crate::core::fs_server::own_dirs(&self.stores.config_dir, &self.platform().cache_dir)
+    }
+
+    pub(crate) fn set_platform(&self, platform: crate::core::platform::Platform) {
+        if let Ok(mut p) = self.platform.write() {
+            *p = Arc::new(platform);
+        }
+    }
+
     pub fn new(
         identity: DeviceIdentity,
         trust_store: Arc<RwLock<TrustStore>>,
@@ -323,10 +364,10 @@ impl DeviceManager {
         Ok(Arc::new(Self {
             identity,
             discovery,
-            app_handle: Arc::new(RwLock::new(None)),
             stores: Stores {
                 trust_store,
                 permission_store: Arc::new(std::sync::Mutex::new(PermissionStore::load(config_dir))),
+                #[cfg(desktop)]
                 run_commands: Arc::new(std::sync::Mutex::new(RunCommands::load(config_dir))),
                 settings: Arc::new(std::sync::Mutex::new(SettingsStore::load(config_dir))),
                 blocklist: Arc::new(std::sync::Mutex::new(Blocklist::load(config_dir))),
@@ -350,6 +391,7 @@ impl DeviceManager {
                 ui_packets: std::sync::RwLock::new(None),
                 input_relay: Default::default(),
                 internet: Default::default(),
+                peer_watch: std::sync::Mutex::new(None),
             },
             files: Files {
                 fs_clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -363,18 +405,33 @@ impl DeviceManager {
             features: Features {
                 guests: Arc::new(GuestHub::default()),
                 input_guests: Arc::new(InputGuests::default()),
+                #[cfg(desktop)]
                 joystick: Arc::new(Joystick::default()),
+                joystick_client: Default::default(),
                 walkie: Arc::new(WalkieTalkie::default()),
                 portal: Arc::new(Portal::default()),
                 audio: Arc::new(AudioSink::default()),
                 prompt_limiter: crate::core::ratelimit::PromptLimiter::new(5, std::time::Duration::from_secs(60)),
+                device_news: std::sync::OnceLock::new(),
+                device_watch_turn: tokio::sync::Mutex::new(()),
+                clipboard: Default::default(),
             },
             plugin_state: Arc::new(tokio::sync::Mutex::new(PluginState::default())),
             effects: std::sync::OnceLock::new(),
+            platform: std::sync::RwLock::default(),
         }))
     }
 
-    /// The UI's current packet subscriptions (types, or prefixes ending in "*").
+    /// Tells `host` when devices connect and disconnect, in place of any earlier one. Called inside the core's runtime.
+    pub fn set_peer_watch(self: &Arc<Self>, host: Arc<dyn crate::core::platform::PeerWatch>) {
+        let watch = crate::core::peer_watch::start(Arc::downgrade(self), host);
+        if let Ok(mut current) = self.net.peer_watch.lock()
+            && let Some(old) = current.replace(watch)
+        {
+            old.abort();
+        }
+    }
+
     pub fn set_packet_subscriptions(&self, keys: Vec<String>) {
         if let Ok(mut subs) = self.net.ui_packets.write() {
             *subs = Some(PacketSubscriptions::new(keys));
@@ -387,13 +444,11 @@ impl DeviceManager {
         if !wanted {
             return;
         }
-        if let Some(app) = self.app_handle.read().await.as_ref() {
-            let _ = app.emit("peer-packet", serde_json::json!({
-                "deviceId": device_id,
-                "type": pkt.packet_type,
-                "body": pkt.body,
-            }));
-        }
+        crate::core::events::emit("peer-packet", serde_json::json!({
+            "deviceId": device_id,
+            "type": pkt.packet_type,
+            "body": pkt.body,
+        }));
     }
 
     /// Opens pairing and returns the token for the QR now on screen.
@@ -420,17 +475,9 @@ impl DeviceManager {
         &self.identity.fingerprint
     }
 
-    pub fn set_app_handle(&self, handle: AppHandle) {
-        let app = self.app_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut w = app.write().await;
-            *w = Some(handle);
-        });
-    }
-
     pub async fn start_server(self: Arc<Self>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let addr: SocketAddr = format!("0.0.0.0:{}", LINK_PORT).parse()?;
-        let listener = TcpListener::bind(addr).await?;
+        let listener = bind_retrying(addr, Duration::from_secs(1)).await;
         log::info!("Link TCP TLS Server listening on port {}", LINK_PORT);
 
         let manager = self.clone();
@@ -612,9 +659,8 @@ impl DeviceManager {
             self.discovery.redial_signal().notify_one();
             self.net.internet.peer_lost();
             self.unmount_device(&dev_id).await;
-            if let Some(app) = self.app_handle.read().await.as_ref() {
-                let _ = app.emit("device-disconnected", serde_json::json!({ "deviceId": dev_id }));
-            }
+            self.refresh_device_watch().await;
+            crate::core::events::emit("device-disconnected", serde_json::json!({ "deviceId": dev_id }));
         }
     }
 
@@ -661,10 +707,26 @@ impl DeviceManager {
         }
     }
 
+    /// For tests: the peer's connection is gone (as when its socket closes).
+    #[cfg(test)]
+    pub(crate) async fn remove_test_peer(&self, device_id: &str) {
+        self.net.active_peers.write().await.remove(device_id);
+    }
+
     /// For tests: a paired, connected peer at `ip` whose outgoing packets land in the returned
     /// receiver, and the token its UDP input lines must be sealed with.
     #[cfg(test)]
     pub(crate) async fn insert_test_peer(&self, device_id: &str, ip: &str) -> (mpsc::Receiver<LinkPacket>, String) {
+        self.insert_test_peer_with_cert(device_id, ip, "").await
+    }
+
+    /// For tests: as insert_test_peer, presenting the certificate `cert_pem` (so a payload connection to or
+    /// from it is pinned to that certificate).
+    #[cfg(test)]
+    pub(crate) async fn insert_test_peer_with_cert(&self, device_id: &str, ip: &str, cert_pem: &str) -> (mpsc::Receiver<LinkPacket>, String) {
+        use base64::Engine;
+        let body: String = cert_pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        let cert_der = base64::engine::general_purpose::STANDARD.decode(body).unwrap_or_default();
         let (tx, rx) = mpsc::channel(256);
         let token = crate::core::input_relay::new_input_token();
         let session = PeerSession {
@@ -672,8 +734,8 @@ impl DeviceManager {
             device_name: "Test phone".to_string(),
             device_type: "phone".to_string(),
             ip: ip.to_string(),
-            cert_pem: String::new(),
-            cert_der: Vec::new(),
+            cert_pem: cert_pem.to_string(),
+            cert_der,
             trusted: true,
             incoming_capabilities: Vec::new(),
             outgoing_capabilities: Vec::new(),
@@ -733,10 +795,6 @@ impl DeviceManager {
 
     pub(crate) fn tls_connector(&self) -> TlsConnector {
         TlsConnector::from(self.net.client_config.clone())
-    }
-
-    pub(crate) async fn app_handle(&self) -> Option<AppHandle> {
-        self.app_handle.read().await.clone()
     }
 
     /// Address and pinned certificate fingerprint of a paired peer, for opening payload channels.

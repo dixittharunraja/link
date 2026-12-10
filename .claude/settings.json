@@ -3,7 +3,7 @@
     "allow": [
       "Bash(npm run lint)",
       "Bash(npm test)",
-      "Bash(npx tsc --noEmit -p .)",
+      "Bash(npm run typecheck)",
       "Bash(npx vitest run*)",
       "Bash(npm run knip)",
       "Bash(npm run dupes)",

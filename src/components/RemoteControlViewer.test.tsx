@@ -437,4 +437,17 @@ describe('RemoteControlViewer on a phone', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hide keyboard' }));
     expect(soft).not.toHaveFocus();
   });
+
+  it('raises the keyboard while a text field on the PC has focus, and lowers it after', () => {
+    platform.android = true;
+    render(<RemoteControlViewer deviceId="pc" deviceName="Desk" hostDeviceType="desktop" onClose={vi.fn()} />);
+    const soft = screen.getByLabelText('Text to type on the device');
+    signal({ type: 'textFocus', focused: true });
+    expect(soft).toHaveFocus();
+    // Another device's focus is not this session's.
+    signal({ type: 'textFocus', focused: false }, 'other');
+    expect(soft).toHaveFocus();
+    signal({ type: 'textFocus', focused: false });
+    expect(soft).not.toHaveFocus();
+  });
 });

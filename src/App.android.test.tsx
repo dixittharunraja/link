@@ -59,7 +59,7 @@ describe('App on an Android phone', () => {
     expect(document.querySelectorAll('.step-dot')).toHaveLength(4);
   });
 
-  it('opens the joystick for a PC from its panel and greets it by address', async () => {
+  it('opens the joystick for a PC from its panel and greets it by its id', async () => {
     const user = userEvent.setup();
     render(<App />);
     act(() =>
@@ -67,7 +67,7 @@ describe('App on an Android phone', () => {
     );
     await user.click(await screen.findByRole('button', { name: 'Gaming PC, Connected. Open controls' }));
     await user.click(await screen.findByRole('button', { name: 'Joystick' }));
-    expect(fakeLink.mock('sendJoystickHello')).toHaveBeenCalledWith('10.0.0.50', 'This PC');
+    expect(fakeLink.mock('sendJoystickHello')).toHaveBeenCalledWith('pc1', 'This PC');
     expect(screen.queryByRole('dialog', { name: 'Gaming PC' })).not.toBeInTheDocument();
   });
 

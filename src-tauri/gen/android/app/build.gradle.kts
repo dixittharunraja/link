@@ -122,13 +122,15 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.10.1")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    // QR scanning (LinkPlugin.scanQr): Google Play services' scanner, the same reader as the system camera's. The
+    // web view has no barcode reader of its own; without Play services the page's camera scanner is used instead.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     // Generates the self-signed certificate for the TLS identity; Android's java.security has no
     // certificate builder.
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.79")
+    testImplementation("org.bouncycastle:bcpkix-jdk18on:1.79")
     implementation("org.java-websocket:Java-WebSocket:1.5.7")
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
-    implementation("io.getstream:stream-webrtc-android:1.3.8")
+    // The generated Kotlin bindings (uniffi.app_lib) reach the Rust core through JNA.
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
     // Local tests (app/src/test): plain JVM, plus Robolectric where real Android behaviour is needed.
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16.1")

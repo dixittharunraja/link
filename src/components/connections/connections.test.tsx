@@ -71,6 +71,8 @@ describe('BatteryIndicator', () => {
     expect(screen.getByRole('img', { name: 'Battery 10%' })).toHaveClass('conn-battery-low');
     rerender(<BatteryIndicator level={9.6} charging />);
     expect(screen.getByRole('img', { name: 'Battery 10%, charging' })).not.toHaveClass('conn-battery-low');
+    rerender(<BatteryIndicator level={140} />);
+    expect(screen.getByRole('img', { name: 'Battery 100%' })).toBeInTheDocument();
     rerender(<BatteryIndicator level={-5} />);
     // An empty battery draws no fill.
     expect(screen.getByRole('img', { name: 'Battery 0%' }).querySelectorAll('rect')).toHaveLength(1);

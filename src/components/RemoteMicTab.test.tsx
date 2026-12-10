@@ -11,8 +11,9 @@ vi.mock('qrcode', () => ({ default: { toDataURL: () => Promise.resolve('data:ima
 // The camera scanner is covered by its own tests; here a decoded code is all that matters.
 vi.mock('./ModalDialog', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./ModalDialog')>()),
+  // The scanner hands over the addresses, already read out of the link: code (extractHost in dialogs/qrScan.ts).
   ScannerModal: ({ open, onDecoded }: { open: boolean; onDecoded: (text: string) => void }) =>
-    open ? <button type="button" onClick={() => onDecoded('link:10.0.0.90:7003')}>Decoded</button> : null,
+    open ? <button type="button" onClick={() => onDecoded('10.0.0.90')}>Decoded</button> : null,
 }));
 
 const identity = { deviceId: 'me', deviceName: 'Phone', ipAddress: '192.168.1.50' };
@@ -86,7 +87,7 @@ describe('RemoteMicTab on a computer (listener)', () => {
     act(() => fakeLink.emit('onRemoteMicPairedSessionStarted', 'p1', 'tok', '10.0.0.8'));
     expect(screen.getByText('Pixel is sharing its microphone')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Join stream' }));
-    expect(fakeLink.mock('joinRemoteMicPaired')).toHaveBeenCalledWith('10.0.0.8', 'tok');
+    expect(fakeLink.mock('joinRemoteMicPaired')).toHaveBeenCalledWith('p1', 'tok', 'Pixel');
     expect(screen.queryByText('Pixel is sharing its microphone')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(fakeLink.mock('leaveRemoteMic')).toHaveBeenCalled();
@@ -278,5 +279,15 @@ describe('RemoteMicTab scanning', () => {
     await user.click(screen.getByRole('button', { name: 'Scan QR code' }));
     await user.click(screen.getByRole('button', { name: 'Decoded' }));
     expect(fakeLink.mock('joinRemoteMicGuest')).toHaveBeenCalledWith('10.0.0.90');
+  });
+
+  it('joins a paired host it scanned with the session token, not the PIN', async () => {
+    const user = userEvent.setup();
+    renderTab(false);
+    act(() => fakeLink.emit('onRemoteMicPairedSessionStarted', 'p1', 'tok', '10.0.0.90'));
+    await user.click(screen.getByRole('button', { name: 'Scan QR code' }));
+    await user.click(screen.getByRole('button', { name: 'Decoded' }));
+    expect(fakeLink.mock('joinRemoteMicPaired')).toHaveBeenCalledWith('p1', 'tok', 'Pixel');
+    expect(fakeLink.mock('joinRemoteMicGuest')).not.toHaveBeenCalled();
   });
 });

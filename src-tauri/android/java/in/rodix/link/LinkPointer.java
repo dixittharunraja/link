@@ -11,10 +11,9 @@ import org.json.JSONObject;
 // A remote cursor for a TV (or any Android screen without a mouse), driven by a paired phone's
 // touchpad: relative moves, click buttons, click-drag and scroll, the same vocabulary the PC's
 // Remote Input understands. The pointer position lives here and is drawn by LinkCursorOverlay; clicks
-// are injected at that position through LinkAccessibilityService. Arrives as link.pointer packets over
-// the authenticated TCP link (see LinkInputRelay.sendToAndroidOverLink for why not UDP).
+// are injected at that position through LinkAccessibilityService. Driven by the core's input events
+// (LinkControls.kt).
 final class LinkPointer {
-    static final String PACKET_TYPE_POINTER = "link.pointer";
 
     /** The cursor stays on screen this long after the last movement. */
     private static final long CURSOR_HIDE_MS = 5000;
@@ -46,8 +45,34 @@ final class LinkPointer {
         main.post(() -> apply(app, action, dx, dy, button));
     }
 
+    /** Puts the pointer at a pixel (a remote-control tap or a digitizer pen), without drawing it. */
+    static void moveTo(float px, float py) {
+        main.post(() -> {
+            x = px;
+            y = py;
+        });
+    }
+
+    /** A digitizer pen touching or lifted where the pointer is. */
+    static void touch(Context context, boolean down) {
+        final Context app = context.getApplicationContext();
+        main.post(() -> {
+            LinkAccessibilityService service = LinkAccessibilityService.getInstance();
+            if (service == null) {
+                warnNoService(app);
+                return;
+            }
+            if (down) {
+                service.injectDigitizerTouch(x, y, true);
+                LinkCursorOverlay.showCrosshair(app, x, y);
+            } else {
+                service.endDigitizerTouch();
+            }
+        });
+    }
+
     private static void apply(Context context, String action, double dx, double dy, String button) {
-        int[] screen = LinkRemoteControlServer.realScreenSize(context);
+        int[] screen = LinkScreen.realSize(context);
         if (x < 0 || y < 0) {
             x = screen[0] / 2f;
             y = screen[1] / 2f;

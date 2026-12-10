@@ -6,7 +6,6 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 use crate::core::identity::DeviceIdentity;
 use crate::core::packet::LinkPacket;
 
@@ -19,8 +18,7 @@ pub const DISCOVERY_PORT: u16 = 1716;
 const FAST_ANNOUNCE: Duration = Duration::from_secs(2);
 const SLOW_ANNOUNCE: Duration = Duration::from_secs(30);
 // The fast pace only lasts this long; after it a still-missing device is looked for every
-// FAST_BACKOFF_ANNOUNCE, until the network changes or the search starts over (LinkDiscovery.java
-// does the same).
+// FAST_BACKOFF_ANNOUNCE, until the network changes or the search starts over.
 const FAST_WINDOW: Duration = Duration::from_secs(30);
 const FAST_BACKOFF_ANNOUNCE: Duration = Duration::from_secs(12);
 // Over Tailscale an announcement goes out this often (and says so, so it is not expired in between).
@@ -48,13 +46,15 @@ pub struct DiscoveryManager {
     device_name: Arc<RwLock<String>>,
     discovered: Arc<RwLock<HashMap<String, DiscoveredPeer>>>,
     visibility: Arc<RwLock<bool>>,
-    app_handle: Arc<RwLock<Option<AppHandle>>>,
     fast: Arc<AtomicBool>,
     // When the current fast search began.
     fast_since: Arc<std::sync::Mutex<std::time::Instant>>,
     wake: Arc<tokio::sync::Notify>,
     // Wakes the reconnect loop (core/reconnect.rs): a device was heard anew or moved, or a connection ended.
     redial: Arc<tokio::sync::Notify>,
+    // The host said its network changed: the reconnect loop treats the next pass as a change even when the
+    // addresses read the same (another Wi-Fi handing out the same address), since the connections died anyway.
+    network_news: Arc<AtomicBool>,
     // Wakes the expiry task: a peer was added, or announces faster than before.
     expiry_wake: Arc<tokio::sync::Notify>,
     visibility_changed: Arc<tokio::sync::Notify>,
@@ -68,14 +68,34 @@ pub struct DiscoveryManager {
     // would never be heard. Rebuilt only when the paired list changes (paired_key).
     paired_tokens: Arc<std::sync::RwLock<HashMap<String, (String, String)>>>,
     paired_key: std::sync::Mutex<Vec<(String, i64)>>,
+    // The host's network stack, asked for the multicast lock while broadcasts must be heard.
+    network: std::sync::RwLock<Arc<dyn crate::core::platform::Network>>,
+    // Until when broadcasts are heard even with every paired device connected (the app is in use).
+    listen_until: std::sync::Mutex<Option<std::time::Instant>>,
+    // What the host was last told, so it is told only when that changes. Held across deciding and telling, so
+    // two threads changing it at once cannot leave the host's lock the other way round.
+    multicast_held: std::sync::Mutex<bool>,
 }
 
 /// What a device with Device Visibility off announces instead of its name: a token only paired devices can
-/// recognise, the first 32 hex digits of SHA-256("<device id>:<certificate fingerprint>"). Matches
-/// LinkDiscovery.computePrivacyToken on Android.
+/// recognise, the first 32 hex digits of SHA-256("<device id>:<certificate fingerprint>").
 /// When a peer is dropped: three missed announcements at the pace it announced, at least 6 s, plus a second.
 fn expires_at(peer: &DiscoveredPeer) -> i64 {
     peer.last_seen + (peer.interval_ms * 3).max(6000) + 1000
+}
+
+/// Who an announcement names: (id, name, type). A visible device names itself; a hidden one sends only a token,
+/// recognised when it belongs to a paired device (`paired`: token to id and name), whose type is then unknown.
+/// An id that is not well formed is ignored: it keys the trust store and the permissions file.
+pub fn parse_announcement(packet: &LinkPacket, paired: &HashMap<String, (String, String)>) -> Option<(String, String, Option<String>)> {
+    match packet.packet_type.as_str() {
+        "link.identity" => packet.body["deviceId"].as_str().filter(|id| crate::core::identity::is_valid_device_id(id)).map(|id| {
+            let name = packet.body["deviceName"].as_str().and_then(crate::core::identity::received_device_name).unwrap_or_else(|| "Unknown device".into());
+            (id.to_string(), name, Some(packet.body["deviceType"].as_str().unwrap_or("desktop").to_string()))
+        }),
+        "link.identity.anon" => packet.body["token"].as_str().and_then(|token| paired.get(token).cloned()).map(|(id, name)| (id, name, None)),
+        _ => None,
+    }
 }
 
 pub fn privacy_token(device_id: &str, fingerprint: &str) -> String {
@@ -185,23 +205,82 @@ impl DiscoveryManager {
             identity,
             discovered: Arc::new(RwLock::new(HashMap::new())),
             visibility: Arc::new(RwLock::new(true)),
-            app_handle: Arc::new(RwLock::new(None)),
             fast: Arc::new(AtomicBool::new(true)),
             fast_since: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
             wake: Arc::new(tokio::sync::Notify::new()),
             redial: Arc::new(tokio::sync::Notify::new()),
+            network_news: Arc::new(AtomicBool::new(false)),
             expiry_wake: Arc::new(tokio::sync::Notify::new()),
             visibility_changed: Arc::new(tokio::sync::Notify::new()),
             heard_anew: Arc::new(std::sync::Mutex::new(HashSet::new())),
             remote: Arc::new(AtomicBool::new(false)),
             paired_tokens: Arc::new(std::sync::RwLock::new(HashMap::new())),
             paired_key: std::sync::Mutex::new(Vec::new()),
+            network: std::sync::RwLock::new(Arc::new(crate::core::platform::NoNetwork)),
+            listen_until: std::sync::Mutex::new(None),
+            multicast_held: std::sync::Mutex::new(false),
+        }
+    }
+
+    pub fn set_network(&self, network: Arc<dyn crate::core::platform::Network>) {
+        if let Ok(mut current) = self.network.write() {
+            *current = network;
+        }
+    }
+
+    /// Hears broadcasts for at least `window`, even with every paired device connected, so a new device to
+    /// pair with shows up while the app is open; then lets the lock go unless fast mode still wants it.
+    pub fn listen_for(self: &Arc<Self>, window: std::time::Duration) {
+        let until = std::time::Instant::now() + window;
+        if let Ok(mut current) = self.listen_until.lock() {
+            *current = Some(current.map_or(until, |c| c.max(until)));
+        }
+        self.update_multicast();
+        self.wake.notify_one();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let discovery = self.clone();
+            handle.spawn(async move {
+                tokio::time::sleep(window).await;
+                discovery.update_multicast();
+            });
+        }
+    }
+
+    /// Tells the host whether broadcasts must be heard now: while looking for someone (fast mode) or while
+    /// the app is in use. Only a change is passed on.
+    fn update_multicast(&self) {
+        let Ok(mut held) = self.multicast_held.lock() else { return };
+        // Read under the lock: a change after this point runs its own update once this one is done.
+        let listening = self.listen_until.lock().ok().and_then(|u| *u).is_some_and(|u| std::time::Instant::now() < u);
+        let wanted = self.fast.load(Ordering::Acquire) || listening;
+        if *held != wanted {
+            *held = wanted;
+            let network = self.network.read().map(|n| n.clone());
+            if let Ok(network) = network {
+                network.set_multicast(wanted);
+            }
         }
     }
 
     /// The reconnect loop waits on this between its ticks.
     pub(crate) fn redial_signal(&self) -> Arc<tokio::sync::Notify> {
         self.redial.clone()
+    }
+
+    /// The host's network changed: the reconnect loop redials as after an address change.
+    pub(crate) fn host_network_changed(&self) {
+        self.network_news.store(true, Ordering::Relaxed);
+        self.redial.notify_one();
+    }
+
+    /// The host's network changed its addresses or routes: the reconnect loop looks now and compares them.
+    pub(crate) fn host_network_refreshed(&self) {
+        self.redial.notify_one();
+    }
+
+    /// Whether the host said its network changed since the last call.
+    pub(crate) fn take_network_news(&self) -> bool {
+        self.network_news.swap(false, Ordering::Relaxed)
     }
 
     /// The devices heard anew or at a new address since the last call (see `heard_anew`).
@@ -265,9 +344,7 @@ impl DiscoveryManager {
         if is_new {
             self.heard_anew.lock().map(|mut set| set.insert(device_id.to_string())).ok();
             self.redial.notify_one();
-            if let Some(app) = self.app_handle.read().await.as_ref() {
-                let _ = app.emit("device-discovered", announced);
-            }
+            crate::core::events::emit("device-discovered", announced);
         }
     }
 
@@ -279,14 +356,7 @@ impl DiscoveryManager {
             }
             self.wake.notify_one();
         }
-    }
-
-    pub fn set_app_handle(&self, handle: AppHandle) {
-        let app = self.app_handle.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut w = app.write().await;
-            *w = Some(handle);
-        });
+        self.update_multicast();
     }
 
     pub fn get_discovered_peers(&self) -> Arc<RwLock<HashMap<String, DiscoveredPeer>>> {
@@ -295,14 +365,14 @@ impl DiscoveryManager {
 
     pub fn set_device_name(&self, name: String) {
         let current = self.device_name.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::core::runtime::spawn(async move {
             *current.write().await = name;
         });
     }
 
     pub fn set_visibility(&self, enabled: bool) {
         let (vis, changed) = (self.visibility.clone(), self.visibility_changed.clone());
-        tauri::async_runtime::spawn(async move {
+        crate::core::runtime::spawn(async move {
             *vis.write().await = enabled;
             changed.notify_one();
         });
@@ -315,6 +385,8 @@ impl DiscoveryManager {
 
     pub async fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use socket2::{Domain, Socket, Type};
+        // A fresh start looks for its paired devices at the fast pace, so broadcasts must be heard.
+        self.update_multicast();
         let std_sock = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
         let _ = std_sock.set_reuse_address(true);
         let _ = std_sock.set_broadcast(true);
@@ -329,7 +401,6 @@ impl DiscoveryManager {
         let rx_socket = socket.clone();
         let my_id = self.identity.device_id.clone();
         let peers_map = self.discovered.clone();
-        let app_handle_rx = self.app_handle.clone();
         let wake_rx = self.wake.clone();
         let redial_rx = self.redial.clone();
         let expiry_rx = self.expiry_wake.clone();
@@ -348,17 +419,7 @@ impl DiscoveryManager {
                     && let Ok(packet) = serde_json::from_slice::<LinkPacket>(&buf[..len]) {
                         // A visible device names itself. A hidden one sends only a token, which is recognised
                         // when it belongs to a paired device; its name then comes from the pairing.
-                        let heard: Option<(String, String, Option<String>)> = match packet.packet_type.as_str() {
-                            "link.identity" => packet.body["deviceId"].as_str().map(|id| {
-                                let name = packet.body["deviceName"].as_str().and_then(crate::core::identity::received_device_name).unwrap_or_else(|| "Unknown device".into());
-                                (id.to_string(), name, Some(packet.body["deviceType"].as_str().unwrap_or("desktop").to_string()))
-                            }),
-                            "link.identity.anon" => packet.body["token"]
-                                .as_str()
-                                .and_then(|token| paired_rx.read().ok().and_then(|map| map.get(token).cloned()))
-                                .map(|(id, name)| (id, name, None)),
-                            _ => None,
-                        };
+                        let heard = paired_rx.read().ok().and_then(|paired| parse_announcement(&packet, &paired));
                         if let Some((dev_id, dev_name, dev_type)) = heard
                                 && dev_id != my_id {
                                     // A token says nothing about the device's type: keep what was heard before.
@@ -433,10 +494,8 @@ impl DiscoveryManager {
                                     }
                                     // A paired device that turns up, or moves, is dialled now rather than on the next tick.
                                     redial_rx.notify_one();
-                                    if let Some(app) = app_handle_rx.read().await.as_ref() {
-                                        // The whole entry: id, name, type, address, when it was heard and its pace.
-                                        let _ = app.emit("device-discovered", announced);
-                                    }
+                                    // The whole entry: id, name, type, address, when it was heard and its pace.
+                                    crate::core::events::emit("device-discovered", announced);
                                 }
                     }
             }
@@ -475,8 +534,7 @@ impl DiscoveryManager {
                     continue;
                 }
 
-                let local: Vec<Ipv4Addr> = local_ip_address::list_afinet_netifas()
-                    .unwrap_or_default()
+                let local: Vec<Ipv4Addr> = crate::core::identity::interfaces()
                     .into_iter()
                     .filter_map(|(_, ip)| match ip {
                         IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(v4),
@@ -522,7 +580,6 @@ impl DiscoveryManager {
         // dropped. The task sleeps until the next peer is due and is woken when a peer is added or speeds
         // up (expiry_wake), so with nobody heard it does not wake at all.
         let expiry_map = self.discovered.clone();
-        let app_handle_exp = self.app_handle.clone();
         let expiry_wake = self.expiry_wake.clone();
         tokio::spawn(async move {
             loop {
@@ -538,10 +595,8 @@ impl DiscoveryManager {
                         keep
                     });
                 }
-                if let Some(app) = app_handle_exp.read().await.as_ref() {
-                    for id in expired_ids {
-                        let _ = app.emit("device-expired", serde_json::json!({ "deviceId": id }));
-                    }
+                for id in expired_ids {
+                    crate::core::events::emit("device-expired", serde_json::json!({ "deviceId": id }));
                 }
                 let next = expiry_map.read().await.values().map(expires_at).min();
                 match next {

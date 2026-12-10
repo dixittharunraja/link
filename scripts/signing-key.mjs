@@ -115,5 +115,5 @@ Now:
   1. Back up the .jks file and the password (two separate offline places). If either is lost you can never
      update an installed copy.
   2. Publish the SHA-256 fingerprint above in your README and release notes so people can verify the APK.
-  3. Build with: npm run build:android
+  3. Build with: npm run build:android:phone (and build:android:tv)
 `);

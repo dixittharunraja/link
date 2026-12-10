@@ -22,7 +22,7 @@ interface RemoteInputOverlayProps {
 // Scales touch deltas so the cursor can cross a full desktop display comfortably.
 const MOUSE_SENSITIVITY = 2.2;
 
-// Special-key codes (special() in core/plugins/input.rs). Ctrl shortcuts only come from a hardware keyboard
+// Special-key codes (key_for_code() in core/input_line.rs). Ctrl shortcuts only come from a hardware keyboard
 // attached to the phone.
 const SHORTCUT_KEYS: Record<string, number> = { a: 40, c: 41, v: 42, x: 43 }; // Select all, Copy, Paste, Cut
 const EDIT_KEYS: Record<string, number> = {
@@ -112,7 +112,7 @@ const RemoteInputOverlay: React.FC<RemoteInputOverlayProps> = ({ deviceId, hostD
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const val = e.target.value;
     if (!val || !linkApi) return;
-    // A negative special-key code carries a character (see special() in core/plugins/input.rs).
+    // A negative special-key code carries a character (see key_for_code() in core/input_line.rs).
     for (let i = 0; i < val.length; i++) sendQuietly(linkApi.sendSpecialKey(deviceId, -val.charCodeAt(i)));
     e.target.value = '';
   };

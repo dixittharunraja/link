@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::core::guest::{close_with, connect_guest_client, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_UNKNOWN_JOIN};
+use crate::core::guest::{first_message, release_client, close_with, connect_guest_client, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_UNKNOWN_JOIN};
 use crate::core::transport::DeviceManager;
 
 // Walkie-talkie signalling for devices that are not paired. The audio itself is WebRTC inside the
@@ -40,18 +40,7 @@ enum ClientCommand {
 }
 
 async fn guest_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
-    let mut first = None;
-    while let Some(Ok(message)) = guest.ws.next().await {
-        match message {
-            Message::Text(text) => {
-                first = serde_json::from_str::<Value>(text.as_str()).ok();
-                break;
-            }
-            Message::Close(_) => return,
-            _ => {}
-        }
-    }
-    let Some(first) = first else {
+    let Some(first) = first_message(&mut guest).await else {
         return close_with(&mut guest.ws, CLOSE_MALFORMED, "malformed join message").await;
     };
     if first["type"].as_str() != Some("join-guest") {
@@ -159,6 +148,8 @@ impl DeviceManager {
             }
         };
         let (tx, mut rx) = mpsc::channel::<ClientCommand>(32);
+        // A session ending late (a join replaced it) must not clear the newer one: it clears only its own.
+        let mine = tx.downgrade();
         self.features.walkie.client.lock().map(|mut c| *c = Some(tx)).ok();
 
         // The host's certificate is known from the handshake, so the PIN is computed locally.
@@ -197,7 +188,10 @@ impl DeviceManager {
                     }
                 }
             }
-            manager.features.walkie.client.lock().map(|mut c| *c = None).ok();
+            let current = release_client(&manager.features.walkie.client, &mine);
+            if !current {
+                return;
+            }
             let event = if graceful { "walkie-talkie-host-ended" } else { "walkie-talkie-host-closed" };
             manager.emit_event(event, json!({ "reason": reason })).await;
         });

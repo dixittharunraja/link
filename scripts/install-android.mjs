@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Installs the release APK on every connected Android device at the same time.
+// Installs the phone or TV APK on every connected Android device at the same time.
 //
-//   npm run install:android
+//   npm run install:android:phone   (install:android:tv for the TV APK)
+//     add -- --fast to install the fast test build instead
 //
 // Devices that are unauthorized or offline are skipped with a warning.
 // Exits non-zero if no device is connected or any install fails.
@@ -17,10 +18,18 @@ const sdk =
 const adbName = process.platform === "win32" ? "adb.exe" : "adb";
 const bundled = join(sdk, "platform-tools", adbName);
 const adb = existsSync(bundled) ? bundled : "adb";
-const apk = "src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk";
+const args = process.argv.slice(2);
+const kind = args.includes("--tv") ? "tv" : args.includes("--phone") ? "phone" : null;
+if (!kind) {
+  console.error("Say which APK: --phone or --tv (npm run install:android:phone).");
+  process.exit(1);
+}
+const fast = args.includes("--fast");
+// The files build.mjs saves (apkOutDir there).
+const apk = `src-tauri/gen/android/app/build/outputs/link-release/link${kind === "tv" ? "-tv" : ""}${fast ? "-fast" : ""}.apk`;
 
 if (!existsSync(apk)) {
-  console.error(`APK not found: ${apk}\nBuild it first (npm run build:android).`);
+  console.error(`APK not found: ${apk}\nBuild it first (npm run build:android:${kind}${fast ? " -- --fast" : ""}).`);
   process.exit(1);
 }
 

@@ -28,8 +28,6 @@ interface IncomingTransfer {
 
 /** The file this device is sending. `startedAt` is when it began (for the speed). */
 interface OutgoingFile {
-  index: number;
-  count: number;
   name: string;
   startedAt: number;
 }
@@ -118,7 +116,7 @@ export type PortalAction =
   | { type: 'sendFailed'; error: string }
   | { type: 'pinComputed'; pin: string }
   | { type: 'admitted'; peerName?: string }
-  | { type: 'fileStarted'; index: number; count: number; name: string; at: number }
+  | { type: 'fileStarted'; name: string; at: number }
   | { type: 'sendProgress'; sent: number; total: number }
   | { type: 'sendComplete' }
   | { type: 'sendCancelled' }
@@ -261,7 +259,7 @@ function senderReducer(state: PortalState, action: PortalAction): PortalState {
       return {
         ...state,
         senderPhase: 'sending',
-        currentFile: { index: action.index, count: action.count, name: action.name, startedAt: action.at },
+        currentFile: { name: action.name, startedAt: action.at },
         sendProgress: null,
       };
     case 'sendProgress':

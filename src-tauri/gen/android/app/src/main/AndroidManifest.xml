@@ -59,8 +59,8 @@
          throws a SecurityException. CHANGE_WIFI_STATE is a normal (no runtime prompt) permission
          and is genuinely applicable — this app does manage LAN/Wi-Fi device connections. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
-    <!-- Needed to hold a WifiManager.MulticastLock while the discovery UDP receiver is running —
-         see LinkDiscovery.Watcher.start() for why broadcast reception needs it on some chipsets. -->
+    <!-- Needed to hold a WifiManager.MulticastLock while the discovery UDP receiver
+         (core/discovery.rs) runs: some chipsets drop broadcasts without it. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- AudioPlaybackCapture (Audio Relay, Android-as-host) rides on the same MediaProjection
          consent+lifecycle as screen capture, even though only audio is used — the OS requires
@@ -110,7 +110,7 @@
     <!-- Presenter pointer-dot overlay — draws over whatever app the user is actually presenting
          from (slides, PDF viewer, etc.), not just Link's own WebView. Special permission: the
          manifest declaration alone grants nothing, the user must separately enable it via
-         Settings.ACTION_MANAGE_OVERLAY_PERMISSION (see LinkPresenterOverlay.requestPermission). -->
+         Settings.ACTION_MANAGE_OVERLAY_PERMISSION (see LinkControls.requestOverlay). -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
@@ -135,6 +135,12 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.app"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
+
+        <!-- The QR scanner (LinkPlugin.scanQr) is a Google Play services module; this asks Play to fetch it when
+             Link is installed, so the first scan does not wait for a download. -->
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="barcode_ui" />
 
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation"
@@ -169,6 +175,12 @@
             android:exported="false" />
 
         <!-- Share-sheet target: send files from any app to a paired device. -->
+        <!-- Asks for capture consent (MediaProjection) on behalf of the core's audio adapter (LinkAudio.kt). -->
+        <activity
+            android:name=".ProjectionConsentActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:exported="false" />
         <activity
             android:name=".ShareActivity"
             android:label="File Transfer (Link)"
@@ -197,17 +209,6 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths"></meta-data>
         </provider>
-        <!-- Required by the Shizuku API library: the Shizuku service delivers its binder to this
-             provider. Exported because Shizuku (another app) calls it; only callers holding
-             INTERACT_ACROSS_USERS_FULL (a signature/privileged permission: the system and Shizuku
-             running as shell) can reach it. See PLAY_POLICY.md. -->
-        <provider
-            android:name="rikka.shizuku.ShizukuProvider"
-            android:authorities="${applicationId}.shizuku"
-            android:multiprocess="false"
-            android:enabled="true"
-            android:exported="true"
-            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
         <receiver android:name="in.rodix.link.LinkBootReceiver"
                   android:exported="true">
             <!-- Exported only so the system can deliver these protected broadcasts; LinkBootReceiver

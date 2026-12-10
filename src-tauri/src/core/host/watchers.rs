@@ -1,11 +1,11 @@
-// The system state this PC pushes to paired devices as it changes: media sessions, volume, battery, lock
-// state, the clipboard and the screensaver, plus ringing.
+// The system state this device pushes to paired devices as it changes (media sessions, volume, battery; the
+// platform reports the changes, core/device.rs) and the screensaver, plus ringing.
 
 use super::*;
 
 impl DeviceManager {
     pub(crate) async fn broadcast_media(&self) {
-        let sessions = self.effects().media_sessions().await;
+        let sessions = self.effects().media_sessions(self).await;
         self.plugin_state.lock().await.media = sessions.clone();
         self.broadcast_permitted("mpris", || media_packet(&sessions)).await;
     }
@@ -39,8 +39,8 @@ impl DeviceManager {
 
     /// Reads the media sessions and tells the permitted peers when something other than the
     /// playback position changed.
-    pub(super) async fn refresh_media(&self) {
-        self.on_media_state(self.effects().media_sessions().await).await;
+    pub(crate) async fn refresh_media(&self) {
+        self.on_media_state(self.effects().media_sessions(self).await).await;
     }
 
     /// Takes a media state (read fresh, or rebuilt by the media watcher after an event) and tells the
@@ -63,8 +63,8 @@ impl DeviceManager {
     /// Reads the playback devices and tells the permitted peers when they changed. Nothing is sent
     /// while a peer's volume requests are being applied: apply_volume_requests replies with the
     /// result, and a read in between would send the requester a stale step.
-    pub(super) async fn refresh_volume(&self) {
-        let sinks = volume::list().await;
+    pub(crate) async fn refresh_volume(&self) {
+        let sinks = self.effects().volume_sinks(self).await;
         let changed = {
             let mut state = self.plugin_state.lock().await;
             let changed = !state.volume_worker && !sinks.is_empty() && state.volume != sinks;
@@ -110,14 +110,14 @@ impl DeviceManager {
             match next {
                 Some((sink, request)) => {
                     if let Some(percent) = request.volume {
-                        self.effects().set_volume(sink.clone(), percent).await;
+                        self.effects().set_volume(&self, sink.clone(), percent).await;
                     }
                     if let Some(muted) = request.muted {
-                        self.effects().set_muted(sink, muted).await;
+                        self.effects().set_muted(&self, sink, muted).await;
                     }
                 }
                 None => {
-                    let sinks = self.effects().volume_sinks().await;
+                    let sinks = self.effects().volume_sinks(&self).await;
                     {
                         let mut state = self.plugin_state.lock().await;
                         // A request that came in while the list was read is applied before replying.
@@ -141,36 +141,13 @@ impl DeviceManager {
     pub async fn refresh_screensaver(&self) {
         let enabled = self.stores.settings.lock().is_ok_and(|s| s.get_bool("screensaver_inhibit", true));
         let connected = !self.paired_peer_ids().await.is_empty();
-        screensaver::set_wanted(enabled && connected);
+        crate::core::platform::os::keep_display_on(enabled && connected);
         // Same lifecycle (every connect, disconnect and unpair passes through here).
-        self.refresh_state_watchers(connected).await;
-    }
-
-    /// Subscribes to the Windows volume and media change events while a paired device is connected
-    /// (nobody to tell otherwise) and drops the subscriptions when the last one goes.
-    pub(super) async fn refresh_state_watchers(&self, connected: bool) {
-        let mut state = self.plugin_state.lock().await;
-        if !connected {
-            state.volume_watch = None;
-            state.media_watch = None;
-            return;
-        }
-        if state.volume_watch.is_none()
-            && let Some(tx) = state.volume_events.clone() {
-                state.volume_watch = Some(volume::watch(move || {
-                    let _ = tx.send(());
-                }));
-            }
-        if state.media_watch.is_none()
-            && let Some(tx) = state.media_events.clone() {
-                state.media_watch = Some(media::watch(move |sessions| {
-                    let _ = tx.send(sessions);
-                }));
-            }
+        self.refresh_device_watch().await;
     }
 
     pub(crate) async fn stop_ringing(&self, device_id: &str, tell_peer: bool) {
-        self.effects().ring(false);
+        self.effects().ring(self, false);
         {
             let mut state = self.plugin_state.lock().await;
             if state.ringer.as_deref() == Some(device_id) {
@@ -188,13 +165,13 @@ impl DeviceManager {
         let ringer = self.plugin_state.lock().await.ringer.clone();
         match ringer {
             Some(id) => self.stop_ringing(&id, true).await,
-            None => self.effects().ring(false),
+            None => self.effects().ring(self, false),
         }
     }
 
     /// Reads the battery and tells paired devices when it changed.
-    pub(super) async fn refresh_battery(self: &Arc<Self>) {
-        let now = power::battery();
+    pub(crate) async fn refresh_battery(&self) {
+        let now = self.read_device(|d| d.battery()).await;
         let changed = {
             let mut state = self.plugin_state.lock().await;
             let changed = now.is_some() && state.battery != now;
@@ -207,70 +184,24 @@ impl DeviceManager {
     }
 
     pub fn start_watchers(self: &Arc<Self>) {
-        // Volume and media changes are pushed by Windows too, through watchers that only exist while a
-        // paired device is connected (refresh_state_watchers). They deliver here: the volume watcher
-        // says something changed and the state is read fresh (refresh_volume skips it mid-drag), the
-        // media watcher hands over the rebuilt state.
-        let mgr = self.clone();
-        let (volume_tx, mut volume_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (media_tx, mut media_rx) = tokio::sync::mpsc::unbounded_channel();
-        tauri::async_runtime::spawn(async move {
-            {
-                let mut state = mgr.plugin_state.lock().await;
-                state.volume_events = Some(volume_tx);
-                state.media_events = Some(media_tx);
-            }
-            // A device may have connected before the senders were in place.
-            mgr.refresh_state_watchers(!mgr.paired_peer_ids().await.is_empty()).await;
-            loop {
-                tokio::select! {
-                    Some(()) = volume_rx.recv() => mgr.refresh_volume().await,
-                    Some(sessions) = media_rx.recv() => mgr.on_media_state(sessions).await,
-                    else => break,
-                }
-            }
-        });
-
-        // Clipboard, lock state and battery are pushed by Windows (see sysevents.rs) instead of being polled.
-        let mgr = self.clone();
-        let mut events = sysevents::start();
-        tauri::async_runtime::spawn(async move {
-            let mut locked = power::is_locked();
-            mgr.refresh_battery().await;
-            while let Some(event) = events.recv().await {
-                match event {
-                    sysevents::Event::Clipboard => {
-                        // The program that copied may still hold the clipboard open for a moment.
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        let changed = tokio::task::spawn_blocking(clipboard::poll).await.ok().flatten();
-                        if let Some(text) = changed {
-                            mgr.broadcast_permitted("clipboard", || LinkPacket::new("link.clipboard", json!({ "content": text }))).await;
-                        }
-                    }
-                    sysevents::Event::Locked(now) => {
-                        if now != locked {
-                            locked = now;
-                            mgr.broadcast_paired(|| lock_packet(now, None)).await;
-                        }
-                    }
-                    sysevents::Event::Power => mgr.refresh_battery().await,
-                }
-            }
-        });
+        // The platform reports clipboard, lock, battery, volume and media changes (core/device.rs).
+        self.start_device_news();
 
         // Keep the display awake only while the setting is on and a paired device is connected. A
         // connect applies it through initial_sync; a disconnect is heard here (transport.rs emits the
         // event after the peer is gone), and the settings and unpair commands apply it themselves.
         let mgr = self.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::core::runtime::spawn(async move {
+            let mut events = crate::core::events::subscribe();
             mgr.refresh_screensaver().await;
-            if let Some(app) = mgr.app_handle().await {
-                use tauri::Listener;
-                let on_disconnect = mgr.clone();
-                app.listen("device-disconnected", move |_| {
-                    let mgr = on_disconnect.clone();
-                    tauri::async_runtime::spawn(async move { mgr.refresh_screensaver().await });
-                });
+            loop {
+                match events.recv().await {
+                    // Missed events may have held a disconnect: refresh then too.
+                    Ok((event, _)) if event == "device-disconnected" => mgr.refresh_screensaver().await,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => mgr.refresh_screensaver().await,
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
             }
         });
     }

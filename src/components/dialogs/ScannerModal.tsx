@@ -14,13 +14,14 @@ interface ScannerModalProps {
 
 // A camera view with a framing square; the camera only runs while it is open (useQrScanner).
 export const ScannerModal: React.FC<ScannerModalProps> = ({ open, onClose, onDecoded, title = t('common.qr.scanTitle') }) => {
-  const { videoRef, canvasRef, cameraReady, onVideoPlay } = useQrScanner(open, onDecoded, onClose);
+  const { videoRef, canvasRef, cameraReady, systemScanner, onVideoPlay } = useQrScanner(open, onDecoded, onClose);
   const dialogRef = useRef<HTMLDivElement>(null);
   useEscapeAndBack(onClose, open);
   // Focus moves into the scanner, Tab stays inside it, and focus returns to the opener on close.
   useDialogFocus(dialogRef, open);
 
-  if (!open) return null;
+  // The system scanner covers the screen with its own camera view.
+  if (!open || systemScanner) return null;
 
   return (
     <div className="popup-overlay" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="scanner-modal-title">

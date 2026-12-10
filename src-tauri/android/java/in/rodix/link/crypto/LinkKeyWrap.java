@@ -1,9 +1,9 @@
 package in.rodix.link.crypto;
 
-// Sealing the TLS private key at rest (LinkTls): AES-256-GCM under a key that lives in the Android
+// Sealing the TLS private key at rest (KeystoreKeyProtection, for the Rust core): AES-256-GCM under a key that lives in the Android
 // Keystore and cannot be exported, so a copy of the app's files (a rooted backup, a forensic image)
 // does not yield the device's identity key. Pure Java (javax.crypto only), so the JVM unit tests
-// run it with a software key; LinkTls supplies the Keystore key.
+// run it with a software key; KeystoreKeyProtection supplies the Keystore key.
 //
 // Layout: version (1 byte, 1) | IV length (1 byte) | IV | ciphertext || 16-byte tag. AAD is
 // "link.tls.key.v1", so a blob sealed for something else does not open here.

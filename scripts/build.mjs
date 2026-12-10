@@ -3,13 +3,14 @@
 //
 //   npm run doctor          check that this machine can build (prints exactly what is missing)
 //   npm run build:windows   build the drive driver (when its sources changed) and the Windows installer
-//   npm run build:android   build the signed Android APKs (phone and TV)
+//   npm run build:android:phone   build the signed phone APK (build:android:tv: the TV APK)
+//     add -- --fast for a quicker test build (npm run build:android:phone -- --fast)
 //   npm run clean           delete build output (add --deep to also delete the Rust build cache)
 //
 // The outputs stay where Tauri and Gradle put them (printed at the end).
 //
 //   node scripts/build.mjs <doctor|driver|windows|android|all|clean> [--deep] [--dry-run]
-//   node scripts/build.mjs android --phone    only the phone APK (--tv: only the TV APK)
+//   node scripts/build.mjs android --phone|--tv [--fast]
 //
 // It also fixes the two things that usually break a first build: it puts Cargo and CMake on PATH when they
 // are installed but missing from it, and it sets CMAKE_POLICY_VERSION_MINIMUM so CMake 4 can build Opus.
@@ -35,9 +36,16 @@ const androidProject = path.join(root, 'src-tauri', 'gen', 'android');
 // They are published from this folder (inside the git-ignored build output).
 const apkOutDir = path.join(androidProject, 'app', 'build', 'outputs', 'link-release');
 const androidApks = [
-  { label: 'Android APK (phone)', file: 'link.apk', targets: ['aarch64'] },
-  { label: 'Android APK (TV)', file: 'link-tv.apk', targets: ['aarch64', 'armv7'] },
+  { kind: 'phone', label: 'Android APK (phone)', file: 'link.apk', targets: ['aarch64'] },
+  { kind: 'tv', label: 'Android APK (TV)', file: 'link-tv.apk', targets: ['aarch64', 'armv7'] },
 ];
+// --fast: a test build that skips the release profile's whole-program optimisation (fat LTO, one codegen unit,
+// Cargo.toml) and keeps incremental work, so a rebuild takes minutes, not an hour. Same signing key, so it
+// installs over a release build; it is a little bigger and is saved as link-fast.apk / link-tv-fast.apk,
+// which upload-release.mjs never publishes.
+const fast = flags.has('--fast');
+const FAST_PROFILE = { CARGO_PROFILE_RELEASE_LTO: 'off', CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '256', CARGO_PROFILE_RELEASE_INCREMENTAL: 'true' };
+const apkFile = (apk) => (fast ? apk.file.replace('.apk', '-fast.apk') : apk.file);
 const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
 // The WinFsp drive driver is built from source into vendor/, which the installer bundles.
 const driverSource = path.join(root, 'native', 'link-fs-driver');
@@ -147,6 +155,7 @@ function checks(target) {
     const targets = output('rustup', ['target', 'list', '--installed']) ?? '';
     add('Rust target aarch64-linux-android', targets.includes('aarch64-linux-android'), 'Run: rustup target add aarch64-linux-android', ['android']);
     add('Rust target armv7-linux-androideabi (TV APK)', targets.includes('armv7-linux-androideabi'), 'Run: rustup target add armv7-linux-androideabi', ['android']);
+    add('cargo-ndk (checks the core for Android)', output('cargo', ['ndk', '--version']) !== null, 'Run: cargo install cargo-ndk', ['android']);
     if (isWindows) add('Windows Developer Mode (symbolic links)', canCreateSymlink(), 'Settings > System > For developers > Developer Mode', ['android']);
     add('Android signing key', signingKeyExists(), 'Run: node scripts/signing-key.mjs   (then back up the key file and its password)', ['android']);
   }
@@ -278,18 +287,73 @@ function buildWindows() {
   return true;
 }
 
-function buildAndroid() {
+// The newest NDK installed in the SDK.
+function androidNdk() {
+  const dir = androidSdk() ? path.join(androidSdk(), 'ndk') : '';
+  if (!dir || !fs.existsSync(dir)) return null;
+  const versions = fs.readdirSync(dir).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  return versions.length ? path.join(dir, versions[versions.length - 1]) : null;
+}
+
+// What the core's C libraries (libopus, built by audiopus_sys with CMake) need to cross-compile: the NDK,
+// a toolchain file per target (src-tauri/android/cmake) and the NDK's make, since CMake's default
+// generator on Windows (Visual Studio) cannot target Android. Only for the Android build: the Windows
+// build's own CMake projects keep their generator.
+function androidNativeEnv() {
+  const ndk = androidNdk();
+  if (!ndk) return {};
+  const toolchains = path.join(root, 'src-tauri', 'android', 'cmake');
+  const prebuilt = path.join(ndk, 'prebuilt', isWindows ? 'windows-x86_64' : `${process.platform}-x86_64`, 'bin');
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') ?? 'PATH';
+  return {
+    ANDROID_NDK_HOME: ndk,
+    CMAKE_GENERATOR: 'Unix Makefiles',
+    CMAKE_TOOLCHAIN_FILE_aarch64_linux_android: path.join(toolchains, 'aarch64-linux-android.cmake'),
+    CMAKE_TOOLCHAIN_FILE_armv7_linux_androideabi: path.join(toolchains, 'armv7-linux-androideabi.cmake'),
+    [pathKey]: [prebuilt, env[pathKey] ?? ''].join(isWindows ? ';' : ':'),
+  };
+}
+
+// The Kotlin bindings the Android service calls the Rust core through (src-tauri/src/ffi.rs), generated from
+// a host build of the library (the interface is the same on every target) into the Java source tree, where
+// git ignores them. Runs before the Android environment is applied: the host build's CMake projects need
+// their own generator.
+function generateBindings() {
+  const tauriDir = path.join(root, 'src-tauri');
+  if (run('cargo', ['build', '--lib'], { cwd: tauriDir }).status !== 0) return false;
+  const lib = path.join(tauriDir, 'target', 'debug', isWindows ? 'app_lib.dll' : process.platform === 'darwin' ? 'libapp_lib.dylib' : 'libapp_lib.so');
+  const out = path.join(tauriDir, 'android', 'java');
+  const args = ['run', '-q', '--features', 'uniffi-cli', '--bin', 'uniffi-bindgen', '--', 'generate', '--library', lib, '--language', 'kotlin', '--out-dir', out, '--no-format'];
+  if (run('cargo', args, { cwd: tauriDir }).status !== 0) return false;
+  // JNA loads the library by this name; the APK packs it as libapp_lib.so. A mismatch only shows on a phone.
+  const bindings = fs.readFileSync(path.join(out, 'uniffi', 'app_lib', 'app_lib.kt'), 'utf8');
+  if (!bindings.includes('return "app_lib"')) {
+    console.error('The generated bindings do not load libapp_lib.so. Check the library name in Cargo.toml.');
+    return false;
+  }
+  return true;
+}
+
+function buildAndroid(kinds) {
+  if (!generateBindings()) return false;
+  const saved = { ...env };
+  Object.assign(env, androidNativeEnv(), fast ? FAST_PROFILE : {});
+  try {
+    return buildAndroidApks(kinds);
+  } finally {
+    for (const key of Object.keys(env)) if (!(key in saved)) delete env[key];
+    Object.assign(env, saved);
+  }
+}
+
+function buildAndroidApks(kinds) {
   const built = path.join(androidProject, 'app', 'build', 'outputs', 'apk', 'universal', 'release', 'app-universal-release.apk');
   // Tauri links each target's library into jniLibs/<abi> and leaves it there, and Gradle packs whatever it
   // finds. Without clearing it, the phone APK would also carry the 32-bit library from an earlier TV build.
   const jniLibs = path.join(androidProject, 'app', 'src', 'main', 'jniLibs');
-  // The phone's Web Portal page is generated from the desktop's, so the APK always matches it.
-  if (run('node', [path.join(root, 'scripts', 'gen-phone-portal-page.mjs')]).status !== 0) return false;
   fs.mkdirSync(apkOutDir, { recursive: true });
-  // --phone or --tv builds just that APK (quicker while testing); neither builds both.
-  const only = flags.has('--phone') ? 'link.apk' : flags.has('--tv') ? 'link-tv.apk' : null;
-  for (const apk of androidApks.filter((a) => !only || a.file === only)) {
-    console.log(`\n== ${apk.label}: ${apk.targets.join(' + ')} ==\n`);
+  for (const apk of androidApks.filter((a) => kinds.includes(a.kind))) {
+    console.log(`\n== ${apk.label}${fast ? ' (fast test build)' : ''}: ${apk.targets.join(' + ')} ==\n`);
     fs.rmSync(jniLibs, { recursive: true, force: true });
     fs.rmSync(built, { force: true });
     const r = run('npx', ['tauri', 'android', 'build', '--apk', ...apk.targets.flatMap((t) => ['--target', t])]);
@@ -298,7 +362,7 @@ function buildAndroid() {
       console.error('The build finished but no APK was found. Check the signing keystore.');
       return false;
     }
-    const out = path.join(apkOutDir, apk.file);
+    const out = path.join(apkOutDir, apkFile(apk));
     fs.copyFileSync(built, out);
     reportOutput(apk.label, out);
   }
@@ -311,6 +375,7 @@ function clean() {
   const targets = [
     'dist',
     'src-tauri/gen/android/app/build',
+    'src-tauri/android/java/uniffi',
     'src-tauri/gen/android/.gradle',
     'src-tauri/gen/android/app/src/main/jniLibs',
     'src-tauri/gen/android/app/src/main/java/in/rodix/link/generated',
@@ -336,9 +401,9 @@ function usage() {
   driver                     build the drive driver (native/link-fs-driver) into vendor/
   vcam                       build the Windows 11 virtual camera (native/link-vcam) into vendor/
   windows                    build the drive driver, the virtual camera and the Windows installer
-  android                    build the Android APKs: link.apk (phone) and link-tv.apk (TV, also 32-bit)
-    --phone / --tv           build only that one (quicker while testing)
-  all                        build both
+  android --phone|--tv       build one Android APK: link.apk (phone) or link-tv.apk (TV, also 32-bit)
+    --fast                   quicker test build (link-fast.apk / link-tv-fast.apk), never published
+  all                        release builds of everything: Windows, phone and TV
   clean [--deep] [--dry-run] delete build output
 `);
 }
@@ -358,13 +423,19 @@ switch (command) {
   case 'windows':
     process.exit(doctor('windows') && buildWindows() ? 0 : 1);
     break;
-  case 'android':
-    process.exit(doctor('android') && buildAndroid() ? 0 : 1);
+  case 'android': {
+    const kinds = ['phone', 'tv'].filter((k) => flags.has(`--${k}`));
+    if (kinds.length === 0) {
+      usage();
+      process.exit(1);
+    }
+    process.exit(doctor('android') && buildAndroid(kinds) ? 0 : 1);
     break;
+  }
   case 'all': {
     if (!doctor(isWindows ? 'all' : 'android')) process.exit(1);
     const okWin = isWindows ? buildWindows() : true;
-    const okAndroid = buildAndroid();
+    const okAndroid = buildAndroid(['phone', 'tv']);
     console.log(okWin && okAndroid ? '\nDone.\n' : '\nA build failed; see the output above.\n');
     process.exit(okWin && okAndroid ? 0 : 1);
     break;

@@ -14,16 +14,34 @@ afterEach(() => {
   root.style.removeProperty('--accent-hue');
 });
 
+// The slider and Reset are tucked behind Change.
+function renderOpen() {
+  render(<AccentRow />);
+  fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+}
+
 describe('AccentRow', () => {
-  it('starts on the default blue, which needs no attribute, with Reset greyed out', () => {
+  it('keeps the slider hidden until Change is pressed, and Done hides it again', async () => {
+    const user = userEvent.setup();
     render(<AccentRow />);
+    expect(screen.queryByRole('slider')).not.toBeInTheDocument();
+    const change = screen.getByRole('button', { name: 'Change' });
+    expect(change).toHaveAttribute('aria-expanded', 'false');
+    await user.click(change);
+    expect(screen.getByRole('slider', { name: 'Accent colour' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    expect(screen.queryByRole('slider')).not.toBeInTheDocument();
+  });
+
+  it('starts on the default blue, which needs no attribute, with Reset greyed out', () => {
+    renderOpen();
     expect(screen.getByRole('slider', { name: 'Accent colour' })).toHaveAttribute('aria-valuetext', 'Blue (default)');
     expect(screen.getByRole('button', { name: 'Reset accent colour to blue' })).toBeDisabled();
     expect(root).not.toHaveAttribute('data-accent');
   });
 
   it('slides to any hue, live, names it for screen readers, and remembers it', () => {
-    render(<AccentRow />);
+    renderOpen();
     const slider = screen.getByRole('slider', { name: 'Accent colour' });
     fireEvent.change(slider, { target: { value: '30' } });
     expect(root).toHaveAttribute('data-accent', 'hue');
@@ -34,9 +52,11 @@ describe('AccentRow', () => {
 
   it('Reset goes back to the exact blue', async () => {
     localStorage.setItem('link-accent', '300');
-    render(<AccentRow />);
+    renderOpen();
     const reset = screen.getByRole('button', { name: 'Reset accent colour to blue' });
-    expect(reset).toHaveTextContent('Reset');
+    // An icon: the name is in its label and tooltip, with no text on the button.
+    expect(reset).toHaveTextContent('');
+    expect(reset).toHaveAttribute('title', 'Reset accent colour to blue');
     await userEvent.setup().click(reset);
     expect(root).not.toHaveAttribute('data-accent');
     expect(root.style.getPropertyValue('--accent-hue')).toBe('');

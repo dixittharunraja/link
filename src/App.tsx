@@ -287,11 +287,10 @@ const AppContent: React.FC = () => {
                     }}
                     onShowTouchpad={(id) => remote.openInput('touchpad', id)}
                     onShowJoystick={(id) => {
-                      const peer = peers.get(id);
-                      const targetHost = peer?.ipAddress || id;
-                      remote.openInput('joystick', targetHost);
+                      // By id: the core reaches a paired PC on the LAN or over the internet.
+                      remote.openInput('joystick', id);
                       reportFailure(
-                        linkApi.sendJoystickHello(targetHost, localIdentity.deviceName || t('devices.defaultPlayerName')),
+                        linkApi.sendJoystickHello(id, localIdentity.deviceName || t('devices.defaultPlayerName')),
                         'devices.err.joystick',
                       );
                     }}

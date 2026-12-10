@@ -159,11 +159,12 @@ export function usePortal({ isMobile, incomingFiles, onIncomingFilesHandled }: P
 
   const pickFiles = async (mode: 'file' | 'directory') => {
     try {
-      // A phone's picker returns content:// URIs and has no folder mode; a computer's returns staged files.
-      const picked: (string | PortalFile)[] = (await (isMobile ? linkApi.pickPortalFiles() : linkApi.pickPortalFiles(mode))) ?? [];
-      const files = isMobile
-        ? filesFromUris(picked.filter((u): u is string => typeof u === 'string'))
-        : picked.filter((f): f is PortalFile => typeof f !== 'string');
+      // A phone's picker has no folder mode. Bare URIs are named from themselves.
+      const picked: (string | PortalFile)[] = (await linkApi.pickPortalFiles(isMobile ? 'file' : mode)) ?? [];
+      const files = [
+        ...filesFromUris(picked.filter((u): u is string => typeof u === 'string')),
+        ...picked.filter((f): f is PortalFile => typeof f !== 'string'),
+      ];
       if (files.length > 0) dispatch({ type: 'filesAdded', files });
     } catch (err) {
       notifyFailure('files.transfer.pickFailed')(err);

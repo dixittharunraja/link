@@ -19,6 +19,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use crate::core::pairing_window::Admission;
 use crate::core::guest::{clean_ip, close_with, connect_guest_client, send_json, Decision, GuestSocket, Prompt, CLOSE_MALFORMED, CLOSE_UNKNOWN_JOIN};
+use crate::core::platform::{self, Platform};
 use crate::core::rtc_share;
 use crate::core::transport::{DeviceManager, LINK_PORT};
 
@@ -57,6 +58,8 @@ const WEB_ACCEPTS: usize = 32;
 const PORTAL_IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 const PORTAL_IDLE_CHECK: Duration = Duration::from_secs(60);
 const CLOSE_INVALID_NAME: u16 = 4009;
+// An upload that would leave this device with less than platform::STORAGE_RESERVE free (as HTTP's 507).
+const CLOSE_NO_ROOM: u16 = 4507;
 const PORTAL_PAGE: &str = include_str!("../../resources/portal-web.html");
 
 #[derive(Clone)]
@@ -64,7 +67,8 @@ struct SharedFile {
     id: String,
     name: String,
     size: u64,
-    path: PathBuf,
+    // A path, or a provider document (opened through the platform's storage when it is fetched).
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -74,7 +78,7 @@ pub struct PortalFile {
     pub local_path: String,
 }
 
-enum Cmd {
+pub(crate) enum Cmd {
     Announce,
     Request { file_id: String, save_dir: Option<PathBuf> },
     Close,
@@ -145,7 +149,7 @@ impl Portal {
         self.with(|i| i.download_tokens.remove(conn_id));
     }
 
-    fn listing(&self) -> Value {
+    pub(crate) fn listing(&self) -> Value {
         let files: Vec<Value> = self
             .with(|i| i.downloads.iter().map(|d| json!({ "id": d.id, "name": d.name, "size": d.size })).collect())
             .unwrap_or_default();
@@ -175,8 +179,9 @@ impl Portal {
     }
 }
 
+/// The core's save folder (set by its host: DownloadsLink on the PC, Link/Downloads on a phone).
 fn default_save_dir() -> PathBuf {
-    crate::core::picked::default_download_dir()
+    crate::core::runtime::get().map_or_else(crate::core::picked::default_download_dir, |core| core.device_manager.platform().save_dir.clone())
 }
 
 fn text_message(value: Value) -> Message {
@@ -201,7 +206,7 @@ fn relative_path(name: &str) -> Option<PathBuf> {
     (!parts.is_empty()).then(|| parts.iter().collect())
 }
 
-fn unique_path(path: PathBuf) -> PathBuf {
+pub(crate) fn unique_path(path: PathBuf) -> PathBuf {
     if !path.exists() {
         return path;
     }
@@ -218,6 +223,12 @@ struct Incoming {
     dest: PathBuf,
 }
 
+/// Refuses an upload that would leave the device with less than STORAGE_RESERVE free; a platform that cannot
+/// tell lets it through.
+async fn check_room(platform: &Platform, save_dir: &Path, size: u64) -> Result<(), LinkError> {
+    if platform::has_room(platform, save_dir, size).await { Ok(()) } else { Err("Not enough space on this device".into()) }
+}
+
 async fn open_destination(save_dir: &Path, name: &str) -> Result<(tokio::fs::File, PathBuf, PathBuf), LinkError> {
     let relative = relative_path(name).ok_or("invalid filename")?;
     let dest = unique_path(save_dir.join(&relative));
@@ -232,6 +243,9 @@ async fn finish_incoming(manager: &DeviceManager, conn_id: &str, active: Incomin
     manager.features.portal.transfers.fetch_sub(1, Ordering::Relaxed);
     let mut file = active.file;
     let _ = file.flush().await;
+    let storage = manager.platform().storage.clone();
+    let saved = active.dest.display().to_string();
+    platform::blocking(move || storage.media_saved(saved)).await;
     manager.emit_event("portal-transfer-complete", json!({ "connId": conn_id, "destPath": active.dest.display().to_string() })).await;
     if let Some((expected, got)) = batch.as_mut() {
         *got += 1;
@@ -258,9 +272,10 @@ async fn stream_file(manager: &DeviceManager, out: &mpsc::Sender<Message>, turn:
     const CLOSED: &str = "Connection closed mid-transfer";
     // Two files interleaved on one socket would corrupt the receiver, so they go one at a time.
     let _turn = turn.lock().await;
-    let mut source = tokio::fs::File::open(&file.path).await.map_err(|e| format!("Failed to read file: {e}"))?;
-    let total = source.metadata().await.map_err(LinkError::other)?.len();
+    let mut source = platform::open_source(&manager.platform(), &file.source).await.map_err(|e| format!("Failed to read file: {}", e.message))?;
+    let total = platform::source_len(&source, file.size).await;
     out.send(text_message(json!({ "type": "file-info", "name": file.name, "size": total }))).await.map_err(|_| CLOSED)?;
+    manager.emit_event("portal-file-started", json!({ "name": file.name })).await;
 
     // Each chunk is read into its own buffer and handed to the frame as is (no copy per chunk).
     let mut buffer = BytesMut::new();
@@ -282,7 +297,7 @@ async fn stream_file(manager: &DeviceManager, out: &mpsc::Sender<Message>, turn:
 }
 
 /// Drives one admitted connection until either side ends it; returns the close code and reason.
-async fn run_session<S>(manager: Arc<DeviceManager>, ws: WebSocketStream<S>, conn_id: String, mut commands: mpsc::Receiver<Cmd>, mut save_dir: PathBuf, screen: bool) -> (u16, String)
+pub(crate) async fn run_session<S>(manager: Arc<DeviceManager>, ws: WebSocketStream<S>, conn_id: String, mut commands: mpsc::Receiver<Cmd>, mut save_dir: PathBuf, screen: bool) -> (u16, String)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -346,6 +361,11 @@ where
                         }
                         Some("file-info") => {
                             let (Some(name), Some(size)) = (msg["name"].as_str(), msg["size"].as_u64()) else { continue };
+                            if let Err(err) = check_room(&manager.platform(), &save_dir, size).await {
+                                let _ = out.send(close_message(CLOSE_NO_ROOM, &err.message)).await;
+                                closed_by_us = true;
+                                break (CLOSE_NO_ROOM, err.message);
+                            }
                             let (file, dest, relative) = match open_destination(&save_dir, name).await {
                                 Ok(opened) => opened,
                                 Err(err) => {
@@ -375,7 +395,7 @@ where
                             let (signals, signals_rx) = mpsc::unbounded_channel();
                             let viewer = rtc_share::Viewer::Guest { name: "Browser".to_string(), signals: screen_out.clone() };
                             let viewport = rtc_share::viewport_from_request(&msg);
-                            let task = tokio::spawn(rtc_share::run(manager.clone(), viewer, rtc_share::Display::Primary, Arc::new(std::sync::atomic::AtomicU32::new(0)), viewport, signals_rx));
+                            let task = tokio::spawn(rtc_share::run(manager.clone(), viewer, rtc_share::Display::Primary.source(), Arc::new(std::sync::atomic::AtomicU32::new(0)), viewport, signals_rx, None));
                             log::info!("Portal {}: streaming the screen to the browser", conn_id);
                             // Replacing an older stream ends it.
                             screen_share = Some((AbortOnDrop(task.abort_handle()), signals));
@@ -629,10 +649,10 @@ pub(crate) async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(manager: &Devi
     let Some(file) = manager.features.portal.download(&id) else {
         return respond(&mut stream, "404 Not Found", "", b"File Not Found").await;
     };
-    let Ok(source) = tokio::fs::File::open(&file.path).await else {
+    let Ok(source) = platform::open_source(&manager.platform(), &file.source).await else {
         return respond(&mut stream, "410 Gone", "", b"File no longer exists on host").await;
     };
-    let length = source.metadata().await.map(|m| m.len()).unwrap_or(file.size);
+    let length = platform::source_len(&source, file.size).await;
     let headers = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\n\r\n",
         urlencoding::encode(&file.name)
@@ -843,12 +863,12 @@ impl DeviceManager {
     /// Replaces the files offered to the connected peer(s) and tells them.
     pub async fn set_portal_downloads(&self, files: Vec<PortalFile>) {
         let mut shared = Vec::new();
+        let platform = self.platform();
         for file in files {
-            let path = PathBuf::from(&file.local_path);
-            match tokio::fs::metadata(&path).await {
-                Ok(meta) if meta.is_file() => {
+            match crate::core::fs_transfer::source_info(&platform, &file.local_path).await {
+                Ok(info) if !info.is_dir => {
                     let id = format!("file-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-                    shared.push(SharedFile { id, name: file.name, size: meta.len(), path });
+                    shared.push(SharedFile { id, name: file.name, size: info.size, source: file.local_path });
                 }
                 _ => {}
             }
@@ -942,7 +962,7 @@ impl DeviceManager {
                     "isHost": host.is_some(),
                     "transferring": self.features.portal.transfers.load(Ordering::Relaxed) > 0,
                     // The files staged for sharing, so a reopened screen shows them again.
-                    "stagedFiles": i.downloads.iter().map(|d| json!({ "name": d.name, "localPath": d.path.display().to_string() })).collect::<Vec<_>>(),
+                    "stagedFiles": i.downloads.iter().map(|d| json!({ "name": d.name, "localPath": d.source })).collect::<Vec<_>>(),
                 });
                 if i.server.is_some() {
                     status["port"] = json!(PORTAL_PORT);
@@ -961,6 +981,7 @@ impl DeviceManager {
 
 /// Files picked in a dialog become {localPath, relPath} pairs; a folder is expanded into its
 /// files, with paths relative to the folder's parent so the structure is recreated on arrival.
+#[cfg(desktop)]
 pub fn expand_picked(paths: Vec<PathBuf>) -> Vec<Value> {
     fn walk(dir: &Path, base: &Path, into: &mut Vec<Value>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };

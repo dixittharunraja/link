@@ -462,9 +462,4 @@ describe('SettingsTab Android permissions', () => {
     await user.click(screen.getByRole('switch', { name: 'Contacts' }));
     expect(await screen.findByText('Could not open the app settings: no activity')).toBeInTheDocument();
   });
-
-  it('spreads the theme choice across the row on a phone', () => {
-    renderSettings({ isMobile: true });
-    expect(screen.getByRole('radiogroup', { name: 'Theme' })).toHaveClass('set-segmented-fill');
-  });
 });

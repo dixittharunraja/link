@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use futures_util::SinkExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::Emitter;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -61,7 +60,7 @@ impl tokio_tungstenite::tungstenite::handshake::server::Callback for TokenCaptur
 // Every device that scans the code on screen may use its token (several phones join one session), and
 // the token from before the code's last redraw stays good until it expires. The host's Accept button is
 // still the gate: a token only proves the guest scanned the code on this screen. A guest that typed the address instead has no token and goes
-// through the PIN as before. Android implements the same protocol (LinkGuestAccess.java).
+// through the PIN as before.
 
 pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(30);
 // Each of the TLS and WebSocket handshakes of a guest socket gets this long (generous for a slow
@@ -76,6 +75,32 @@ pub const CLOSE_UNKNOWN_JOIN: u16 = 4004;
 pub const CLOSE_TIMED_OUT: u16 = 4006;
 pub const CLOSE_REJECTED: u16 = 4007;
 pub const CLOSE_BLOCKED: u16 = 4010;
+
+/// The guest's opening message as JSON; None when it closes first or sends something that is not JSON.
+pub(crate) async fn first_message(guest: &mut GuestSocket) -> Option<Value> {
+    use futures_util::StreamExt;
+    while let Some(Ok(message)) = guest.ws.next().await {
+        match message {
+            Message::Text(text) => return serde_json::from_str(text.as_str()).ok(),
+            Message::Close(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Clears the client slot when it still holds this session's sender, and says whether it did. Empty counts as
+/// ours: a leave took it on purpose, which ends the session all the same. A session that ends late (a newer
+/// join replaced it) leaves the newer one alone.
+pub(crate) fn release_client<T>(slot: &Mutex<Option<tokio::sync::mpsc::Sender<T>>>, mine: &tokio::sync::mpsc::WeakSender<T>) -> bool {
+    slot.lock().ok().is_some_and(|mut c| {
+        let ours = c.as_ref().is_none_or(|cur| mine.upgrade().is_some_and(|m| m.same_channel(cur)));
+        if ours {
+            *c = None;
+        }
+        ours
+    })
+}
 
 pub type GuestWs = WebSocketStream<TlsStream<TcpStream>>;
 
@@ -226,7 +251,6 @@ pub async fn send_json<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut WebSocketStre
 pub type ClientWs = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
 /// Label of the TLS keying-material exporter (RFC 5705, RFC 8446 section 7.5) the guest code comes from.
-/// LinkGuestCode.java must use the same label, no context and the same length.
 pub const GUEST_CODE_LABEL: &[u8] = b"EXPORTER-link-guest-code-v1";
 pub const GUEST_CODE_EXPORT_LEN: usize = 16;
 
@@ -314,6 +338,11 @@ impl DeviceManager {
 
     /// Blocks a guest by device id when a connected peer has its address, otherwise by IP.
     pub async fn block_guest(&self, ip: &str, name: Option<&str>) {
+        // The tunnel's address is shared by every device reached over the internet: it identifies no one.
+        if crate::core::internet::is_tunnel_addr(ip) {
+            log::info!("Not blocking the tunnel's address {}", ip);
+            return;
+        }
         let identified = self.connected_peers().await.into_iter().find(|p| p["ipAddress"].as_str() == Some(ip));
         let entry = match identified {
             Some(peer) => BlockEntry {
@@ -340,7 +369,7 @@ impl DeviceManager {
 
     /// Blocks a paired device by id (and its current address, so it can't come back as a guest).
     pub async fn block_guest_device(&self, device_id: &str, label: &str) {
-        let ip = self.connected_peers().await.into_iter().find(|p| p["deviceId"].as_str() == Some(device_id)).and_then(|p| p["ipAddress"].as_str().map(str::to_string));
+        let ip = self.connected_peers().await.into_iter().find(|p| p["deviceId"].as_str() == Some(device_id)).and_then(|p| p["ipAddress"].as_str().map(str::to_string)).filter(|ip| !crate::core::internet::is_tunnel_addr(ip));
         if let Ok(mut blocklist) = self.stores.blocklist.lock() {
             blocklist.add(BlockEntry {
                 id: device_id.to_string(),
@@ -359,9 +388,7 @@ impl DeviceManager {
     }
 
     pub(crate) async fn emit_event(&self, event: &str, payload: Value) {
-        if let Some(app) = self.app_handle().await {
-            let _ = app.emit(event, payload);
-        }
+        crate::core::events::emit(event, payload);
     }
 
     /// Judges a guest by the QR token it presented: a token this tool did not issue, or one already used,

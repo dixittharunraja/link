@@ -30,7 +30,8 @@ const ToolCard: React.FC<ToolCardProps> = ({ tool, active, onOpen }) => {
           {/* The button's name: the title it shows, and "(active)" for screen readers while a session runs. */}
           <div className="card-title tab-tool-title">
             {t(tool.title)}
-            {active && <span className="sr-only"> {t('tools.activeSuffix')}</span>}
+            {active && ' '}
+            {active && <span className="sr-only">{t('tools.activeSuffix')}</span>}
           </div>
         </div>
         {/* A live session: a green dot in the corner, outside the flow so it never moves anything. The

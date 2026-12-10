@@ -19,10 +19,8 @@ for anything that is shipped as a binary.
 
 | Component | Licence |
 | --- | --- |
-| stream-webrtc-android (a build of Google's WebRTC) | Apache-2.0 (WebRTC itself is BSD-3-Clause) |
 | Bouncy Castle (`bcpkix`) | MIT |
 | Java-WebSocket | MIT |
-| Shizuku API and provider | Apache-2.0 |
 | AndroidX libraries and Material Components | Apache-2.0 |
 
 ## Desktop app
@@ -31,9 +29,11 @@ for anything that is shipped as a binary.
 | --- | --- |
 | Tauri and its plugins | MIT or Apache-2.0 |
 | webrtc-rs (`webrtc`) | MIT or Apache-2.0 |
+| AWS-LC (through `aws-lc-rs`), the cryptography for TLS, WebRTC and Link's sealed packets, in the desktop app and the Android core | ISC and Apache-2.0 (with parts under MIT and BSD-3-Clause) |
 | OpenH264 | The source is BSD-2-Clause. Link does not include it: it downloads Cisco's own binary (version 2.7.0) on first use, under Cisco's terms (<https://www.openh264.org>). The `openh264` crate is only the loader. |
 | Opus (through `audiopus`) | BSD-3-Clause |
 | React and Vite | MIT |
+| zxing-wasm (ZXing-C++ compiled to WebAssembly), the QR decoder where no system scanner is used. Its `.wasm` is bundled, never fetched online. | MIT (zxing-wasm); Apache-2.0 (ZXing-C++) |
 | Outfit typeface (the UI font, also in the Android app). Bundled as the variable `woff2` files from `@fontsource-variable/outfit` 5.3.0, so the app never fetches fonts online. | SIL OFL 1.1 (licence text in `src/assets/fonts/OFL.txt`) |
 
 **H.264 and patents:** H.264 is covered by patents in many countries. Cisco covers the licence fees for the OpenH264

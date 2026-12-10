@@ -8,11 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::helpers::TempDir;
-use crate::core::discovery::DiscoveryManager;
-use crate::core::identity::load_or_create_identity;
 use crate::core::mount::{driver_args, read_request, token_handoff, Incoming};
 use crate::core::transport::DeviceManager;
-use crate::core::trust::TrustStore;
 
 /// A connected loopback pair: (this side, the other side).
 async fn pair() -> (TcpStream, TcpStream) {
@@ -23,10 +20,7 @@ async fn pair() -> (TcpStream, TcpStream) {
 }
 
 fn manager(dir: &TempDir) -> Arc<DeviceManager> {
-    let identity = load_or_create_identity(dir.path()).expect("an identity");
-    let trust = Arc::new(tokio::sync::RwLock::new(TrustStore::new(dir.path())));
-    let discovery = Arc::new(DiscoveryManager::new(identity.clone()));
-    DeviceManager::new(identity, trust, discovery, dir.path()).expect("a device manager")
+    super::helpers::manager_in(dir.path())
 }
 
 /// The status line the portal answers a download request with.

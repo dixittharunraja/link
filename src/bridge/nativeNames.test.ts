@@ -1,7 +1,7 @@
-// The bridges reach native code by name: a misspelt command still compiles and every UI test (which uses the fake
+// The bridge reaches native code by name: a misspelt command still compiles and every UI test (which uses the fake
 // link) still passes, but the call fails on a real device. This reads the sources on both sides and checks that
-// every name the UI calls exists natively.
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+// every name the UI calls is registered on each platform that can reach it.
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -12,36 +12,30 @@ function matches(source: string, pattern: RegExp): Set<string> {
   return new Set(Array.from(source.matchAll(pattern), (m) => m[1]));
 }
 
-function javaFiles(dir: string): string[] {
-  return readdirSync(dir).flatMap((name) => {
-    const path = join(dir, name);
-    return statSync(path).isDirectory() ? javaFiles(path) : name.endsWith('.java') ? [path] : [];
-  });
+const invoked = /\b(?:invoke|call)(?:<[^>(]*>)?\(\s*'([a-z_0-9]+)'/g;
+
+const listed = (path: string, open: string) => matches(read(path).split(open)[1]?.split(']')[0] ?? '', /(?:\w+::)*(\w+)\s*,?/g);
+
+// The shared list (link_commands! in commands/mod.rs) plus what the host adds to it.
+function registered(host: string): Set<string> {
+  return new Set([...listed('src-tauri/src/commands/mod.rs', 'generate_handler!['), ...listed(host, 'link_commands![')]);
 }
 
 describe('native command names', () => {
-  it('every command the desktop bridge invokes is registered in the Rust invoke handler', () => {
-    const called = matches(read('src/bridge/desktop.ts'), /\b(?:invoke|call)(?:<[^>(]*>)?\(\s*'([a-z_0-9]+)'/g);
-    const handler = read('src-tauri/src/desktop.rs').split('generate_handler![')[1]?.split(']')[0] ?? '';
-    const registered = matches(handler, /(?:\w+::)*(\w+)\s*,?/g);
-
+  it('every command the bridge invokes is registered in the desktop invoke handler', () => {
+    const called = matches(read('src/bridge/native.ts'), invoked);
     expect(called.size).toBeGreaterThan(100);
-    expect([...called].filter((name) => !registered.has(name))).toEqual([]);
+    expect([...called].filter((name) => !registered('src-tauri/src/desktop.rs').has(name))).toEqual([]);
   });
 
-  it('every method the Android bridge calls is a @LinkMethod in the Java plugin', () => {
-    const source = read('src/bridge/android.ts');
-    const called = new Set([
-      ...matches(source, /\bnative\.([A-Za-z0-9_]+)\(/g),
-      ...matches(source, /\b(?:ask|run)\(\s*'([A-Za-z0-9_]+)'/g),
-    ]);
-    const java = javaFiles(join(repo, 'src-tauri/android/java')).map((f) => readFileSync(f, 'utf8')).join('\n');
-    const methods = matches(java, /@LinkMethod\s+(?:public\s+|protected\s+|private\s+)?(?:static\s+)?[\w<>[\]]+\s+(\w+)\s*\(/g);
-    // Tauri's Plugin base class provides these two itself.
-    methods.add('checkPermissions');
-    methods.add('requestPermissions');
-
+  it('every command a phone can reach is registered in the phone invoke handler', () => {
+    // A call behind a feature the phone does not report (has('virtualCamera', ...)) never reaches the core there.
+    const phoneLines = read('src/bridge/native.ts')
+      .split('\n')
+      .filter((line) => !/\bhas\('(virtualCamera|h264|recentPhotos|driveMount|commands|joystickHost)'/.test(line))
+      .join('\n');
+    const called = matches(phoneLines, invoked);
     expect(called.size).toBeGreaterThan(100);
-    expect([...called].filter((name) => !methods.has(name))).toEqual([]);
+    expect([...called].filter((name) => !registered('src-tauri/src/mobile.rs').has(name))).toEqual([]);
   });
 });

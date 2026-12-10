@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::core::plugins::gamepad::{self, Command, Gamepads, Rumble, Unavailable, MAX_PADS};
-use crate::core::guest::{close_with, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_REJECTED, CLOSE_UNKNOWN_JOIN};
+use crate::core::guest::{first_message, close_with, send_json, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_REJECTED, CLOSE_UNKNOWN_JOIN};
 use crate::core::transport::DeviceManager;
 
 // A phone as a game controller: the phone joins over a TLS WebSocket (PIN confirmed unless it is
@@ -18,7 +18,7 @@ use crate::core::transport::DeviceManager;
 // controller gets one of four virtual Xbox pads, created through the ViGEm driver. Rumble from
 // games travels back to the phone, and a controller that goes quiet is unplugged.
 
-pub const JOYSTICK_PORT: u16 = crate::core::transport::LINK_PORT + 9;
+use crate::core::joystick_client::JOYSTICK_PORT;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(8);
 const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -47,6 +47,7 @@ struct Driver {
 
 #[derive(Default)]
 pub struct Joystick {
+    // By controller key (controller_key): a paired device's id, else a guest's address.
     controllers: Mutex<HashMap<String, Controller>>,
     driver: tokio::sync::Mutex<Driver>,
     /// The driver's command queue once it is connected; it stays for as long as the app runs. Kept
@@ -91,7 +92,7 @@ impl DeviceManager {
         started
     }
 
-    async fn joystick_rumble(&self, rumble: Rumble) {
+    pub(crate) async fn joystick_rumble(&self, rumble: Rumble) {
         let tx = self.features.joystick.controllers.lock().ok().and_then(|c| c.values().find(|c| c.slot == rumble.slot).map(|c| c.tx.clone()));
         if let Some(tx) = tx {
             let _ = tx.send(ToGuest::Rumble { large: rumble.large, small: rumble.small }).await;
@@ -100,6 +101,12 @@ impl DeviceManager {
 
     async fn joystick_command(&self, command: Command) {
         self.send_pad_command(command);
+    }
+
+    /// Uses these pads in place of the driver's.
+    #[cfg(test)]
+    pub(crate) fn use_test_pads(&self, pads: Gamepads) {
+        let _ = self.features.joystick.pads.set(pads);
     }
 
     /// Hands a command to the virtual pads' thread, if the driver is running.
@@ -117,9 +124,10 @@ impl DeviceManager {
         if !self.start_joystick_driver().await {
             return Err("helper_not_ready".into());
         }
+        let key = controller_key(ip, device_id.as_deref());
         let slot = {
             let mut controllers = self.features.joystick.controllers.lock().map_err(LinkError::other)?;
-            if let Some(existing) = controllers.get_mut(ip) {
+            if let Some(existing) = controllers.get_mut(&key) {
                 existing.name = name.to_string();
                 existing.token = token.to_string();
                 existing.last_seen = Instant::now();
@@ -129,7 +137,7 @@ impl DeviceManager {
                 return Ok(existing.slot);
             }
             let slot = (0..MAX_PADS).find(|s| controllers.values().all(|c| c.slot != *s)).ok_or("slots_full")?;
-            controllers.insert(ip.to_string(), Controller { slot, name: name.to_string(), token: token.to_string(), device_id, last_seen: Instant::now(), tx });
+            controllers.insert(key, Controller { slot, name: name.to_string(), token: token.to_string(), device_id, last_seen: Instant::now(), tx });
             slot
         };
         self.net.input_relay.input_tokens_changed();
@@ -140,10 +148,21 @@ impl DeviceManager {
         Ok(slot)
     }
 
-    pub async fn joystick_bye(&self, ip: &str, reason: &str) {
-        let removed = self.features.joystick.controllers.lock().ok().and_then(|mut c| c.remove(ip));
+    /// Unplugs the controller with `key` (controller_key).
+    pub async fn joystick_bye(&self, key: &str, reason: &str) {
+        self.unplug(key, None, reason).await;
+    }
+
+    /// Unplugs `key`, and only if its token is still `token` when given: a rejoin replaced it otherwise.
+    async fn unplug(&self, key: &str, token: Option<&str>, reason: &str) {
+        let removed = self.features.joystick.controllers.lock().ok().and_then(|mut c| {
+            if token.is_some_and(|t| c.get(key).is_some_and(|c| c.token != t)) {
+                return None;
+            }
+            c.remove(key)
+        });
         let Some(controller) = removed else { return };
-        log::info!("Joystick controller {} ({}) left pad {}: {}", controller.name, ip, controller.slot, reason);
+        log::info!("Joystick controller {} ({}) left pad {}: {}", controller.name, key, controller.slot, reason);
         self.joystick_command(Command::Unplug(controller.slot)).await;
         if reason != "left" {
             let _ = controller.tx.send(ToGuest::Kick(reason.to_string())).await;
@@ -151,17 +170,14 @@ impl DeviceManager {
         self.emit_event("joystick-roster-changed", Value::Null).await;
     }
 
+    /// The connection that joined with `token` ended.
+    pub(crate) async fn joystick_left(&self, key: &str, token: &str) {
+        self.unplug(key, Some(token), "left").await;
+    }
+
     /// Unplugs a paired device's controller (its "joystick" switch went off).
     pub(crate) async fn kick_paired_joystick(&self, device_id: &str) {
-        let ips: Vec<String> = self
-            .features.joystick
-            .controllers
-            .lock()
-            .map(|c| c.iter().filter(|(_, c)| c.device_id.as_deref() == Some(device_id)).map(|(ip, _)| ip.clone()).collect())
-            .unwrap_or_default();
-        for ip in ips {
-            self.joystick_bye(&ip, "permission switched off").await;
-        }
+        self.joystick_bye(device_id, "permission switched off").await;
     }
 
     /// For tests: a controller joined at `ip`, as a paired device when `device_id` is given.
@@ -170,7 +186,7 @@ impl DeviceManager {
         let (tx, _) = mpsc::channel(1);
         let controller = Controller { slot: 0, name: "Test pad".into(), token: token.to_string(), device_id: device_id.map(str::to_string), last_seen: Instant::now(), tx };
         if let Ok(mut controllers) = self.features.joystick.controllers.lock() {
-            controllers.insert(ip.to_string(), controller);
+            controllers.insert(controller_key(ip, device_id), controller);
         }
     }
 
@@ -179,14 +195,15 @@ impl DeviceManager {
         self.features.joystick.controllers.lock().map(|c| c.values().map(|c| c.token.clone()).collect()).unwrap_or_default()
     }
 
-    /// A "js ..." line from the UDP relay; only acts for a joined controller at this address that
-    /// sent the token it was admitted with, and for a paired device only while its "joystick" switch is on.
+    /// A "js ..." line from the UDP relay; only acts for a joined controller that sealed it with the token it
+    /// was admitted with (a guest's also from its own address), and for a paired device only while its
+    /// "joystick" switch is on.
     pub(crate) async fn joystick_state(&self, ip: &str, token: &str, line: &str) {
         if self.is_blocked(ip) {
             return;
         }
         let found = self.features.joystick.controllers.lock().ok().and_then(|mut c| {
-            c.get_mut(ip).filter(|controller| controller.token == token).map(|controller| {
+            c.iter_mut().find(|(key, controller)| controller.token == token && (controller.device_id.is_some() || key.as_str() == ip)).map(|(_, controller)| {
                 controller.last_seen = Instant::now();
                 (controller.slot, controller.device_id.clone())
             })
@@ -195,15 +212,15 @@ impl DeviceManager {
         if device_id.is_some_and(|id| !self.allowed(&id, "joystick")) {
             return;
         }
-        // "lx ly rx ry lt rt buttons", read straight into place.
-        let mut values = [0i32; 7];
+        // "lx ly rx ry lt rt buttons [turbo rate]", read straight into place; the turbo pair is optional.
+        let mut values = [0i32; 9];
         let mut count = 0;
         for (place, value) in values.iter_mut().zip(line.split_whitespace().filter_map(|part| part.parse().ok())) {
             *place = value;
             count += 1;
         }
-        if let (7, [lx, ly, rx, ry, lt, rt, buttons]) = (count, values) {
-            self.effects().gamepad(self, Command::Report { slot, lx, ly, rx, ry, lt, rt, buttons });
+        if let (7 | 9, [lx, ly, rx, ry, lt, rt, buttons, turbo, rate]) = (count, values) {
+            self.effects().gamepad(self, Command::Report { slot, lx, ly, rx, ry, lt, rt, buttons, turbo, rate });
         }
     }
 
@@ -232,7 +249,7 @@ impl DeviceManager {
     /// controller is joined; with none it waits for one (joystick_hello wakes it) and costs nothing.
     pub fn start_joystick_timers(self: &Arc<Self>) {
         let manager = self.clone();
-        tauri::async_runtime::spawn(async move {
+        crate::core::runtime::spawn(async move {
             let mut last_sweep = std::time::Instant::now();
             loop {
                 let empty = manager.features.joystick.controllers.lock().map(|c| c.is_empty()).unwrap_or(true);
@@ -263,23 +280,22 @@ impl DeviceManager {
 
     pub async fn start_joystick_server(self: &Arc<Self>) -> Result<(), LinkError> {
         self.start_joystick_timers();
-        self.serve_guests(JOYSTICK_PORT, "Joystick server", joystick_connection).await.map(|_| ())
+        self.serve_joystick_on(JOYSTICK_PORT).await.map(|_| ())
+    }
+
+    pub(crate) async fn serve_joystick_on(self: &Arc<Self>, port: u16) -> Result<tokio::task::AbortHandle, LinkError> {
+        self.serve_guests(port, "Joystick server", joystick_connection).await
     }
 }
 
+/// How a controller is known: a paired device by its id (over the internet, every one shows at the tunnel's
+/// address), a guest by its address.
+fn controller_key(ip: &str, device_id: Option<&str>) -> String {
+    device_id.unwrap_or(ip).to_string()
+}
+
 async fn joystick_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
-    let mut first = None;
-    while let Some(Ok(message)) = guest.ws.next().await {
-        match message {
-            Message::Text(text) => {
-                first = serde_json::from_str::<Value>(text.as_str()).ok();
-                break;
-            }
-            Message::Close(_) => return,
-            _ => {}
-        }
-    }
-    let Some(first) = first else {
+    let Some(first) = first_message(&mut guest).await else {
         return close_with(&mut guest.ws, CLOSE_MALFORMED, "malformed first message").await;
     };
     if first["type"].as_str() != Some("join-guest") {
@@ -302,6 +318,7 @@ async fn joystick_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
 
     let (tx, mut rx) = mpsc::channel::<ToGuest>(32);
     let token = crate::core::input_relay::new_input_token();
+    let key = controller_key(&guest.remote_ip, device_id.as_deref());
     let slot = match manager.joystick_hello(&guest.remote_ip, &name, &token, device_id, tx).await {
         Ok(slot) => slot,
         Err(error) => return close_with(&mut guest.ws, 4008, &error.message).await,
@@ -322,5 +339,5 @@ async fn joystick_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
             }
         }
     }
-    manager.joystick_bye(&guest.remote_ip, "left").await;
+    manager.joystick_left(&key, &token).await;
 }

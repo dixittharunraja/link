@@ -95,13 +95,6 @@ describe('App wiring of the Tools page', () => {
     expect(await screen.findByRole('region', { name: 'presenter' })).toHaveTextContent('pc1|desktop');
   });
 
-  it('opens the touchpad on an unpaired host', async () => {
-    const user = userEvent.setup();
-    render(<App />);
-    await user.click((await tools()).getByRole('button', { name: 'Touchpad on guest host' }));
-    expect(await screen.findByRole('region', { name: 'touchpad' })).toHaveTextContent('10.0.0.9');
-  });
-
   it('views an unpaired host, or extends it, and tells the page which', async () => {
     const user = userEvent.setup();
     render(<App />);

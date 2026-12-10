@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tauri::Manager;
 
 use crate::core::transport::DeviceManager;
 
@@ -25,10 +24,14 @@ const THUMB_QUALITY: u32 = 70;
 const PREVIEW_SIDE_LIMIT: u32 = 2048;
 const PREVIEW_QUALITY: u32 = 75;
 // Copying to the clipboard asks the phone for a full-size JPEG when the original is not a format decoded here.
+#[cfg(desktop)]
 const COPY_SIDE: u32 = 4096;
+#[cfg(desktop)]
 const COPY_QUALITY: u32 = 92;
 // Originals larger than this are converted on the phone instead of being pulled over the network and decoded here.
+#[cfg(desktop)]
 const MAX_ORIGINAL_BYTES: u64 = 40 * 1024 * 1024;
+#[cfg(desktop)]
 const READ_CHUNK: u64 = 4 * 1024 * 1024;
 
 fn extension_of(path: &str) -> String {
@@ -36,6 +39,7 @@ fn extension_of(path: &str) -> String {
 }
 
 /// Formats decoded on this PC. JPEG and HEIC go through the phone instead, which also applies their rotation.
+#[cfg(desktop)]
 fn decodes_here(path: &str) -> bool {
     matches!(extension_of(path).as_str(), "png" | "webp" | "gif" | "bmp")
 }
@@ -80,6 +84,7 @@ fn trim_cache(dir: &Path) {
 }
 
 /// Decodes image bytes to the RGBA pixels the clipboard wants.
+#[cfg(desktop)]
 fn to_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), crate::error::LinkError> {
     let image = image::load_from_memory(bytes).map_err(|e| format!("Could not read the image: {}", e))?.to_rgba8();
     Ok((image.width() as usize, image.height() as usize, image.into_raw()))
@@ -92,7 +97,7 @@ const THUMB_DECODE_LIMIT: u64 = 256 * 1024 * 1024;
 /// EXIF orientation: the `thumbnail` action of this PC's own file server (fs_server.rs), for a phone
 /// browsing it. Blocking: call off the async threads.
 pub fn thumbnail_jpeg(path: &Path, max_side: u32, quality: u8) -> Result<Vec<u8>, crate::error::LinkError> {
-    let image = if decodes_with_windows(&path.to_string_lossy()) { wic::thumbnail(path, max_side)? } else { decode_thumbnail(path, max_side)? };
+    let image = if needs_system_decoder(&path.to_string_lossy()) { crate::core::platform::os::system_thumbnail(path, max_side)? } else { decode_thumbnail(path, max_side)? };
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
         .encode_image(&image.to_rgb8())
@@ -100,9 +105,14 @@ pub fn thumbnail_jpeg(path: &Path, max_side: u32, quality: u8) -> Result<Vec<u8>
     Ok(jpeg)
 }
 
-/// HEIC/HEIF (iPhone and many Android cameras) and AVIF, which the image crate cannot decode. Windows decodes
-/// them through WIC with Microsoft's free HEIF and AV1 extensions (preinstalled on Windows 11).
-fn decodes_with_windows(path: &str) -> bool {
+/// A photo the file server lists: an image by its extension.
+pub(crate) fn is_image_name(name: &str) -> bool {
+    matches!(extension_of(name).as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "heic" | "heif")
+}
+
+/// HEIC/HEIF (iPhone and many Android cameras) and AVIF, which the image crate cannot decode; the OS decodes
+/// them (platform::os::system_thumbnail).
+fn needs_system_decoder(path: &str) -> bool {
     matches!(extension_of(path).as_str(), "heic" | "heif" | "hif" | "avif")
 }
 
@@ -121,86 +131,6 @@ fn decode_thumbnail(path: &Path, max_side: u32) -> Result<image::DynamicImage, c
         image = image.thumbnail(max_side, max_side);
     }
     Ok(image)
-}
-
-#[cfg(windows)]
-mod wic {
-    use std::path::Path;
-
-    use windows::core::{w, HSTRING};
-    use windows::Win32::Foundation::GENERIC_READ;
-    use windows::Win32::Graphics::Imaging::*;
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-
-    struct Com(bool);
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: pairs the CoInitializeEx that succeeded on this same thread.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-
-    /// Decodes the first frame scaled inside the decoder (WIC's Fant scaler reads only what it needs, so a 48 MP HEIC
-    /// is never expanded in full), then turns it upright: WIC decoders report the orientation but never apply it.
-    pub fn thumbnail(path: &Path, max_side: u32) -> Result<image::DynamicImage, crate::error::LinkError> {
-        let fail = |what: &str, e: windows::core::Error| format!("Cannot decode this image ({}): {}", what, e.message());
-        // SAFETY: COM is initialised on this thread first; every interface below is used only within this block, and every out value is a local.
-        unsafe {
-            // A blocking-pool thread may already be in COM; only a successful init here is undone.
-            let _com = Com(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| fail("imaging", e))?;
-            let decoder = factory
-                .CreateDecoderFromFilename(&HSTRING::from(path.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)
-                .map_err(|e| fail("no Windows codec for this format; install Microsoft's HEIF or AV1 extension", e))?;
-            let frame = decoder.GetFrame(0).map_err(|e| fail("frame", e))?;
-            let (mut width, mut height) = (0u32, 0u32);
-            frame.GetSize(&mut width, &mut height).map_err(|e| fail("size", e))?;
-            if width == 0 || height == 0 {
-                return Err("Cannot decode this image: it is empty".into());
-            }
-            let scale = (max_side as f64 / width.max(height) as f64).min(1.0);
-            let (w, h) = (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1));
-            let scaler = factory.CreateBitmapScaler().map_err(|e| fail("scaler", e))?;
-            scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant).map_err(|e| fail("scale", e))?;
-            let converter = factory.CreateFormatConverter().map_err(|e| fail("converter", e))?;
-            converter
-                .Initialize(&scaler, &GUID_WICPixelFormat24bppRGB, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
-                .map_err(|e| fail("convert", e))?;
-            let stride = w * 3;
-            let mut pixels = vec![0u8; (stride * h) as usize];
-            converter.CopyPixels(std::ptr::null(), stride, &mut pixels).map_err(|e| fail("pixels", e))?;
-            let rgb = image::RgbImage::from_raw(w, h, pixels).ok_or("Cannot decode this image: bad size")?;
-            let mut image = image::DynamicImage::ImageRgb8(rgb);
-            if let Some(orientation) = orientation(&frame).and_then(image::metadata::Orientation::from_exif) {
-                image.apply_orientation(orientation);
-            }
-            Ok(image)
-        }
-    }
-
-    /// The EXIF-style orientation (1-8) the decoder reports, if any.
-    ///
-    /// # Safety
-    /// `frame` is a live frame of a decoder, used on the thread whose COM apartment created it.
-    unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> Option<u8> {
-        // SAFETY: frame is a live decoder frame (see the function's safety section).
-        let reader = unsafe { frame.GetMetadataQueryReader() }.ok()?;
-        let mut value = PROPVARIANT::default();
-        // SAFETY: value is a valid PROPVARIANT for the call to fill; the name is a static string.
-        unsafe { reader.GetMetadataByName(w!("System.Photo.Orientation"), &mut value) }.ok()?;
-        u16::try_from(&value).ok().and_then(|v| u8::try_from(v).ok())
-    }
-}
-
-#[cfg(not(windows))]
-mod wic {
-    pub fn thumbnail(_path: &std::path::Path, _max_side: u32) -> Result<image::DynamicImage, crate::error::LinkError> {
-        Err("HEIC and AVIF thumbnails are only decoded on Windows".into())
-    }
 }
 
 impl DeviceManager {
@@ -252,10 +182,7 @@ impl DeviceManager {
 
     /// Where the thumbnail of this version (size and modification time) of a photo is cached.
     async fn thumbnail_cache_file(&self, device_id: &str, path: &str, size: u64, mtime: u64) -> PathBuf {
-        let dir = match self.app_handle().await.and_then(|app| app.path().app_cache_dir().ok()) {
-            Some(dir) => dir.join("thumbnails"),
-            None => std::env::temp_dir().join("link-thumbnails"),
-        };
+        let dir = self.platform().cache_dir.join("thumbnails");
         let key = Sha256::digest(format!("{}\n{}\n{}\n{}\n{}", device_id, path, size, mtime, THUMB_SIDE).as_bytes());
         dir.join(format!("{}.jpg", hex::encode(&key[..16])))
     }
@@ -265,6 +192,7 @@ impl DeviceManager {
         (reply.data.filter(|d| !d.is_empty()).ok_or_else(|| "The phone sent no image data".to_string())).map_err(crate::error::LinkError::from)
     }
 
+    #[cfg(desktop)]
     async fn read_whole(&self, device_id: &str, path: &str, size: u64) -> Result<Vec<u8>, crate::error::LinkError> {
         let mut bytes = Vec::with_capacity(size as usize);
         let mut offset = 0;
@@ -281,6 +209,7 @@ impl DeviceManager {
 
     /// Puts a photo on this PC's clipboard as an image. PNG / WebP / GIF / BMP originals are copied as they are (a screenshot
     /// stays sharp); anything else, or anything that will not decode, is converted to a full-size JPEG by the phone.
+    #[cfg(desktop)]
     pub async fn copy_photo_to_clipboard(&self, device_id: &str, path: &str) -> Result<(), crate::error::LinkError> {
         let mut decoded = None;
         if decodes_here(path) {
@@ -330,52 +259,6 @@ mod tests {
         assert_eq!((width, height, rgba.len()), (3, 2, 3 * 2 * 4));
         assert_eq!(&rgba[..4], &[10, 20, 30, 255]);
         assert!(to_rgba(b"not an image").is_err());
-    }
-
-    /// Writes a real HEIC with Windows' own HEIF encoder (left half red, right half blue), then thumbnails it through
-    /// the WIC path. Needs Microsoft's HEIF and HEVC extensions, so it is not part of the normal run.
-    #[cfg(windows)]
-    #[test]
-    #[ignore]
-    fn thumbnails_a_heic_through_windows() {
-        use windows::Win32::Foundation::GENERIC_WRITE;
-        use windows::Win32::Graphics::Imaging::*;
-        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-        let file = std::env::temp_dir().join(format!("link-thumb-test-{}.heic", std::process::id()));
-        let (w, h) = (400u32, 200u32);
-        // 32bpp BGR (the fourth byte is unused): the pixel format Windows' HEIF encoder takes.
-        let mut bgr = Vec::with_capacity((w * h * 4) as usize);
-        for _ in 0..h {
-            for x in 0..w {
-                bgr.extend_from_slice(if x < w / 2 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
-            }
-        }
-        // SAFETY: test set-up: COM calls with arguments that live across each call.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
-            let stream = factory.CreateStream().unwrap();
-            stream.InitializeFromFilename(&windows::core::HSTRING::from(file.as_os_str()), GENERIC_WRITE.0).unwrap();
-            let encoder = factory.CreateEncoder(&GUID_ContainerFormatHeif, std::ptr::null()).expect("HEIF encoder (needs the HEIF and HEVC extensions)");
-            encoder.Initialize(&stream, WICBitmapEncoderNoCache).unwrap();
-            let (mut frame, mut options) = (None, None);
-            encoder.CreateNewFrame(&mut frame, &mut options).unwrap();
-            let frame = frame.unwrap();
-            frame.Initialize(options.as_ref()).unwrap();
-            frame.SetSize(w, h).unwrap();
-            let mut format = GUID_WICPixelFormat32bppBGR;
-            frame.SetPixelFormat(&mut format).unwrap();
-            assert_eq!(format, GUID_WICPixelFormat32bppBGR, "the HEIF encoder wants another pixel format");
-            frame.WritePixels(h, w * 4, &bgr).unwrap();
-            frame.Commit().unwrap();
-            encoder.Commit().unwrap();
-        }
-        let thumb = image::load_from_memory(&thumbnail_jpeg(&file, 100, 90).unwrap()).unwrap().to_rgb8();
-        let _ = std::fs::remove_file(&file);
-        assert_eq!((thumb.width(), thumb.height()), (100, 50));
-        let (left, right) = (thumb.get_pixel(20, 25), thumb.get_pixel(80, 25));
-        assert!(left[0] > 180 && left[2] < 80, "left should be red, got {:?}", left);
-        assert!(right[2] > 180 && right[0] < 80, "right should be blue, got {:?}", right);
     }
 
     #[test]

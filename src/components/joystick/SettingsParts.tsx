@@ -2,7 +2,7 @@ import React from 'react';
 import { SENSITIVITY_MAX, SENSITIVITY_MIN } from '../../types/joystick';
 
 /** A small on/off-style button in the settings sheet; `on` marks the chosen option. */
-const ToggleButton: React.FC<{ on: boolean; onClick: () => void; children: React.ReactNode }> = ({ on, onClick, children }) => (
+export const ToggleButton: React.FC<{ on: boolean; onClick: () => void; children: React.ReactNode }> = ({ on, onClick, children }) => (
   <button type="button" aria-pressed={on} className={on ? 'jo-small-btn jo-toggle jo-toggle--on' : 'jo-small-btn jo-toggle'} onClick={onClick}>
     {children}
   </button>

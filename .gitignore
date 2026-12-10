@@ -43,8 +43,11 @@ Thumbs.db
 Desktop.ini
 *.swp
 
-# The release script is private to the maintainer (kept on disk only; see docs/RELEASING.md)
+# The release upload script holds the maintainer's own publishing steps and stays on their disk
 /scripts/upload-release.mjs
 
 # Test coverage reports (npm run test:coverage)
 /coverage/
+
+# Kotlin bindings for the Rust core, generated before each Android build (scripts/build.mjs).
+/src-tauri/android/java/uniffi/

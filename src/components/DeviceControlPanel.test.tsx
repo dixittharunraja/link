@@ -228,27 +228,6 @@ describe('DeviceControlPanel on a PC', () => {
     await waitFor(() => expect(drive).toBeEnabled());
   });
 
-  it('renames the device with Enter or Save, and Escape cancels only the rename', async () => {
-    const user = userEvent.setup();
-    const { handlers } = setup();
-    await user.click(screen.getByRole('button', { name: 'Rename device' }));
-    const input = screen.getByRole('textbox', { name: 'New device name' });
-    expect(input).toHaveValue('Pixel');
-    await user.clear(input);
-    await user.type(input, 'Work phone{Enter}');
-    expect(handlers.onRenameTrustedDevice).toHaveBeenCalledWith('phone-1', 'Work phone');
-
-    await user.click(screen.getByRole('heading', { name: 'Pixel' }));
-    await user.type(screen.getByRole('textbox', { name: 'New device name' }), '!');
-    await user.click(screen.getByRole('button', { name: 'Save' }));
-    expect(handlers.onRenameTrustedDevice).toHaveBeenLastCalledWith('phone-1', 'Pixel!');
-
-    await user.click(screen.getByRole('button', { name: 'Rename device' }));
-    fireEvent.keyDown(screen.getByRole('textbox', { name: 'New device name' }), { key: 'Escape' });
-    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-    expect(handlers.onClose).not.toHaveBeenCalled();
-  });
-
   it('closes from the close button, Escape and the backdrop', async () => {
     const user = userEvent.setup();
     const { handlers, container } = setup();

@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { t } from '../../i18n';
 import { errorMessage } from '../../utils/errors';
-import { toast } from '../../utils/toast';
 import { link } from '../../bridge/link';
 import '../../i18n/en/tools';
 import '../../i18n/en/joystick';
@@ -10,17 +9,12 @@ import '../../i18n/en/joystick';
 const DRIVER_DOWNLOAD_URL = 'https://github.com/ViGEm/ViGEmBus/releases';
 
 interface DriverAlertProps {
-  isMobile: boolean;
-  driverError: string | null;
   checking: boolean;
   onVerify: () => void;
 }
 
-/**
- * Shown when the controller driver is missing: on a computer the ViGEmBus driver (with a download
- * link), on a phone the Shizuku permission that lets Link inject gamepad input.
- */
-export const DriverAlert: React.FC<DriverAlertProps> = ({ isMobile, driverError, checking, onVerify }) => {
+/** Shown on a computer when the ViGEmBus controller driver is missing, with a download link. */
+export const DriverAlert: React.FC<DriverAlertProps> = ({ checking, onVerify }) => {
   const [openError, setOpenError] = useState<string | null>(null);
   const linkApi = link;
 
@@ -38,14 +32,6 @@ export const DriverAlert: React.FC<DriverAlertProps> = ({ isMobile, driverError,
     }
   };
 
-  const requestShizuku = async () => {
-    try {
-      await linkApi.requestShizukuPermission();
-    } catch (err) {
-      toast.error(t('joystick.err.shizuku', { reason: errorMessage(err) }));
-    }
-  };
-
   return (
     <div role="alert" className="jo-driver-alert">
       <div className="jo-driver-title">
@@ -54,24 +40,16 @@ export const DriverAlert: React.FC<DriverAlertProps> = ({ isMobile, driverError,
           <line x1="12" y1="9" x2="12" y2="13" />
           <line x1="12" y1="17" x2="12.01" y2="17" />
         </svg>
-        {isMobile ? t('tools.joy.permissionRequired') : t('tools.joy.driverMissing')}
+        {t('tools.joy.driverMissing')}
       </div>
       <div className="jo-driver-body">
-        {!isMobile ? t('tools.joy.driverHint')
-          : driverError === 'shizuku_not_running' ? t('tools.joy.shizukuNotRunning')
-          : t('tools.joy.shizukuRequired')}
+        {t('tools.joy.driverHint')}
       </div>
       {openError && <div className="jo-error">{openError}</div>}
       <div className="jo-driver-actions">
-        {isMobile ? (
-          <button type="button" className="jo-driver-btn jo-driver-btn--primary" onClick={() => void requestShizuku()}>
-            {t('tools.joy.grantShizuku')}
-          </button>
-        ) : (
-          <button type="button" className="jo-driver-btn jo-driver-btn--primary" onClick={() => void openDownload()}>
-            {t('tools.joy.driverDownload')}
-          </button>
-        )}
+        <button type="button" className="jo-driver-btn jo-driver-btn--primary" onClick={() => void openDownload()}>
+          {t('tools.joy.driverDownload')}
+        </button>
         <button type="button" className="jo-driver-btn" onClick={onVerify} disabled={checking}>
           {checking ? t('tools.mic.verifying') : t('tools.joy.verify')}
         </button>

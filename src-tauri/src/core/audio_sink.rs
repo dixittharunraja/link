@@ -9,18 +9,23 @@ use futures_util::{SinkExt, StreamExt};
 use audiopus::coder::Encoder as OpusEncoder;
 use audiopus::{Application, Bitrate, Channels, SampleRate};
 use opus_decoder::OpusDecoder;
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde_json::{json, Value};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::core::guest::{close_with, connect_guest_client, send_json, ClientWs, Decision, GuestSocket, CLOSE_MALFORMED, CLOSE_UNKNOWN_JOIN};
+use crate::core::platform::CaptureSource;
 use crate::core::plugins::loopback::{self, Capture, Chunks, Format};
 use crate::core::transport::{DeviceManager, LINK_PORT};
 
+mod delay;
+mod local;
 mod playback;
+pub(crate) use local::Prefs as LocalOutputPrefs;
+pub use playback::AudioOutput;
 use playback::{OutputSettings, Player};
 
 // Audio sink: this PC's system audio streamed to devices that join (hosting), and the same
@@ -33,8 +38,7 @@ use playback::{OutputSettings, Player};
 // Frame: [seq:4][ts:6 - sink only][nonce:12][AES-GCM(codec tag + payload) + tag].
 
 pub const AUDIO_SINK_PORT: u16 = LINK_PORT + 3;
-pub const AUDIO_SINK_UDP_PORT: u16 = LINK_PORT + 4;
-const REMOTE_MIC_PORT: u16 = AUDIO_SINK_PORT + 2;
+pub(crate) const REMOTE_MIC_PORT: u16 = AUDIO_SINK_PORT + 2;
 
 // Opus carries music at near-transparent quality in about a tenth of the bandwidth of raw audio,
 // which is what keeps a weak Wi-Fi link from dropping packets. 10 ms frames are the shortest the
@@ -43,6 +47,8 @@ const OPUS_FRAME_MS: usize = 10;
 // Stereo music at this rate is indistinguishable from the original in listening tests, and is still
 // only a fraction of what even a weak Wi-Fi link carries.
 const OPUS_BITRATE: i32 = 192_000;
+// A voice in mono needs far less; this is what a phone's microphone service has always sent.
+const MIC_BITRATE: i32 = 48_000;
 const MAX_OPUS_PACKET_BYTES: usize = 1275;
 // A home Wi-Fi link loses a few percent of packets at worst; see new_encoder.
 const OPUS_EXPECTED_LOSS_PERCENT: u8 = 5;
@@ -78,12 +84,42 @@ impl Service {
         }
     }
 
+    /// The other device's WebSocket and UDP audio, as the internet tunnel names them.
+    fn routes(self) -> (crate::core::internet::Service, crate::core::internet::Service) {
+        use crate::core::internet::Service as Route;
+        match self {
+            Service::Sink => (Route::AudioSink, Route::AudioSinkUdp),
+            Service::Mic => (Route::RemoteMic, Route::RemoteMicUdp),
+        }
+    }
+
     fn event(self, name: &str) -> String {
         let prefix = if self == Service::Sink { "audio-sink" } else { "remote-mic" };
         format!("{prefix}-{name}")
     }
 
-    // The phone's microphone server predates the capture timestamp and never sends it.
+    fn packet(self, name: &str) -> String {
+        let prefix = if self == Service::Sink { "link.audiosink" } else { "link.remotemic" };
+        format!("{prefix}.{name}")
+    }
+
+    fn label(self) -> &'static str {
+        if self == Service::Sink { "Audio sink" } else { "Remote mic" }
+    }
+
+    fn source(self) -> CaptureSource {
+        if self == Service::Sink { CaptureSource::System } else { CaptureSource::Microphone }
+    }
+
+    fn channels(self) -> u16 {
+        if self == Service::Sink { 2 } else { 1 }
+    }
+
+    fn bitrate(self) -> i32 {
+        if self == Service::Sink { OPUS_BITRATE } else { MIC_BITRATE }
+    }
+
+    // The microphone service predates the capture timestamp and never sends it.
     fn frame_header_bytes(self) -> usize {
         if self == Service::Sink { SEQ_BYTES + TS_BYTES } else { SEQ_BYTES }
     }
@@ -104,36 +140,10 @@ struct Listener {
     udp: Option<SocketAddr>,
 }
 
-/// Windows wakes sleeping threads only every ~15.6 ms by default, which turns the few-millisecond
-/// pacing of audio packets into bursts and gaps. Asking for 1 ms keeps the stream even; undone on drop.
-struct TimerResolution;
-
-impl TimerResolution {
-    fn request() -> Self {
-        #[cfg(windows)]
-        // SAFETY: plain Win32 call, balanced by timeEndPeriod in Drop.
-        unsafe {
-            windows_sys::Win32::Media::timeBeginPeriod(1);
-        }
-        Self
-    }
-}
-
-impl Drop for TimerResolution {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        // SAFETY: matches the request above.
-        unsafe {
-            windows_sys::Win32::Media::timeEndPeriod(1);
-        }
-    }
-}
-
 // Headroom for a burst of packets; the OS default is sized for request/response traffic.
 const UDP_SEND_BUFFER_BYTES: usize = 1 << 18;
 
 struct Hosting {
-    _timer: TimerResolution,
     server: tokio::task::AbortHandle,
     hello: tokio::task::AbortHandle,
     relay: tokio::task::AbortHandle,
@@ -150,11 +160,14 @@ struct Hosting {
 struct ClientHandle {
     tx: mpsc::Sender<()>,
     label: String,
+    /// The join that filled the slot: a session ending late clears only its own (begin_join).
+    join: u64,
 }
 
 #[derive(Default)]
 pub struct AudioSink {
-    hosting: Mutex<Option<Hosting>>,
+    sink_host: Mutex<Option<Hosting>>,
+    mic_host: Mutex<Option<Hosting>>,
     // Held for a whole start or stop, so a second start (a double click) waits for the first
     // instead of binding the UDP port again.
     lifecycle: tokio::sync::Mutex<()>,
@@ -167,6 +180,8 @@ pub struct AudioSink {
     // Output device and volume for what this PC hears from each service, kept across sessions.
     sink_output: Arc<OutputSettings>,
     mic_output: Arc<OutputSettings>,
+    // This PC's sound copied to more of its own outputs (local.rs).
+    local: local::LocalOutputs,
 }
 
 impl AudioSink {
@@ -206,8 +221,15 @@ impl AudioSink {
         }
     }
 
-    fn with_host<R>(&self, f: impl FnOnce(&mut Hosting) -> R) -> Option<R> {
-        self.hosting.lock().ok().and_then(|mut host| host.as_mut().map(f))
+    fn host_slot(&self, service: Service) -> &Mutex<Option<Hosting>> {
+        match service {
+            Service::Sink => &self.sink_host,
+            Service::Mic => &self.mic_host,
+        }
+    }
+
+    fn with_host<R>(&self, service: Service, f: impl FnOnce(&mut Hosting) -> R) -> Option<R> {
+        self.host_slot(service).lock().ok().and_then(|mut host| host.as_mut().map(f))
     }
 }
 
@@ -228,16 +250,16 @@ fn session_key(bytes: &[u8]) -> Option<LessSafeKey> {
 }
 
 /// The Opus encoder for the capture format (always 48 kHz stereo, see loopback.rs).
-fn new_encoder(format: Format) -> Result<OpusEncoder, LinkError> {
+fn new_encoder(format: Format, bitrate: i32) -> Result<OpusEncoder, LinkError> {
     let channels = if format.channels == 1 { Channels::Mono } else { Channels::Stereo };
     let rate = SampleRate::try_from(format.sample_rate as i32).map_err(|e| format!("Opus cannot take {} Hz: {}", format.sample_rate, e))?;
     // Restricted low delay is Opus's music codec (CELT) on its own: it skips the speech codec's
     // extra 4 ms look-ahead, and at this bitrate music loses nothing by it.
     let mut encoder = OpusEncoder::new(rate, channels, Application::LowDelay).map_err(|e| format!("Opus encoder could not start: {}", e))?;
-    encoder.set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE)).map_err(LinkError::other)?;
+    encoder.set_bitrate(Bitrate::BitsPerSecond(bitrate)).map_err(LinkError::other)?;
     // The best (and still cheap at 10 ms frames) setting, tuned for music rather than voice.
     let _ = encoder.set_complexity(10);
-    let _ = encoder.set_signal(audiopus::Signal::Music);
+    let _ = encoder.set_signal(if format.channels == 1 { audiopus::Signal::Voice } else { audiopus::Signal::Music });
     // Tells CELT that packets do get lost on Wi-Fi: it then leans less on the previous frame when
     // coding band energies, so one lost packet spoils less of the next ones. In-band FEC is not set:
     // it exists only in the speech (SILK) modes, which low-delay mode never uses, so it would do nothing.
@@ -256,10 +278,10 @@ pub(crate) fn float_sample_to_int16(sample: f32) -> i16 {
 
 // ---- hosting ----
 
-async fn begin_capture(manager: &Arc<DeviceManager>, device_id: Option<String>, udp: Arc<UdpSocket>) -> Result<(Capture, tokio::task::AbortHandle, Value), LinkError> {
-    let (capture, format, chunks) = loopback::start(device_id).await?;
-    let encoder = new_encoder(format)?;
-    let relay = tokio::spawn(relay_audio(manager.clone(), chunks, udp, format, encoder));
+async fn begin_capture(manager: &Arc<DeviceManager>, service: Service, device_id: Option<String>, udp: Arc<UdpSocket>) -> Result<(Capture, tokio::task::AbortHandle, Value), LinkError> {
+    let (capture, format, chunks) = loopback::start(manager.platform().audio.clone(), service.source(), service.channels(), device_id).await?;
+    let encoder = new_encoder(format, service.bitrate())?;
+    let relay = tokio::spawn(relay_audio(manager.clone(), service, chunks, udp, format, encoder));
     Ok((capture, relay.abort_handle(), wire_format(format)))
 }
 
@@ -309,7 +331,7 @@ impl RelayReport {
 
 /// Forwards capture chunks to every listener, paced to real time so a burst from the capture
 /// thread doesn't turn into a burst on the wire.
-async fn relay_audio(manager: Arc<DeviceManager>, mut chunks: Chunks, udp: Arc<UdpSocket>, format: Format, encoder: OpusEncoder) {
+async fn relay_audio(manager: Arc<DeviceManager>, service: Service, mut chunks: Chunks, udp: Arc<UdpSocket>, format: Format, encoder: OpusEncoder) {
     let opus_frame_samples = format.sample_rate as usize * OPUS_FRAME_MS / 1000 * format.channels.max(1) as usize;
     let mut pending: Vec<i16> = Vec::new();
     let mut packet = [0u8; MAX_OPUS_PACKET_BYTES];
@@ -318,7 +340,7 @@ async fn relay_audio(manager: Arc<DeviceManager>, mut chunks: Chunks, udp: Arc<U
     while let Some(chunk) = chunks.recv().await {
         report.chunk_arrived();
         let captured_at = unix_millis();
-        let audible = manager.features.audio.with_host(|h| !h.muted && !h.listeners.is_empty()).unwrap_or(false);
+        let audible = manager.features.audio.with_host(service, |h| !h.muted && !h.listeners.is_empty()).unwrap_or(false);
         if !audible {
             pending.clear();
             continue;
@@ -339,20 +361,20 @@ async fn relay_audio(manager: Arc<DeviceManager>, mut chunks: Chunks, udp: Arc<U
                 tokio::time::sleep_until(at.into()).await;
             }
             report.frame_due(at);
-            manager.send_audio_frame(&udp, CODEC_OPUS, &packet[..length], captured_at).await;
+            manager.send_audio_frame(service, &udp, CODEC_OPUS, &packet[..length], captured_at).await;
             at += Duration::from_millis(OPUS_FRAME_MS as u64);
         }
         cursor = Some(at);
     }
 }
 
-async fn receive_hello(manager: Arc<DeviceManager>, udp: Arc<UdpSocket>) {
+async fn receive_hello(manager: Arc<DeviceManager>, service: Service, udp: Arc<UdpSocket>) {
     let mut buffer = [0u8; 256];
     loop {
         let Ok((length, from)) = udp.recv_from(&mut buffer).await else { continue };
         let Ok(conn_id) = std::str::from_utf8(&buffer[..length]) else { continue };
         // A hello for a connection that is no longer admitted is stale, or noise from the network.
-        manager.features.audio.with_host(|h| {
+        manager.features.audio.with_host(service, |h| {
             if let Some(listener) = h.listeners.get_mut(conn_id.trim()) {
                 listener.udp = Some(from);
             }
@@ -366,7 +388,15 @@ async fn reply_clock_ping(ws: &mut crate::core::guest::GuestWs, msg: &Value) {
     send_json(ws, json!({ "type": "clock-pong", "t1": msg["t1"], "t2": unix_millis() })).await;
 }
 
-async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket) {
+async fn sink_listener_connection(manager: Arc<DeviceManager>, guest: GuestSocket) {
+    listener_connection(Service::Sink, manager, guest).await;
+}
+
+async fn mic_listener_connection(manager: Arc<DeviceManager>, guest: GuestSocket) {
+    listener_connection(Service::Mic, manager, guest).await;
+}
+
+async fn listener_connection(service: Service, manager: Arc<DeviceManager>, mut guest: GuestSocket) {
     let join = tokio::time::timeout(JOIN_TIMEOUT, async {
         loop {
             match guest.ws.next().await {
@@ -395,7 +425,7 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
     let (device_id, label) = match join["type"].as_str() {
         Some("join-token") => {
             let token = join["token"].as_str().unwrap_or_default();
-            let entry = manager.features.audio.with_host(|h| h.tokens.remove(token)).flatten();
+            let entry = manager.features.audio.with_host(service, |h| h.tokens.remove(token)).flatten();
             let Some((device_id, name)) = entry else { return close_with(&mut guest.ws, 4005, "invalid or expired token").await };
             if manager.is_blocked(&device_id) {
                 return close_with(&mut guest.ws, crate::core::guest::CLOSE_BLOCKED, "blocked").await;
@@ -404,7 +434,7 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
         }
         Some("join-guest") => {
             let name = join["deviceName"].as_str().map(str::to_string);
-            if manager.confirm_guest(&mut guest, &conn_id, name.clone(), "audio-sink-guest-pin-pending", vec![]).await != Decision::Accept {
+            if manager.confirm_guest(&mut guest, &conn_id, name.clone(), &service.event("guest-pin-pending"), vec![]).await != Decision::Accept {
                 return;
             }
             (None, name.unwrap_or_else(|| "Guest Listener".to_string()))
@@ -422,13 +452,13 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
     .await;
 
     let (tx, mut commands) = mpsc::channel(16);
-    let format = manager.features.audio.with_host(|h| {
+    let format = manager.features.audio.with_host(service, |h| {
         h.listeners.insert(conn_id.clone(), Listener { tx, ip: guest.remote_ip.clone(), device_id, label: label.clone(), key, seq: 0, udp: None });
         h.format.clone()
     });
     let Some(format) = format else { return };
     send_json(&mut guest.ws, format).await;
-    manager.emit_event("audio-sink-listener-joined", json!({ "connId": conn_id, "label": label })).await;
+    manager.emit_event(&service.event("listener-joined"), json!({ "connId": conn_id, "label": label })).await;
 
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     heartbeat.tick().await;
@@ -458,19 +488,19 @@ async fn listener_connection(manager: Arc<DeviceManager>, mut guest: GuestSocket
             }
         }
     }
-    manager.features.audio.with_host(|h| h.listeners.remove(&conn_id));
-    manager.emit_event("audio-sink-listener-left", json!({ "connId": conn_id })).await;
+    manager.features.audio.with_host(service, |h| h.listeners.remove(&conn_id));
+    manager.emit_event(&service.event("listener-left"), json!({ "connId": conn_id })).await;
 }
 
 impl DeviceManager {
-    async fn send_audio_frame(&self, udp: &UdpSocket, codec: u8, payload: &[u8], captured_at_ms: u64) {
+    async fn send_audio_frame(&self, service: Service, udp: &UdpSocket, codec: u8, payload: &[u8], captured_at_ms: u64) {
         let mut timestamp = [0u8; TS_BYTES];
         timestamp[..2].copy_from_slice(&((captured_at_ms >> 32) as u16).to_be_bytes());
         timestamp[2..].copy_from_slice(&(captured_at_ms as u32).to_be_bytes());
 
         let frames: Vec<(SocketAddr, Vec<u8>)> = self
             .features.audio
-            .with_host(|host| {
+            .with_host(service, |host| {
                 host.listeners
                     .values_mut()
                     .filter_map(|listener| {
@@ -480,10 +510,12 @@ impl DeviceManager {
                         let nonce = random_bytes::<NONCE_BYTES>();
                         // The plaintext is written into the frame and encrypted where it lies, so each
                         // listener costs one buffer rather than a copy of the plaintext and then the frame.
-                        let header = SEQ_BYTES + TS_BYTES + NONCE_BYTES;
+                        let header = service.frame_header_bytes() + NONCE_BYTES;
                         let mut frame = Vec::with_capacity(header + 1 + payload.len() + TAG_BYTES);
                         frame.extend_from_slice(&seq.to_be_bytes());
-                        frame.extend_from_slice(&timestamp);
+                        if service == Service::Sink {
+                            frame.extend_from_slice(&timestamp);
+                        }
                         frame.extend_from_slice(&nonce);
                         frame.push(codec);
                         frame.extend_from_slice(payload);
@@ -500,21 +532,23 @@ impl DeviceManager {
         }
     }
 
-    fn broadcast_to_listeners(&self, value: Value) {
-        let senders: Vec<_> = self.features.audio.with_host(|h| h.listeners.values().map(|l| l.tx.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    fn broadcast_to_listeners(&self, service: Service, value: Value) {
+        let senders: Vec<_> = self.features.audio.with_host(service, |h| h.listeners.values().map(|l| l.tx.clone()).collect::<Vec<_>>()).unwrap_or_default();
         for tx in senders {
             let _ = tx.try_send(ListenerCmd::Json(value.clone()));
         }
     }
 
     pub async fn audio_sink_devices(&self) -> Vec<Value> {
-        loopback::list_devices().await.into_iter().map(|d| json!({ "id": d.id, "name": d.name, "isDefault": d.is_default })).collect()
+        loopback::list_devices(self.platform().audio.clone()).await.into_iter().map(|d| json!({ "id": d.id, "name": d.name, "isDefault": d.is_default })).collect()
     }
 
     /// The playback endpoints a received stream can be played on (the same render endpoints the
     /// sink captures from): id, friendly name and whether it is the system default.
     pub async fn audio_output_devices(&self) -> Vec<Value> {
-        self.audio_sink_devices().await
+        let audio = self.platform().audio.clone();
+        let devices = crate::core::platform::blocking(move || audio.output_devices()).await.unwrap_or_default();
+        devices.into_iter().map(|d| json!({ "id": d.id, "name": d.name, "isDefault": d.is_default })).collect()
     }
 
     /// Where this PC plays what it hears from `service`; an empty id follows the system default.
@@ -529,17 +563,38 @@ impl DeviceManager {
     }
 
     pub async fn start_audio_sink(self: &Arc<Self>, device_id: Option<String>) -> Result<Value, LinkError> {
+        self.start_hosting(Service::Sink, device_id, AUDIO_SINK_PORT).await
+    }
+
+    /// Hosts the audio sink on `port` (WebSocket) and the next port (UDP audio).
+    #[cfg(test)]
+    pub(crate) async fn start_audio_sink_on(self: &Arc<Self>, device_id: Option<String>, port: u16) -> Result<Value, LinkError> {
+        self.start_hosting(Service::Sink, device_id, port).await
+    }
+
+    /// Streams this device's microphone (only a phone has the service; elsewhere `unsupported`).
+    pub async fn start_remote_mic(self: &Arc<Self>) -> Result<Value, LinkError> {
+        self.start_hosting(Service::Mic, None, REMOTE_MIC_PORT).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_remote_mic_on(self: &Arc<Self>, port: u16) -> Result<Value, LinkError> {
+        self.start_hosting(Service::Mic, None, port).await
+    }
+
+    async fn start_hosting(self: &Arc<Self>, service: Service, device_id: Option<String>, port: u16) -> Result<Value, LinkError> {
+        let udp_port = port + 1;
         let _lifecycle = self.features.audio.lifecycle.lock().await;
-        if self.features.audio.with_host(|_| ()).is_some() {
-            return Ok(json!({ "started": true, "port": AUDIO_SINK_PORT }));
+        if self.features.audio.with_host(service, |_| ()).is_some() {
+            return Ok(json!({ "started": true, "port": port }));
         }
-        let udp_error = |e: std::io::Error| format!("Audio sink could not use UDP port {}: {}", AUDIO_SINK_UDP_PORT, e);
+        let udp_error = |e: std::io::Error| format!("{} could not use UDP port {}: {}", service.label(), udp_port, e);
         let raw = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).map_err(udp_error)?;
         let _ = raw.set_send_buffer_size(UDP_SEND_BUFFER_BYTES);
         raw.set_nonblocking(true).map_err(udp_error)?;
         // The previous session's tasks release the socket when their abort lands, which can trail
         // a stop by a moment, so a quick restart retries briefly.
-        let address = SocketAddr::from(([0, 0, 0, 0], AUDIO_SINK_UDP_PORT)).into();
+        let address = SocketAddr::from(([0, 0, 0, 0], udp_port)).into();
         let mut attempts = 0;
         while let Err(e) = raw.bind(&address) {
             attempts += 1;
@@ -549,44 +604,78 @@ impl DeviceManager {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let udp = Arc::new(UdpSocket::from_std(raw.into()).map_err(udp_error)?);
-        let (capture, relay, format) = begin_capture(self, device_id, udp.clone()).await?;
-        let server = self.serve_guests(AUDIO_SINK_PORT, "Audio sink", listener_connection).await?;
-        let hello = tokio::spawn(receive_hello(self.clone(), udp.clone())).abort_handle();
-        if let Ok(mut host) = self.features.audio.hosting.lock() {
-            *host = Some(Hosting { _timer: TimerResolution::request(), server, hello, relay, _capture: capture, udp, format, muted: false, listeners: HashMap::new(), tokens: HashMap::new() });
+        let (capture, relay, format) = begin_capture(self, service, device_id, udp.clone()).await?;
+        let served = match service {
+            Service::Sink => self.serve_guests(port, service.label(), sink_listener_connection).await,
+            Service::Mic => self.serve_guests(port, service.label(), mic_listener_connection).await,
+        };
+        let server = match served {
+            Ok(server) => server,
+            Err(e) => {
+                drop(capture);
+                relay.abort();
+                return Err(e);
+            }
+        };
+        let hello = tokio::spawn(receive_hello(self.clone(), service, udp.clone())).abort_handle();
+        if let Ok(mut host) = self.features.audio.host_slot(service).lock() {
+            *host = Some(Hosting { server, hello, relay, _capture: capture, udp, format, muted: false, listeners: HashMap::new(), tokens: HashMap::new() });
         }
 
         // Every paired device that is connected right now gets its own one-time token. A device
-        // that connects later can ask for one (link.audiosink.query).
+        // that connects later can ask for one (the service's `query` packet).
         for peer_id in self.paired_peer_ids().await {
-            self.offer_audio_sink_to(&peer_id).await;
+            self.offer_session_to(service, &peer_id, port).await;
         }
-        Ok(json!({ "started": true, "port": AUDIO_SINK_PORT }))
+        Ok(json!({ "started": true, "port": port }))
     }
 
-    async fn offer_audio_sink_to(&self, device_id: &str) {
+    /// A one-time join token for a paired device, as the service's `started` packet hands out.
+    #[cfg(test)]
+    pub(crate) fn issue_audio_token(&self, service: Service, device_id: &str, name: &str) -> String {
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        self.features.audio.with_host(service, |h| h.tokens.insert(token.clone(), (device_id.to_string(), name.to_string())));
+        token
+    }
+
+    async fn offer_session_to(&self, service: Service, device_id: &str, port: u16) {
         let name = self.stores.trust_store.read().await.get(device_id).map(|d| d.device_name.clone()).unwrap_or_else(|| device_id.to_string());
         let token = uuid::Uuid::new_v4().simple().to_string();
-        if self.features.audio.with_host(|h| h.tokens.insert(token.clone(), (device_id.to_string(), name))).is_some() {
-            let _ = self.send_packet(device_id, "link.audiosink.started", json!({ "token": token, "port": AUDIO_SINK_PORT })).await;
+        if self.features.audio.with_host(service, |h| h.tokens.insert(token.clone(), (device_id.to_string(), name))).is_some() {
+            let _ = self.send_packet(device_id, &service.packet("started"), json!({ "token": token, "port": port })).await;
         }
     }
 
-    /// Whether this PC's audio is playing to that paired device right now (for the heartbeat's pace).
+    /// Whether this device's audio or microphone is playing to that paired device right now (for the heartbeat's pace).
     pub(crate) fn audio_sink_serves(&self, device_id: &str) -> bool {
-        self.features.audio.with_host(|h| h.listeners.values().any(|l| l.device_id.as_deref() == Some(device_id))).unwrap_or(false)
+        [Service::Sink, Service::Mic]
+            .into_iter()
+            .any(|service| self.features.audio.with_host(service, |h| h.listeners.values().any(|l| l.device_id.as_deref() == Some(device_id))).unwrap_or(false))
     }
 
-    /// A peer opened its audio sink tab and asks whether this PC is hosting.
+    /// A peer opened its audio sink tab and asks whether this device is hosting.
     pub(crate) async fn answer_audio_sink_query(&self, device_id: &str) {
-        self.offer_audio_sink_to(device_id).await;
+        self.offer_session_to(Service::Sink, device_id, AUDIO_SINK_PORT).await;
+    }
+
+    /// A peer opened its Remote Mic tab and asks whether this device streams its microphone.
+    pub(crate) async fn answer_remote_mic_query(&self, device_id: &str) {
+        self.offer_session_to(Service::Mic, device_id, REMOTE_MIC_PORT).await;
     }
 
     pub async fn stop_audio_sink(&self) {
+        self.stop_hosting(Service::Sink).await;
+    }
+
+    pub async fn stop_remote_mic(&self) {
+        self.stop_hosting(Service::Mic).await;
+    }
+
+    async fn stop_hosting(&self, service: Service) {
         let _lifecycle = self.features.audio.lifecycle.lock().await;
-        let Some(host) = self.features.audio.hosting.lock().ok().and_then(|mut h| h.take()) else { return };
+        let Some(host) = self.features.audio.host_slot(service).lock().ok().and_then(|mut h| h.take()) else { return };
         for peer_id in self.paired_peer_ids().await {
-            let _ = self.send_packet(&peer_id, "link.audiosink.ended", json!({})).await;
+            let _ = self.send_packet(&peer_id, &service.packet("ended"), json!({})).await;
         }
         for listener in host.listeners.values() {
             let _ = listener.tx.try_send(ListenerCmd::Json(json!({ "type": "ended" })));
@@ -595,52 +684,65 @@ impl DeviceManager {
         host.server.abort();
         host.hello.abort();
         host.relay.abort();
-        // This PC stopped hosting; "audio-sink-ended" is the other role (the host this PC listens to ended).
-        self.emit_event("audio-sink-stopped", json!({})).await;
+        // This device stopped hosting; "-ended" is the other role (the host this device listens to ended).
+        self.emit_event(&service.event("stopped"), json!({})).await;
     }
 
     pub async fn switch_audio_sink_device(self: &Arc<Self>, device_id: Option<String>) -> Result<(), LinkError> {
-        let Some(udp) = self.features.audio.with_host(|h| h.udp.clone()) else { return Ok(()) };
-        let (capture, relay, format) = begin_capture(self, device_id, udp).await?;
-        let previous = self.features.audio.with_host(|h| {
+        let Some(udp) = self.features.audio.with_host(Service::Sink, |h| h.udp.clone()) else { return Ok(()) };
+        let (capture, relay, format) = begin_capture(self, Service::Sink, device_id, udp).await?;
+        let previous = self.features.audio.with_host(Service::Sink, |h| {
             h.relay.abort();
             h.format = format.clone();
             (std::mem::replace(&mut h._capture, capture), std::mem::replace(&mut h.relay, relay))
         });
         drop(previous);
-        self.broadcast_to_listeners(format);
+        self.broadcast_to_listeners(Service::Sink, format);
         Ok(())
     }
 
     pub fn set_audio_sink_muted(&self, muted: bool) {
-        self.features.audio.with_host(|h| h.muted = muted);
-        self.broadcast_to_listeners(json!({ "type": "hostMuted", "muted": muted }));
+        self.features.audio.with_host(Service::Sink, |h| h.muted = muted);
+        self.broadcast_to_listeners(Service::Sink, json!({ "type": "hostMuted", "muted": muted }));
+    }
+
+    /// Mutes the microphone: nothing is sent while muted (listeners have no mute message).
+    pub fn set_remote_mic_muted(&self, muted: bool) {
+        self.features.audio.with_host(Service::Mic, |h| h.muted = muted);
+    }
+
+    fn listeners_of(&self, service: Service) -> Vec<Value> {
+        self.features.audio.with_host(service, |h| h.listeners.iter().map(|(id, l)| json!({ "id": id, "label": l.label })).collect()).unwrap_or_default()
     }
 
     pub fn audio_sink_listeners(&self) -> Vec<Value> {
-        self.features.audio.with_host(|h| h.listeners.iter().map(|(id, l)| json!({ "id": id, "label": l.label })).collect()).unwrap_or_default()
+        self.listeners_of(Service::Sink)
     }
 
-    pub async fn kick_audio_sink_listener(&self, conn_id: &str) {
-        let tx = self.features.audio.with_host(|h| h.listeners.get(conn_id).map(|l| l.tx.clone())).flatten();
+    pub fn remote_mic_listeners(&self) -> Vec<Value> {
+        self.listeners_of(Service::Mic)
+    }
+
+    pub async fn kick_audio_listener(&self, service: Service, conn_id: &str) {
+        let tx = self.features.audio.with_host(service, |h| h.listeners.get(conn_id).map(|l| l.tx.clone())).flatten();
         if let Some(tx) = tx {
             let _ = tx.send(ListenerCmd::Close("removed by host")).await;
         }
     }
 
     /// Blocks an admitted listener (a paired one by device, a guest by address) and removes it.
-    pub async fn block_audio_sink_listener(&self, conn_id: &str) {
-        let info = self.features.audio.with_host(|h| h.listeners.get(conn_id).map(|l| (l.device_id.clone(), l.label.clone(), l.ip.clone()))).flatten();
+    pub async fn block_audio_listener(&self, service: Service, conn_id: &str) {
+        let info = self.features.audio.with_host(service, |h| h.listeners.get(conn_id).map(|l| (l.device_id.clone(), l.label.clone(), l.ip.clone()))).flatten();
         let Some((device_id, label, ip)) = info else { return };
         match device_id {
             Some(id) => self.block_guest_device(&id, &label).await,
             None => self.block_guest(&ip, None).await,
         }
-        self.kick_audio_sink_listener(conn_id).await;
+        self.kick_audio_listener(service, conn_id).await;
     }
 
     pub fn audio_sink_status(&self) -> Value {
-        let hosting = self.features.audio.with_host(|_| ()).is_some();
+        let hosting = self.features.audio.with_host(Service::Sink, |_| ()).is_some();
         let (listening, label) = match self.features.audio.sink_client.lock().ok().and_then(|c| c.as_ref().map(|c| c.label.clone())) {
             Some(label) => (true, label),
             None => (false, String::new()),
@@ -649,8 +751,9 @@ impl DeviceManager {
     }
 
     pub fn remote_mic_status(&self) -> Value {
+        let hosting = self.features.audio.with_host(Service::Mic, |_| ()).is_some();
         let streaming = self.features.audio.mic_client.lock().map(|c| c.is_some()).unwrap_or(false);
-        json!({ "hosting": false, "streaming": streaming, "listeners": [] })
+        json!({ "hosting": hosting, "streaming": streaming, "listeners": self.remote_mic_listeners() })
     }
 
     // ---- listening to someone else's session ----
@@ -658,13 +761,33 @@ impl DeviceManager {
     /// Joins a session on another device. `host` may list several addresses (comma separated); the
     /// first that answers wins. A token joins as a paired device, none joins as a guest.
     pub async fn join_audio_session(self: &Arc<Self>, service: Service, host: &str, token: Option<String>, label: String) -> Result<(), LinkError> {
+        self.join_audio_session_at(service, host, service.port(), token, label).await
+    }
+
+    /// Joins a paired device's session by its id: on the LAN at its address, over the internet through the tunnel.
+    pub async fn join_audio_session_paired(self: &Arc<Self>, service: Service, device_id: &str, token: String, label: String) -> Result<(), LinkError> {
+        let (stream, datagrams) = service.routes();
+        let not_connected = || LinkError::from(format!("Device {} is not connected", device_id));
+        let ws = self.endpoint(device_id, stream).await.ok_or_else(not_connected)?;
+        let udp = self.endpoint(device_id, datagrams).await.ok_or_else(not_connected)?;
+        self.join_audio_targets(service, vec![(ws.ip().to_string(), ws.port())], Some(udp), Some(token), label, Some(device_id)).await
+    }
+
+    /// Joins a session whose WebSocket is on `port` (its UDP audio on the next port).
+    pub(crate) async fn join_audio_session_at(self: &Arc<Self>, service: Service, host: &str, port: u16, token: Option<String>, label: String) -> Result<(), LinkError> {
+        let hosts: Vec<(String, u16)> = host.split(',').map(str::trim).filter(|h| !h.is_empty()).map(|h| (h.to_string(), port)).collect();
+        self.join_audio_targets(service, hosts, None, token, label, None).await
+    }
+
+    /// Joins the first of `hosts` (address, WebSocket port) that answers. Audio comes by UDP from `udp`, by
+    /// default the WebSocket's address on the next port. A paired host (`paired`) must present its pinned certificate.
+    async fn join_audio_targets(self: &Arc<Self>, service: Service, hosts: Vec<(String, u16)>, udp: Option<SocketAddr>, token: Option<String>, label: String, paired: Option<&str>) -> Result<(), LinkError> {
         self.leave_audio_session(service).await;
         let join = self.features.audio.begin_join(service);
-        let hosts: Vec<&str> = host.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
         if hosts.is_empty() {
             return Err("No address to connect to".into());
         }
-        let attempts = hosts.iter().map(|h| Box::pin(connect_guest_client(self, h, service.port())));
+        let attempts = hosts.iter().map(|(h, port)| Box::pin(connect_guest_client(self, h, *port)));
         let (mut ws, server_cert) = match futures_util::future::select_ok(attempts).await {
             Ok((connected, _)) => connected,
             Err(message) => {
@@ -672,11 +795,18 @@ impl DeviceManager {
                 return Ok(());
             }
         };
+        if let Some(device_id) = paired
+            && !self.is_pinned_cert(device_id, &server_cert).await
+        {
+            self.emit_event(&service.event("error"), json!({ "message": "That is not the paired device. Connection stopped." })).await;
+            return Ok(());
+        }
         // A newer join or a leave arrived while dialling: this attempt shows nothing and joins nothing.
         if !self.features.audio.join_is_current(service, join) {
             return Ok(());
         }
         let Some(peer) = ws.get_ref().get_ref().0.peer_addr().ok() else { return Err("The connection closed immediately".into()) };
+        let udp = udp.unwrap_or_else(|| SocketAddr::new(peer.ip(), peer.port() + 1));
 
         match &token {
             Some(token) => {
@@ -698,13 +828,17 @@ impl DeviceManager {
                 log::info!("An audio join was superseded while connecting; closing it");
                 return Ok(());
             }
-            *slot = Some(ClientHandle { tx, label });
+            *slot = Some(ClientHandle { tx, label, join });
         }
         let manager = self.clone();
         tokio::spawn(async move {
-            let (ended, reason) = run_listener(&manager, service, ws, peer, leave).await;
+            let (ended, reason) = run_listener(&manager, service, ws, udp, leave).await;
             if let Some(reason) = reason {
-                manager.features.audio.client_slot(service).lock().map(|mut slot| slot.take()).ok();
+                if let Ok(mut slot) = manager.features.audio.client_slot(service).lock()
+                    && slot.as_ref().is_some_and(|c| c.join == join)
+                {
+                    slot.take();
+                }
                 let event = if ended { "ended" } else { "closed" };
                 manager.emit_event(&service.event(event), json!({ "reason": reason })).await;
             }
@@ -767,7 +901,7 @@ fn decrypt_frame(service: Service, key: &LessSafeKey, frame: &[u8]) -> Option<(u
 
 /// Runs a listening session until it ends. Returns whether it ended gracefully and the reason to
 /// report, or no reason when the local side left.
-async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientWs, peer: SocketAddr, mut leave: mpsc::Receiver<()>) -> (bool, Option<String>) {
+async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientWs, host_udp: SocketAddr, mut leave: mpsc::Receiver<()>) -> (bool, Option<String>) {
     let mut udp: Option<UdpSocket> = None;
     let mut key: Option<LessSafeKey> = None;
     let mut reorder = Reorder { next: None, held: BTreeMap::new() };
@@ -784,6 +918,8 @@ async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientW
     let mut hello_attempts = 0u32;
     let mut hello_retry = tokio::time::interval(Duration::from_millis(250));
     hello_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The delay the listener's screen shows, once a second while audio plays.
+    let mut latency_tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         tokio::select! {
@@ -802,7 +938,7 @@ async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientW
                                 UdpSocket::from_std(raw.into()).ok()
                             });
                             if let Some(socket) = bound {
-                                let _ = socket.send_to(conn_id.as_bytes(), (peer.ip(), service.port() + 1)).await;
+                                let _ = socket.send_to(conn_id.as_bytes(), host_udp).await;
                                 udp = Some(socket);
                                 hello_id = Some(conn_id.to_string());
                                 heard_audio = false;
@@ -815,9 +951,16 @@ async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientW
                             stream = None;
                             let channels = msg["channels"].as_u64().unwrap_or(2).clamp(1, 2) as usize;
                             let sample_rate = msg["sampleRate"].as_u64().unwrap_or(48_000) as u32;
-                            match OpusDecoder::new(sample_rate, channels) {
-                                Ok(decoder) => stream = Some((decoder, Player::start(manager.features.audio.output(service).clone(), sample_rate, channels as u16), channels)),
-                                Err(e) => manager.emit_event(&service.event("error"), json!({ "message": format!("Failed to initialize the Opus decoder: {e}") })).await,
+                            let started = OpusDecoder::new(sample_rate, channels)
+                                .map_err(|e| format!("Failed to initialize the Opus decoder: {e}"))
+                                .and_then(|decoder| {
+                                    let player = Player::start(manager.platform().audio.clone(), manager.features.audio.output(service).clone(), sample_rate, channels as u16)
+                                        .map_err(|reason| format!("Playback could not start: {reason}"))?;
+                                    Ok((decoder, player, channels))
+                                });
+                            match started {
+                                Ok(playing) => stream = Some(playing),
+                                Err(message) => manager.emit_event(&service.event("error"), json!({ "message": message })).await,
                             }
                         }
                         // Only a sink host mutes; the microphone service has no such message.
@@ -864,9 +1007,14 @@ async fn run_listener(manager: &DeviceManager, service: Service, mut ws: ClientW
                 // About ten seconds of retries; a host with nothing to play stays quiet and is not an error.
                 if !heard_audio && hello_attempts < 40
                     && let (Some(socket), Some(id)) = (&udp, &hello_id) {
-                        let _ = socket.send_to(id.as_bytes(), (peer.ip(), service.port() + 1)).await;
+                        let _ = socket.send_to(id.as_bytes(), host_udp).await;
                         hello_attempts += 1;
                     }
+            },
+            _ = latency_tick.tick(), if service == Service::Sink && heard_audio => {
+                if let Some((_, player, _)) = &stream {
+                    manager.emit_event(&service.event("latency"), json!({ "latencyMs": player.latency_ms() })).await;
+                }
             },
             _ = leave.recv() => {
                 let _ = ws.close(None).await;
@@ -883,7 +1031,7 @@ mod tests {
     #[test]
     fn opus_frames_fit_in_a_packet_at_the_chosen_bitrate() {
         let format = Format { sample_rate: 48_000, channels: 2, bits_per_sample: 32, is_float: true };
-        let encoder = new_encoder(format).expect("encoder starts for 48 kHz stereo");
+        let encoder = new_encoder(format, OPUS_BITRATE).expect("encoder starts for 48 kHz stereo");
         let frame_samples = 48_000 / 1000 * OPUS_FRAME_MS * 2;
         // A tone, so the encoder has something to spend bits on.
         let frame: Vec<i16> = (0..frame_samples).map(|i| (((i / 2) as f32 * 0.05).sin() * 12_000.0) as i16).collect();
@@ -911,7 +1059,7 @@ mod tests {
     #[test]
     fn the_decoder_conceals_a_lost_frame_with_audio_of_the_same_length() {
         let format = Format { sample_rate: 48_000, channels: 2, bits_per_sample: 16, is_float: false };
-        let encoder = new_encoder(format).expect("encoder starts");
+        let encoder = new_encoder(format, OPUS_BITRATE).expect("encoder starts");
         let mut decoder = OpusDecoder::new(48_000, 2).expect("decoder starts");
         let per_frame = 48_000 / 1000 * OPUS_FRAME_MS;
         let frame = vec![1000i16; per_frame * 2];
@@ -927,7 +1075,7 @@ mod tests {
     #[test]
     fn a_tone_survives_the_low_delay_encoder_with_high_fidelity() {
         let format = Format { sample_rate: 48_000, channels: 2, bits_per_sample: 16, is_float: false };
-        let encoder = new_encoder(format).expect("encoder starts");
+        let encoder = new_encoder(format, OPUS_BITRATE).expect("encoder starts");
         let mut decoder = OpusDecoder::new(48_000, 2).expect("decoder starts");
         let per_frame = 48_000 / 1000 * OPUS_FRAME_MS;
         let tone = |n: usize| ((n as f32 * 2.0 * std::f32::consts::PI * 1000.0 / 48_000.0).sin() * 12_000.0) as i16;

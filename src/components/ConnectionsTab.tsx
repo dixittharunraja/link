@@ -17,6 +17,7 @@ import { unsetPermission } from '../utils/permissionPresets';
 
 // Full-screen overlay (it shares code with the touchpad overlay), loaded the first time it is opened.
 const RemoteKeyboardOverlay = lazy(() => import('./RemoteKeyboardOverlay'));
+
 // The device panel (with its photo strip and locate dialog) and the permissions dialog open on a tap, so they
 // are kept out of the startup bundle and fetched once the app is idle.
 const loadControlPanel = () => import('./DeviceControlPanel');
@@ -189,6 +190,7 @@ const ConnectionsTab: React.FC<ConnectionsTabProps> = ({
         peers={peerList}
         discoveredPeers={discoveredPeers}
         onOpen={setPanelDeviceId}
+        onRename={(deviceId, name) => onRenameTrustedDevice?.(deviceId, name)}
         onPermissions={setPermissionsDeviceId}
         onRemove={(deviceId, name) => setConfirmAction({ type: 'remove-device', deviceId, name })}
       />
@@ -263,7 +265,6 @@ const ConnectionsTab: React.FC<ConnectionsTabProps> = ({
             onMprisPrev={() => sendMedia('Previous')}
             onMprisPlay={() => sendMedia('PlayPause')}
             onMprisNext={() => sendMedia('Next')}
-            onRenameTrustedDevice={onRenameTrustedDevice}
           />
         )}
 

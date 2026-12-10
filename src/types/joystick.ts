@@ -90,6 +90,28 @@ export const HAPTICS_STORAGE_KEY = 'link-joystick-haptics';
 export const LAYOUT_STORAGE_KEY = 'link-joystick-layout';
 export const CUSTOM_PRESETS_STORAGE_KEY = 'link-joystick-custom-presets';
 export const BUILTIN_MODES_STORAGE_KEY = 'link-joystick-builtin-modes';
+export const TURBO_STORAGE_KEY = 'link-joystick-turbo';
+
+/** Turbo: held buttons the PC presses and releases on its own. Global, like haptics. */
+export type TurboSpeed = 'slow' | 'normal' | 'fast';
+export interface TurboSettings {
+  /** Button bits (BTN in components/joystick/geometry.ts) set to turbo. */
+  buttons: number;
+  speed: TurboSpeed;
+}
+export const TURBO_RATES: Record<TurboSpeed, number> = { slow: 5, normal: 10, fast: 15 };
+export const DEFAULT_TURBO: TurboSettings = { buttons: 0, speed: 'normal' };
+
+export function loadJoystickTurboFromStorage(): TurboSettings {
+  try {
+    const saved = JSON.parse(localStorage.getItem(TURBO_STORAGE_KEY) || 'null') as Partial<TurboSettings> | null;
+    const buttons = typeof saved?.buttons === 'number' ? saved.buttons : 0;
+    const speed = saved?.speed && saved.speed in TURBO_RATES ? saved.speed : 'normal';
+    return { buttons, speed };
+  } catch {
+    return DEFAULT_TURBO;
+  }
+}
 
 export const genPresetId = () => `preset-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 

@@ -25,7 +25,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// The code a name stands for (as the phone sends it); an unknown name is Other. Used by mobile.rs.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg(any(mobile, test))]
     pub fn from_name(name: &str) -> Self {
         [
             ErrorCode::Cancelled, ErrorCode::Version, ErrorCode::Unsupported, ErrorCode::PermissionDenied,
@@ -56,8 +56,6 @@ pub struct LinkError {
     pub message: String,
 }
 
-// The constructors serve the desktop core; the Android build (no core) only passes errors through.
-#[cfg_attr(target_os = "android", allow(dead_code))]
 impl LinkError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }
@@ -132,8 +130,7 @@ impl Serialize for LinkError {
     }
 }
 
-/// What every UI command returns (the desktop commands; Android goes through mobile.rs).
-#[cfg(not(target_os = "android"))]
+/// What every UI command returns.
 pub type CmdResult<T> = Result<T, LinkError>;
 
 #[cfg(test)]

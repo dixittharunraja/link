@@ -44,7 +44,7 @@ export function connectionReducer(state: ConnectionState, action: ConnectionActi
 }
 
 /** Why the host refused a hello, from its error code. */
-export function helloErrorText(error: string | null): string {
+function helloErrorText(error: string | null): string {
   switch (error) {
     case 'slots_full': return t('joystick.err.slotsFull');
     case 'driver_missing': return t('joystick.err.driverMissing');
@@ -56,7 +56,7 @@ export function helloErrorText(error: string | null): string {
 }
 
 /** Why a running session ended, from the reason JoystickOverlay reports. */
-export function disconnectText(reason: string): string {
+function disconnectText(reason: string): string {
   switch (reason) {
     case 'kicked': return t('tools.removedByHost');
     case 'blocked': return t('tools.rejectedByHost');

@@ -1,8 +1,8 @@
-use serde_json::{Value, json};
-use tauri::ipc::Channel;
+use serde_json::Value;
 use tauri::plugin::{Builder as PluginBuilder, PluginHandle, TauriPlugin};
-use tauri::{Builder, Manager, State, Wry};
+use tauri::{Builder, Manager, Wry};
 
+use crate::commands::AppState;
 use crate::error::{ErrorCode, LinkError};
 
 const ANDROID_PACKAGE: &str = "in.rodix.link";
@@ -18,10 +18,12 @@ fn init() -> TauriPlugin<Wry> {
         .build()
 }
 
-// A rejection from Java keeps its code (LinkErrorCode.java), so the UI can tell failures apart as on the desktop.
-async fn run(link: &LinkHandle, command: &str, payload: Value) -> Result<Value, LinkError> {
-    link.0
-        .run_mobile_plugin_async(command, payload)
+/// A call to the plugin's method (commands/phone.rs). A rejection keeps its code (LinkErrorCode), so the UI can tell
+/// failures apart as on the desktop.
+pub(crate) async fn call_plugin(app: &tauri::AppHandle, method: &str, args: Value) -> Result<Value, LinkError> {
+    app.state::<LinkHandle>()
+        .0
+        .run_mobile_plugin_async(method, args)
         .await
         .map_err(|e| match e {
             tauri::plugin::mobile::PluginInvokeError::InvokeRejected(r) => {
@@ -31,37 +33,32 @@ async fn run(link: &LinkHandle, command: &str, payload: Value) -> Result<Value, 
         })
 }
 
-// Single entry point for every renderer -> native call. LinkPlugin.java passes it to LinkCore, whose handlers are plain
-// @LinkMethods looked up by name behind one Tauri command, so adding one needs no Rust change.
-// checkPermissions/requestPermissions are the exception: they are Tauri's own built-in commands.
-#[tauri::command]
-async fn link_call(link: State<'_, LinkHandle>, method: String, args: Value) -> Result<Value, LinkError> {
-    match method.as_str() {
-        "checkPermissions" | "requestPermissions" => run(&link, &method, args).await,
-        _ => run(&link, "call", json!({ "method": method, "args": args })).await,
+/// The page as the core's host while the activity is open: core events reach it as Tauri events.
+struct PageSink(tauri::AppHandle);
+
+impl crate::core::events::EventSink for PageSink {
+    fn emit(&self, event: &str, payload: Value) {
+        use tauri::Emitter;
+        let _ = self.0.emit(event, payload);
     }
 }
 
-#[tauri::command]
-async fn link_register_listener(
-    link: State<'_, LinkHandle>,
-    event: String,
-    handler: Channel<Value>,
-) -> Result<(), LinkError> {
-    run(&link, "registerListener", json!({ "event": event, "handler": handler })).await?;
-    Ok(())
-}
-
-#[tauri::command]
-async fn link_remove_listener(link: State<'_, LinkHandle>, event: String, channel_id: u32) -> Result<(), LinkError> {
-    run(&link, "removeListener", json!({ "event": event, "channelId": channel_id })).await?;
-    Ok(())
-}
-
 pub fn attach(builder: Builder<Wry>) -> Builder<Wry> {
-    builder.plugin(init()).invoke_handler(tauri::generate_handler![
-        link_call,
-        link_register_listener,
-        link_remove_listener,
-    ])
+    builder
+        .setup(|app| {
+            crate::core::events::set_sink(Some(std::sync::Arc::new(PageSink(app.handle().clone()))));
+            // The core was started by LinkRustCore before Tauri; without one the shared commands answer with an
+            // error (state not managed) and the page still opens.
+            match AppState::from_core(crate::core::runtime::get()) {
+                Ok(state) => {
+                    app.manage(state);
+                }
+                Err(e) => log::error!("{}", e.message),
+            }
+            Ok(())
+        })
+        .plugin(init())
+        .plugin(tauri_plugin_dialog::init())
+        // The page's calls: the core's commands, and the phone's settings (commands/phone.rs), as on a desktop.
+        .invoke_handler(crate::commands::link_commands![])
 }

@@ -6,7 +6,14 @@
 use std::path::Path;
 
 use super::helpers::TempDir;
-use crate::core::fs_server::check_path;
+use crate::core::fs_server::Scope;
+use crate::core::platform::Storage;
+
+// The PC's scope: its drives, and Link's own data folder refused.
+fn check_path(path: &str, write: bool) -> Result<std::path::PathBuf, crate::error::LinkError> {
+    let storage = std::sync::Arc::new(crate::core::platform::windows::WindowsStorage);
+    Scope::new(storage.roots(), vec![crate::core::identity::get_config_dir()], storage).check(path, write)
+}
 
 fn appdata() -> String {
     std::env::var("APPDATA").expect("APPDATA is set on Windows")

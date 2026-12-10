@@ -45,6 +45,7 @@ const ROWS: Record<string, [Parser, Row]> = {
     invalid: [{ id: 'x', label: 'L' }, { id: 'x', label: 'L', type: 'mac' }],
   }],
   pairingProof: [P.parsePairingProof, { valid: { fingerprint: 'f', token: 't' }, expected: { token: 't' }, invalid: [{ token: 't' }] }],
+  nativeScan: [P.parseNativeScan, { valid: { text: 'linkpair:x' }, expected: { kind: 'scanned', text: 'linkpair:x' }, invalid: [{}, null] }],
   enabled: [P.parseEnabled, { valid: { enabled: 1 }, expected: { enabled: true }, invalid: [{}, { enabled: 'yes' }] }],
   granted: [P.parseGranted, { valid: { granted: false }, expected: { granted: false }, invalid: [{ granted: null }] }],
   batteryOptimization: [P.parseBatteryOptimization, { valid: { isIgnoring: 'true' }, expected: { isIgnoring: true }, invalid: [{ isIgnoring: 2 }] }],
@@ -61,8 +62,8 @@ const ROWS: Record<string, [Parser, Row]> = {
     invalid: [{ port: 7000 }, { started: true, port: '7000' }],
   }],
   driverStatus: [P.parseDriverStatus, {
-    valid: { status: 'missing', error: 'shizuku_not_running' },
-    expected: { status: 'missing', error: 'shizuku_not_running' },
+    valid: { status: 'missing', error: 'driver_not_found' },
+    expected: { status: 'missing', error: 'driver_not_found' },
     invalid: [{ status: 'broken' }, { error: null }],
   }],
   joystickStatus: [P.parseJoystickStatus, {
@@ -89,11 +90,6 @@ const ROWS: Record<string, [Parser, Row]> = {
     invalid: [{ hosting: 'yes' }, { listeners: 'x' }],
   }],
   remoteMicStatus: [P.parseRemoteMicStatus, { valid: { hosting: false, streaming: true, listeners: [] }, expected: { streaming: true }, invalid: [{ streaming: 'x' }] }],
-  audioSinkStats: [P.parseAudioSinkStats, {
-    valid: { latencyMs: 1, bufferMs: 2, underruns: 0, dropped: 0, clockSynced: true },
-    expected: { bufferMs: 2 },
-    invalid: [{ latencyMs: 1, bufferMs: 2, underruns: 0, dropped: 0 }],
-  }],
   portalFile: [P.parsePortalFile, { valid: { localPath: '/a', relPath: 'a' }, expected: { relPath: 'a' }, invalid: [{ localPath: '/a' }] }],
   portalPeerFile: [P.parsePortalPeerFile, { valid: { id: '1', name: 'a', size: 3 }, expected: { size: 3 }, invalid: [{ id: '1', name: 'a', size: '3' }] }],
   portalStatus: [P.parsePortalStatus, {
@@ -295,6 +291,8 @@ describe('payloads with their own rules', () => {
   it('reads single-field events', () => {
     expect(P.strField('deviceId')({ deviceId: 'd' })).toBe('d');
     expect(() => P.strField('deviceId')({})).toThrow(InvalidPayload);
+    expect(P.numField('latencyMs')({ latencyMs: 42 })).toBe(42);
+    expect(() => P.numField('latencyMs')({ latencyMs: '42' })).toThrow(InvalidPayload);
     expect(P.optStrField('reason')(null)).toBeUndefined();
     expect(P.optStrField('reason')({ reason: 'r' })).toBe('r');
     expect(() => P.optStrField('reason')({ reason: 1 })).toThrow(InvalidPayload);

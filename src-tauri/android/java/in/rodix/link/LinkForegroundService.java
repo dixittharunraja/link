@@ -5,8 +5,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
-// Runs Link without a screen: it starts LinkCore (the connections, discovery, file server and system
-// hooks) and keeps the process alive, so Link works after a reboot (LinkBootReceiver), after Android
+// Runs Link without a screen: it starts the Rust core (the connections, discovery, file server) and
+// LinkProcess, and keeps the process alive, so Link works after a reboot (LinkBootReceiver), after Android
 // recreates a killed service (START_STICKY), and with the app swiped away from Recents. Without a
 // foreground service, Android (and more aggressively, OEM battery managers) kills a backgrounded
 // process with no visible Activity, dropping every socket.
@@ -108,14 +108,14 @@ public class LinkForegroundService extends android.app.Service {
         int wanted = wantedTypes();
         if (wanted == appliedTypes) return true;
         try {
-            startForeground(LinkCore.NOTIFICATION_ID, activeNotification(), wanted);
+            startForeground(LinkActiveNotification.ID, activeNotification(), wanted);
             appliedTypes = wanted;
             return true;
         } catch (Exception e) {
             Log.w(TAG, "Foreground types 0x" + Integer.toHexString(wanted) + " refused: " + e);
             if (appliedTypes != BASE_TYPE) {
                 try {
-                    startForeground(LinkCore.NOTIFICATION_ID, activeNotification(), BASE_TYPE);
+                    startForeground(LinkActiveNotification.ID, activeNotification(), BASE_TYPE);
                     appliedTypes = BASE_TYPE;
                 } catch (Exception again) {
                     Log.e(TAG, "Could not run as a connected-device service", again);
@@ -125,7 +125,7 @@ public class LinkForegroundService extends android.app.Service {
         }
     }
 
-    /** Whether the service is running (LinkCore starts it only if not). */
+    /** Whether the service is running (LinkProcess starts it only if not). */
     static boolean isRunning() {
         return sInstance != null;
     }
@@ -162,9 +162,9 @@ public class LinkForegroundService extends android.app.Service {
     public void onCreate() {
         super.onCreate();
         try {
-            // Uses LinkCore's NOTIFICATION_ID so this replaces the core's "Link is active"
+            // The same ID as LinkActiveNotification, so this replaces its "Link is active"
             // notification rather than adding a second one.
-            startForeground(LinkCore.NOTIFICATION_ID, activeNotification(), BASE_TYPE);
+            startForeground(LinkActiveNotification.ID, activeNotification(), BASE_TYPE);
             appliedTypes = BASE_TYPE;
         } catch (Exception e) {
             // connectedDevice also needs e.g. CHANGE_WIFI_STATE; a mismatch must not crash the app,
@@ -177,12 +177,12 @@ public class LinkForegroundService extends android.app.Service {
         // A capture that began while the service was being created.
         applyTypes();
         applyWifiLock();
-        // Started by the boot receiver or recreated by Android: nothing else has started the core yet.
-        try {
-            LinkCore.ensureStarted(this);
-        } catch (Exception e) {
-            Log.e(TAG, "Could not start Link's core", e);
-        }
+        // The Rust core, one per process (LinkRustCore): a second call finds it running.
+        LinkRustCore.start(this);
+        // The Rust core owns the phone's network (the ports, discovery, connections).
+        LinkRustCore.startServices(this);
+        // Started by the boot receiver or recreated by Android: the notification and share shortcuts start here.
+        LinkProcess.ensureStarted(this);
     }
 
     @Override

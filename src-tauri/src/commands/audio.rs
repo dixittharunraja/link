@@ -1,6 +1,5 @@
 // Audio Relay and Remote Mic: hosting, listening and their output devices.
 
-#[allow(unused_imports)]
 use super::*;
 
 #[tauri::command]
@@ -29,13 +28,13 @@ pub async fn set_audio_sink_muted(muted: bool, state: State<'_, AppState>) -> Cm
 
 #[tauri::command]
 pub async fn kick_audio_sink_listener(conn_id: String, state: State<'_, AppState>) -> CmdResult<()> {
-    state.device_manager.kick_audio_sink_listener(&conn_id).await;
+    state.device_manager.kick_audio_listener(Service::Sink, &conn_id).await;
     Ok(())
 }
 
 #[tauri::command]
 pub async fn block_audio_sink_listener(conn_id: String, state: State<'_, AppState>) -> CmdResult<()> {
-    state.device_manager.block_audio_sink_listener(&conn_id).await;
+    state.device_manager.block_audio_listener(Service::Sink, &conn_id).await;
     Ok(())
 }
 
@@ -65,9 +64,9 @@ pub async fn join_audio_sink_guest(host: String, state: State<'_, AppState>) -> 
 }
 
 #[tauri::command]
-pub async fn join_audio_sink_paired(host: String, token: String, host_name: Option<String>, state: State<'_, AppState>) -> CmdResult<()> {
-    let label = host_name.unwrap_or_else(|| host.clone());
-    state.device_manager.join_audio_session(Service::Sink, &host, Some(token), label).await
+pub async fn join_audio_sink_paired(device_id: String, token: String, host_name: Option<String>, state: State<'_, AppState>) -> CmdResult<()> {
+    let label = host_name.unwrap_or_else(|| device_id.clone());
+    state.device_manager.join_audio_session_paired(Service::Sink, &device_id, token, label).await
 }
 
 #[tauri::command]
@@ -77,13 +76,55 @@ pub async fn leave_audio_sink(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+pub async fn start_remote_mic(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
+    Ok(match state.device_manager.start_remote_mic().await {
+        Ok(started) => started,
+        Err(error) => serde_json::json!({ "started": false, "error": error }),
+    })
+}
+
+#[tauri::command]
+pub async fn end_remote_mic(state: State<'_, AppState>) -> CmdResult<()> {
+    state.device_manager.stop_remote_mic().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_remote_mic_muted(muted: bool, state: State<'_, AppState>) -> CmdResult<()> {
+    state.device_manager.set_remote_mic_muted(muted);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn kick_remote_mic_listener(conn_id: String, state: State<'_, AppState>) -> CmdResult<()> {
+    state.device_manager.kick_audio_listener(Service::Mic, &conn_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn block_remote_mic_listener(conn_id: String, state: State<'_, AppState>) -> CmdResult<()> {
+    state.device_manager.block_audio_listener(Service::Mic, &conn_id).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_remote_mic_listeners(state: State<'_, AppState>) -> CmdResult<Vec<serde_json::Value>> {
+    Ok(state.device_manager.remote_mic_listeners())
+}
+
+guest_decision!(accept_remote_mic_guest, crate::core::guest::Decision::Accept);
+guest_decision!(reject_remote_mic_guest, crate::core::guest::Decision::Reject);
+guest_decision!(block_remote_mic_guest, crate::core::guest::Decision::Block);
+
+#[tauri::command]
 pub async fn join_remote_mic_guest(host: String, state: State<'_, AppState>) -> CmdResult<()> {
     state.device_manager.join_audio_session(Service::Mic, &host, None, host.clone()).await
 }
 
 #[tauri::command]
-pub async fn join_remote_mic_paired(host: String, token: String, state: State<'_, AppState>) -> CmdResult<()> {
-    state.device_manager.join_audio_session(Service::Mic, &host, Some(token), host.clone()).await
+pub async fn join_remote_mic_paired(device_id: String, token: String, host_name: Option<String>, state: State<'_, AppState>) -> CmdResult<()> {
+    let label = host_name.unwrap_or_else(|| device_id.clone());
+    state.device_manager.join_audio_session_paired(Service::Mic, &device_id, token, label).await
 }
 
 #[tauri::command]
@@ -139,6 +180,24 @@ pub async fn query_audio_sink_sessions(state: State<'_, AppState>) -> CmdResult<
 #[tauri::command]
 pub async fn query_remote_mic_sessions(state: State<'_, AppState>) -> CmdResult<()> {
     query_paired_peers(&state.device_manager, "link.remotemic.query").await;
+    Ok(())
+}
+
+/// This PC's outputs a copy of its sound can play on, with each one's delay and volume.
+#[tauri::command]
+pub async fn get_local_outputs(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
+    Ok(state.device_manager.local_outputs().await)
+}
+
+#[tauri::command]
+pub async fn set_local_output(device_id: String, on: bool, delay_ms: u32, volume: f32, state: State<'_, AppState>) -> CmdResult<()> {
+    let prefs = crate::core::audio_sink::LocalOutputPrefs::clamped(delay_ms, volume);
+    state.device_manager.set_local_output(&device_id, on, prefs).await
+}
+
+#[tauri::command]
+pub async fn stop_local_outputs(state: State<'_, AppState>) -> CmdResult<()> {
+    state.device_manager.stop_local_outputs().await;
     Ok(())
 }
 

@@ -146,7 +146,7 @@ public class LinkAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT);
             if (focused == null) return;
             try {
-                // Fresh, not cached: see LinkRemoteInput.injectText.
+                // Fresh, not cached: see RemoteTyping.insertText.
                 focused.refresh();
                 if (focused.isShowingHintText()) return;
                 CharSequence existingText = focused.getText();

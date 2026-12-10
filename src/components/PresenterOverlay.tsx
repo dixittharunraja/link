@@ -21,7 +21,7 @@ const HORIZONTAL_TOUCH_SCALE = 3.0; // visual X
 const VERTICAL_TOUCH_SCALE = 2.6;   // visual Y
 const PHONE_VERTICAL_TOUCH_SCALE = 5.5; // visual Y when the target is a phone
 
-// Special-key codes (special() in core/plugins/input.rs).
+// Special-key codes (key_for_code() in core/input_line.rs).
 const KEY_PREV = 8;
 const KEY_NEXT = 9;
 const KEY_ESCAPE = 14;

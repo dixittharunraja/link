@@ -25,7 +25,6 @@ function report(call: Promise<unknown> | undefined, key: MessageKey): void {
 export function useJoystickHost(enabled: boolean) {
   const linkApi = link;
   const [driverStatus, setDriverStatus] = useState<JoystickDriverStatus>('unknown');
-  const [driverError, setDriverError] = useState<string | null>(null);
   const [checkingDriver, setCheckingDriver] = useState(false);
   const [controllers, setControllers] = useState<JoystickController[]>([]);
   const [pendingGuests, setPendingGuests] = useState<PendingGuest[]>([]);
@@ -34,7 +33,6 @@ export function useJoystickHost(enabled: boolean) {
     try {
       const status = await linkApi.getJoystickStatus();
       setDriverStatus(status?.driverStatus || 'unknown');
-      setDriverError(status?.driverError || null);
       const connected = status?.connectedControllers || [];
       setControllers(connected);
       setPendingGuests((prev) => prev.filter((pg) => !connected.some((c) => c.ip === pg.ip)));
@@ -48,7 +46,6 @@ export function useJoystickHost(enabled: boolean) {
     try {
       const status = await linkApi.checkJoystickDriver();
       setDriverStatus(status?.driverStatus || 'unknown');
-      setDriverError(status?.driverError || null);
     } catch {
       // A failed check leaves the previous driver status shown.
     } finally {
@@ -60,9 +57,8 @@ export function useJoystickHost(enabled: boolean) {
     if (!enabled) return;
     void verifyDriver();
     void refreshStatus();
-    const unsubStatus = linkApi.onJoystickDriverStatus((status, error) => {
+    const unsubStatus = linkApi.onJoystickDriverStatus((status) => {
       setDriverStatus(status);
-      setDriverError(error);
     });
     const unsubRoster = linkApi.onJoystickRosterChanged(() => { void refreshStatus(); });
     const unsubGuest = linkApi.onJoystickGuestPinPending((connId: string, pin: string, ip: string, name: string) => {
@@ -86,7 +82,6 @@ export function useJoystickHost(enabled: boolean) {
 
   return {
     driverStatus,
-    driverError,
     checkingDriver,
     controllers,
     pendingGuests,

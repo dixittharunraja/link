@@ -64,7 +64,7 @@ afterEach(() => {
   Reflect.deleteProperty(window, 'link');
 });
 
-describe('desktop bridge (Tauri commands)', () => {
+describe('on a desktop', () => {
   it('is chosen when not on Android and passes arguments by name', async () => {
     const api = await loadBridge(false);
     expect(api.isMobile).toBeFalsy();
@@ -134,91 +134,27 @@ describe('desktop bridge (Tauri commands)', () => {
   });
 });
 
-describe('Android bridge (plugin calls through link_call)', () => {
-  it('is chosen on Android and routes each method by name', async () => {
+describe('capability report', () => {
+  it('supports reads the features the core reported', async () => {
+    native.state.reply = (cmd) => Promise.resolve(cmd === 'app_features' ? ['deviceApps', 'notAFeature'] : null);
+    const api = await loadBridge(false);
+    expect(api.supports('deviceApps')).toBe(true);
+    expect(api.supports('recentPhotos')).toBe(false);
+  });
+
+  it('a failing report shows no optional feature, and the page still starts', async () => {
+    native.state.reply = (cmd) => (cmd === 'app_features' ? Promise.reject(new Error('no core')) : Promise.resolve(null));
+    const api = await loadBridge(true);
+    expect(api.supports('deviceApps')).toBe(false);
+    expect(api.supports('recentPhotos')).toBe(false);
+  });
+});
+
+describe('on a phone', () => {
+  it('is the same bridge, says it is mobile, and calls the phone commands by name', async () => {
     const api = await loadBridge(true);
     expect(api.isMobile).toBe(true);
-    await api.setVisibility(false);
-    expect(native.invoke).toHaveBeenCalledWith('link_call', { method: 'setVisibility', args: { enabled: false } });
-  });
-
-  it('splits host:port for connectTo', async () => {
-    const api = await loadBridge(true);
-    await api.connectTo('192.168.1.5:4000');
-    expect(native.invoke).toHaveBeenLastCalledWith('link_call', { method: 'connectTo', args: { host: '192.168.1.5', port: 4000 } });
-    await api.connectTo('192.168.1.6');
-    expect(native.invoke).toHaveBeenLastCalledWith('link_call', { method: 'connectTo', args: { host: '192.168.1.6', port: undefined } });
-  });
-
-  it('unwraps plugin replies into the shapes LinkApi declares', async () => {
-    native.state.reply = (_cmd, args) => {
-      switch (args?.method) {
-        case 'getVisibility':
-          return Promise.resolve({ enabled: true });
-        case 'getDiscoveredDevices':
-          return Promise.resolve({});
-        case 'requestPairingByIp':
-          return Promise.resolve({ pin: '1234', deviceId: 'pc', verified: 1 });
-        default:
-          return Promise.resolve(null);
-      }
-    };
-    const api = await loadBridge(true);
-    await expect(api.getVisibility()).resolves.toBe(true);
-    await expect(api.getDiscoveredDevices()).resolves.toEqual([]);
-    await expect(api.requestPairingByIp('10.0.0.2')).resolves.toEqual({ pin: '1234', deviceId: 'pc', verified: true });
-  });
-
-  it('turns a string rejection into an Error carrying the same message', async () => {
-    native.state.reply = (_cmd, args) =>
-      args?.method === 'setPermissions' ? Promise.reject('Could not save permissions') : Promise.resolve(null);
-    const api = await loadBridge(true);
-    const err = await api.setPermissions({}).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(Error);
-    expect((err as Error).message).toBe('Could not save permissions');
-  });
-
-  it('turns a plugin rejection into a LinkError, keeping its code and message', async () => {
-    native.state.reply = () => Promise.reject({ code: 'unsupported', message: 'No app can open this' });
-    const api = await loadBridge(true);
-    await expect(api.getIdentity()).rejects.toMatchObject({ name: 'LinkError', code: 'unsupported', message: 'No app can open this' });
-    native.state.reply = () => Promise.reject(new Error('boom'));
-    await expect(api.getIdentity()).rejects.toMatchObject({ code: 'other', message: 'boom' });
-  });
-
-  it('opens one native channel per event, fans it out, and removes it with the last subscriber', async () => {
-    const api = await loadBridge(true);
-    const a = vi.fn();
-    const b = vi.fn();
-    const offA = api.onDeviceExpired(a);
-    const offB = api.onDeviceExpired(b);
-
-    const registers = native.invoke.mock.calls.filter(([cmd]) => cmd === 'link_register_listener');
-    expect(registers).toHaveLength(1);
-    const { event, handler } = registers[0][1] as { event: string; handler: InstanceType<typeof native.Channel<unknown>> };
-    expect(event).toBe('deviceExpired');
-
-    handler.onmessage({ deviceId: 'phone-9' });
-    expect(a).toHaveBeenCalledWith('phone-9');
-    expect(b).toHaveBeenCalledWith('phone-9');
-
-    offA();
-    expect(native.invoke.mock.calls.some(([cmd]) => cmd === 'link_remove_listener')).toBe(false);
-    handler.onmessage({ deviceId: 'phone-10' });
-    expect(a).toHaveBeenCalledTimes(1);
-    expect(b).toHaveBeenCalledTimes(2);
-
-    offB();
-    expect(native.invoke).toHaveBeenLastCalledWith('link_remove_listener', { event: 'deviceExpired', channelId: handler.id });
-  });
-
-  it('swallows a failed listener registration instead of leaving an unhandled rejection', async () => {
-    native.state.reply = (cmd) => (cmd === 'link_register_listener' ? Promise.reject('no such event') : Promise.resolve(null));
-    const api = await loadBridge(true);
-    const off = api.onDeviceExpired(vi.fn());
-    await flush();
-    off();
-    await flush();
-    expect(native.invoke).toHaveBeenLastCalledWith('link_remove_listener', expect.objectContaining({ event: 'deviceExpired' }));
+    await api.setImmersiveMode(true);
+    expect(native.invoke).toHaveBeenCalledWith('set_immersive_mode', { enabled: true });
   });
 });

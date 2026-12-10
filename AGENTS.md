@@ -1,16 +1,16 @@
 # Link: guide for coding agents and contributors
 
-Link is a cross-device suite (Windows PC and Android phone/TV) built on Tauri 2: a React + TypeScript UI, a Rust core
-on the desktop, and Java/Kotlin for the Android side. This file is read by AI coding tools. People should start with
+Link is a cross-device suite (Windows PC and Android phone/TV) built on Tauri 2: a React + TypeScript UI, one Rust core
+on every platform, and thin Kotlin/Java adapters for Android. This file is read by AI coding tools. People should start with
 `README.md` and `CONTRIBUTING.md`, which this file does not replace.
 
 ## Layout
 
 | Path | What lives there |
 |---|---|
-| `src/` | React UI shared by desktop and phone (`components/`, `hooks/`, `utils/`). `src/bridge/` is the only place that talks to Link's native code (`desktop.ts`: `invoke(...)`; `android.ts`: the Android plugin), and it validates every payload (`payloads.ts`) before the UI sees it. The desktop title bar also uses Tauri's window API directly. |
+| `src/` | React UI shared by desktop and phone (`components/`, `hooks/`, `utils/`). `src/bridge/` is the only place that talks to Link's native code (`native.ts`: Tauri commands and events, the same on every platform), and it validates every payload (`payloads.ts`) before the UI sees it. A feature only some platforms have is in the core's capability report (`app_features`); the UI asks `supports(feature)`. The desktop title bar also uses Tauri's window API directly. |
 | `src-tauri/src/` | Rust core. `core/` holds discovery, pairing, the transport, file server/client, streaming, audio, input, and the plugins. `commands/` holds the commands the UI can call, one file per feature (listed in `desktop.rs`); they return `CmdResult` (`error.rs`). `DeviceManager` (`core/transport.rs`) groups its state as `stores`, `pairing`, `net`, `files` and `features`; app state belongs in one of those, not in a new `static`. |
-| `src-tauri/android/java/in/rodix/link/` | The Android side: foreground service, discovery, file server, accessibility service, etc. It mirrors `core/` and has to agree with it on the wire. Feature code shares the main package (package-private on purpose); self-contained code with no Android or feature dependencies lives in sub-packages with a small public API: `security/` (policy, path and URI checks, tokens), `crypto/` (input channel, guest codes, pairing protocol, key sealing), `audio/`, `net/` (pool merge, sweep schedule) and `util/`. Put new pure logic there, with a JVM unit test. `LinkCore` is the core, one per process, started by `LinkForegroundService` (and at boot by `LinkBootReceiver`), so it runs with no screen; `LinkPlugin` is only the Tauri bridge a screen attaches through, and an event with no screen open is dropped. Running sessions live in `LinkRuntime`, not in new statics. |
+| `src-tauri/android/java/in/rodix/link/` | The Android adapters the Rust core calls through `core/platform` (UniFFI): storage, device features, audio, video, controls, network, key protection; new ones are Kotlin. The protocol lives only in the core. `LinkRustCore` starts the core once per process (from `LinkForegroundService`, `LinkBootReceiver` or the activity), so it runs with no screen. `LinkPlugin` is the screen's side: what needs the activity (permission prompts, settings pages, immersive mode), called from `commands/phone.rs`. `LinkProcess` keeps the foreground service, the active notification and the share shortcuts. |
 | `src-tauri/gen/android/` | Generated Gradle project plus the committed manifest, `build.gradle.kts` and ProGuard rules. |
 | `native/` | C# Windows drive driver and the virtual camera. |
 | `scripts/` | Build, install, signing and release scripts (`node scripts/build.mjs ...`). |
@@ -22,18 +22,18 @@ on the desktop, and Java/Kotlin for the Android side. This file is read by AI co
 ```bash
 npm install
 npm run dev                  # desktop app with hot reload
-npx tsc --noEmit -p .        # TypeScript
+npm run typecheck            # TypeScript 7; the `typescript` 6.0 package stays only for typescript-eslint
 npm run lint                 # ESLint (src only)
 npm run lint:css             # no unused CSS classes; !important count never grows
 npm test                     # Vitest
 cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --lib --manifest-path src-tauri/Cargo.toml   # Windows, needs CMake
-npm run build:android        # when you touched src-tauri/android
+npm run build:android:phone -- --fast   # when you touched src-tauri/android
 npm run knip                 # unused files and exports
 npm run dupes                # copy-pasted code
 ```
 
-Run `tsc`, `lint` and `test` before calling a change done. If a change touches Rust, also run `cargo check`.
+Run `typecheck`, `lint` and `test` before calling a change done. If a change touches Rust, also run `cargo check`.
 A pre-commit hook (husky) runs ESLint on staged files.
 
 ## Rules that are easy to get wrong
@@ -50,7 +50,7 @@ A pre-commit hook (husky) runs ESLint on staged files.
 - **Permissions are enforced on the exposed device**, per paired device, not only in the other device's UI.
 - **Opening URLs is allow-listed.** `open_external` (Rust) and `openExternal` (Android) accept only the local stream
   address and a few fixed links. Add a link there only for a fixed, known URL, never an arbitrary one.
-- **One look, from theme tokens.** Link shares its look with the Screentime app. Colours, surfaces and shapes come
+- **One look, from theme tokens.** Colours, surfaces and shapes come
   from the tokens at the top of `src/index.css` (`--accent-solid`, `--surface-muted`, `--radius-card`, ...), never a
   new hard-coded colour; both themes must keep working. Groups are a small `.section-label` above borderless rounded
   cards; controls are pills. Text on the blue is near-black (`--btn-primary-text`), in both themes.
@@ -59,15 +59,17 @@ A pre-commit hook (husky) runs ESLint on staged files.
 - **Accessible names start with what is on screen** (voice control users say what they see), a clickable row is one
   real button with its other buttons beside it (never a button inside a button), and text meets 4.5:1 contrast.
   Check a changed screen with axe in both themes, not only in jsdom (which cannot measure colours).
-- **Decide by error code, never by message text.** Commands reject with `{code, message}` (`src-tauri/src/error.rs`,
-  `LinkErrorCode.java`); the UI gets a `LinkError` (`src/utils/errors.ts`) and branches on `code`. Add a code there
+- **Decide by error code, never by message text.** Commands reject with `{code, message}` (`src-tauri/src/error.rs`);
+  the UI gets a `LinkError` (`src/utils/errors.ts`) and branches on `code`. Add a code there
   rather than matching a string.
-- **Rust and Java must agree on the wire.** If you change a packet, the pairing code or the pool hash, change both
-  sides and keep the fixed test vectors in `src-tauri/src/core/tests/` passing.
+- **The wire is the core's.** Every platform runs the same Rust core; a change to a packet or the pairing code
+  keeps the fixed test vectors in `src-tauri/src/core/tests/` passing.
 - **Files that need an outside app** (video, audio, documents) are handed to the system. If none can open the file,
   suggest VLC (Play Store on a phone, videolan.org on a PC); do not build a player.
 - **No other products' names** in code, comments, docs or notices. Only vendors and dependencies Link actually
-  ships or uses (listed in `THIRD_PARTY_NOTICES.md`) may be named.
+  ships or uses (listed in `THIRD_PARTY_NOTICES.md`) may be named. One exception: a user-facing label may name a
+  product only to describe compatibility (the joystick's "Xbox" / "PlayStation" button labels), as plain text with no
+  logos or artwork and a "Not affiliated with ..." note beside it.
 - **Never commit** keystores, `keystore.properties`, `.env*`, `.exe`/`.apk` builds, or anything in `docs/`.
 - **Line endings are LF** (`.editorconfig`). Windows editors sometimes write CRLF; Git normalises it, so do not
   "fix" whole files by hand.

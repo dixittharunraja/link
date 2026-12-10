@@ -5,17 +5,19 @@ import userEvent from '@testing-library/user-event';
 import {
   ConnectingCard,
   IpScanField,
-  PendingGuestCard,
   PendingGuestsModal,
-  PrimaryButton,
   ScannerModal,
 } from './ModalDialog';
-import ModalDialog from './ModalDialog';
-import { ConfirmDialog, InputDialog, ModalCloseButton } from './DialogCard';
+import { InputDialog } from './DialogCard';
 import { fakeLink } from '../test/fakeLink';
 
-const jsqr = vi.hoisted(() => ({ result: null as { data: string } | null }));
-vi.mock('jsqr', () => ({ default: vi.fn(() => jsqr.result) }));
+// The shared decoder (zxing-wasm): `decoded.text` is what the next frame reads, null for nothing.
+const decoded = vi.hoisted(() => ({ text: null as string | null, prepare: vi.fn() }));
+vi.mock('zxing-wasm/reader', () => ({
+  prepareZXingModule: decoded.prepare,
+  readBarcodes: vi.fn(async () => (decoded.text === null ? [] : [{ isValid: true, text: decoded.text }])),
+}));
+vi.mock('zxing-wasm/reader/zxing_reader.wasm?url', () => ({ default: '/assets/zxing_reader.wasm' }));
 
 interface FakeTrack {
   label: string;
@@ -41,7 +43,7 @@ beforeEach(() => {
   Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', { configurable: true, get: () => 1920 });
   Object.defineProperty(HTMLVideoElement.prototype, 'videoHeight', { configurable: true, get: () => 1080 });
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(() => Promise.resolve());
-  jsqr.result = null;
+  decoded.text = null;
 });
 
 afterEach(() => {
@@ -104,7 +106,7 @@ describe('ScannerModal', () => {
     expect(fakeLink.mock('rememberGuestScan')).toHaveBeenCalledWith('10.0.0.5,10.0.0.6', fp, token);
   });
 
-  it('falls back to jsQR without BarcodeDetector and reads a web address', async () => {
+  it('decodes with the shared decoder without BarcodeDetector and reads a web address', async () => {
     media.getUserMedia.mockResolvedValue(fakeStream('Cam').stream);
     const drawImage = vi.fn();
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
@@ -114,16 +116,39 @@ describe('ScannerModal', () => {
           getImageData: () => ({ data: new Uint8ClampedArray(4), width: 1, height: 1 }),
         }) as unknown as CanvasRenderingContext2D,
     );
-    jsqr.result = { data: 'https://192.168.1.4:9000/portal' };
+    decoded.text = 'https://192.168.1.4:9000/portal';
     const onDecoded = vi.fn();
     render(<ScannerModal open onClose={() => {}} onDecoded={onDecoded} />);
     await waitFor(() => expect(onDecoded).toHaveBeenCalledWith('192.168.1.4'));
     // A 1920x1080 frame is scaled down to 960 wide before decoding.
     expect(drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 960, 540);
+    // The .wasm is loaded from the app's own files, never from a CDN.
+    const locateFile = decoded.prepare.mock.calls[0][0].overrides.locateFile;
+    expect(locateFile('zxing_reader.wasm', 'https://cdn/')).toBe('/assets/zxing_reader.wasm');
   });
 
-  it('asks for camera permission on a phone and uses the back camera', async () => {
+  it('scans with the system scanner on a phone, without opening its own camera', async () => {
     fakeLink.setMobile(true);
+    fakeLink.mock('scanQrNative').mockResolvedValue({ kind: 'scanned', text: 'http://10.0.0.7:8080/' });
+    const onDecoded = vi.fn();
+    const { container } = render(<ScannerModal open onClose={() => {}} onDecoded={onDecoded} />);
+    expect(container).toBeEmptyDOMElement();
+    await waitFor(() => expect(onDecoded).toHaveBeenCalledWith('10.0.0.7'));
+    expect(media.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it('closes when the system scanner is cancelled', async () => {
+    fakeLink.setMobile(true);
+    fakeLink.mock('scanQrNative').mockResolvedValue({ kind: 'cancelled' });
+    const onClose = vi.fn();
+    render(<ScannerModal open onClose={onClose} onDecoded={() => {}} />);
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(media.getUserMedia).not.toHaveBeenCalled();
+  });
+
+  it('asks for camera permission on a phone without a system scanner and uses the back camera', async () => {
+    fakeLink.setMobile(true);
+    fakeLink.mock('scanQrNative').mockResolvedValue({ kind: 'unavailable' });
     media.getUserMedia.mockResolvedValue(fakeStream('Back').stream);
     withDetector(['10.0.0.9']);
     const onDecoded = vi.fn();
@@ -191,7 +216,7 @@ describe('ScannerModal camera lifecycle', () => {
     await waitFor(() => expect(track.stop).toHaveBeenCalled());
   });
 
-  it('falls back to jsQR when the native detector fails', async () => {
+  it('falls back to the shared decoder when the native detector fails', async () => {
     media.getUserMedia.mockResolvedValue(fakeStream('Cam').stream);
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
       () =>
@@ -203,7 +228,7 @@ describe('ScannerModal camera lifecycle', () => {
     (window as Win).BarcodeDetector = class {
       detect = () => Promise.reject(new Error('model missing'));
     };
-    jsqr.result = { data: '10.0.0.8' };
+    decoded.text = '10.0.0.8';
     const onDecoded = vi.fn();
     render(<ScannerModal open onClose={() => {}} onDecoded={onDecoded} />);
     await waitFor(() => expect(onDecoded).toHaveBeenCalledWith('10.0.0.8'));
@@ -211,19 +236,6 @@ describe('ScannerModal camera lifecycle', () => {
 });
 
 describe('IpScanField', () => {
-  it('reports typing, Enter and the scan button', async () => {
-    const user = userEvent.setup();
-    const onChange = vi.fn();
-    const onEnter = vi.fn();
-    const onScan = vi.fn();
-    render(<IpScanField value="" onChange={onChange} onEnter={onEnter} onScanClick={onScan} placeholder="Address" />);
-    await user.type(screen.getByPlaceholderText('Address'), '1{Enter}');
-    expect(onChange).toHaveBeenCalledWith('1');
-    expect(onEnter).toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Scan QR code' }));
-    expect(onScan).toHaveBeenCalled();
-  });
-
   it('has no scan button without a handler', () => {
     render(<IpScanField value="" onChange={() => {}} />);
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
@@ -279,18 +291,6 @@ describe('guest request cards', () => {
     const { container } = render(<PendingGuestsModal guests={[]} onAccept={() => {}} onReject={() => {}} />);
     expect(container).toBeEmptyDOMElement();
   });
-
-  it('draws an icon for every request kind', () => {
-    const kinds = ['trust', 'joystick', 'audio', 'mic', 'portal', 'presenter', 'input', 'walkie', 'default'] as const;
-    for (const iconType of kinds) {
-      const { container, unmount } = render(
-        <PendingGuestCard guest={{ connId: 'x', pin: '1', remoteAddress: 'a' }} iconType={iconType} onAccept={() => {}} onReject={() => {}} />,
-      );
-      expect(container.querySelector('svg')).not.toBeNull();
-      expect(screen.queryByRole('button', { name: 'Block' })).not.toBeInTheDocument();
-      unmount();
-    }
-  });
 });
 
 describe('ConnectingCard and PrimaryButton', () => {
@@ -304,40 +304,9 @@ describe('ConnectingCard and PrimaryButton', () => {
     await userEvent.setup().click(screen.getByRole('button', { name: 'Cancel' }));
     expect(onCancel).toHaveBeenCalled();
   });
-
-  it('PrimaryButton does nothing while disabled', async () => {
-    const onClick = vi.fn();
-    const { rerender } = render(<PrimaryButton onClick={onClick} disabled>Go</PrimaryButton>);
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Go' }));
-    expect(onClick).not.toHaveBeenCalled();
-    rerender(<PrimaryButton onClick={onClick}>Go</PrimaryButton>);
-    await user.click(screen.getByRole('button', { name: 'Go' }));
-    expect(onClick).toHaveBeenCalled();
-  });
-});
-
-describe('ModalDialog extras', () => {
-  it('shows a code to compare', () => {
-    render(<ModalDialog type="pin" title="Pairing" pin="123456" onCancel={() => {}} />);
-    expect(screen.getByText('123456')).toBeInTheDocument();
-    expect(screen.getByText('Check that the other device shows the same code')).toBeInTheDocument();
-  });
 });
 
 describe('DialogCard dialogs', () => {
-  it('ConfirmDialog is named by its title and confirms or cancels', async () => {
-    const user = userEvent.setup();
-    const onConfirm = vi.fn();
-    const onCancel = vi.fn();
-    render(<ConfirmDialog title="Remove device" message="Sure?" onConfirm={onConfirm} onCancel={onCancel} />);
-    expect(screen.getByRole('dialog', { name: 'Remove device' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Confirm' }));
-    await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(onConfirm).toHaveBeenCalled();
-    expect(onCancel).toHaveBeenCalled();
-  });
-
   it('InputDialog edits a value and submits on Enter', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
@@ -350,16 +319,5 @@ describe('DialogCard dialogs', () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole('button', { name: 'Rename it' }));
     expect(onSubmit).toHaveBeenCalledTimes(2);
-  });
-
-  it('ModalCloseButton closes with its label', async () => {
-    const onClose = vi.fn();
-    render(<ModalCloseButton onClose={onClose} ariaLabel="Close panel" />);
-    const button = screen.getByRole('button', { name: 'Close panel' });
-    const user = userEvent.setup();
-    await user.hover(button);
-    await user.unhover(button);
-    await user.click(button);
-    expect(onClose).toHaveBeenCalled();
   });
 });

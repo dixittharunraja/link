@@ -1,12 +1,7 @@
 pub mod clipboard;
+#[cfg(desktop)]
 pub mod gamepad;
-pub mod input;
 pub mod location;
 pub mod loopback;
-pub mod media;
-pub mod power;
-pub mod ring;
+#[cfg(desktop)]
 pub mod runcommand;
-pub mod screensaver;
-pub mod vcam;
-pub mod volume;

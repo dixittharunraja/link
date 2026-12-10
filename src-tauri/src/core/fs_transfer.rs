@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::stream::{self, StreamExt};
 use serde_json::{json, Value};
-use tauri::Emitter;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use crate::core::platform::{self, Platform, Shell};
 use crate::core::transport::DeviceManager;
 
 // Download, upload and open-from-peer for the file explorer, built on the FsClient request
@@ -37,7 +37,6 @@ struct Progress {
     total: u64,
     transferred: u64,
     last_emit: Instant,
-    app: Option<tauri::AppHandle>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -56,16 +55,20 @@ impl Progress {
             return;
         }
         self.last_emit = Instant::now();
-        if let Some(app) = &self.app {
-            let _ = app.emit(
-                "fs-transfer-progress",
-                json!({
-                    "transferId": self.id, "direction": self.direction, "deviceId": self.device_id,
-                    "path": self.path, "transferred": self.transferred, "total": self.total,
-                }),
-            );
-        }
+        crate::core::events::emit(
+            "fs-transfer-progress",
+            json!({
+                "transferId": self.id, "direction": self.direction, "deviceId": self.device_id,
+                "path": self.path, "transferred": self.transferred, "total": self.total,
+            }),
+        );
     }
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Download,
+    Upload,
 }
 
 /// One file of a folder transfer. Boxed: the files run as a stream of futures, and naming the
@@ -124,6 +127,65 @@ fn walk_local(dir: &Path, remote: &str, out: &mut Vec<Item>) -> Result<(), LinkE
     Ok(())
 }
 
+/// Where a peer's file named `name` goes inside `dir`: only a plain single name, never a folder step, a
+/// root or "..", so a hostile listing cannot write outside the folder the user chose.
+pub fn local_child(dir: &Path, name: &str) -> Option<PathBuf> {
+    let plain = !name.contains(['/', '\\', ':']) && matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]);
+    plain.then(|| dir.join(name))
+}
+
+/// A new file in `dir` for a download named `name` (its last part only): " (1)" and on when one is there.
+#[cfg(any(mobile, test))]
+pub fn save_path(dir: &Path, name: &str) -> PathBuf {
+    let name = safe_file_name(name.replace('\\', "/").rsplit('/').next().unwrap_or_default());
+    crate::core::portal::unique_path(dir.join(name))
+}
+
+/// What is about to be sent: its name on the other device, its size, whether it is a folder.
+pub struct SourceInfo {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// Names and sizes a source: a path from the disk, a provider document from its provider. A document whose
+/// provider gives no size is measured through its descriptor.
+pub async fn source_info(platform: &Platform, source: &str) -> Result<SourceInfo, LinkError> {
+    if !platform::is_document(source) {
+        let meta = tokio::fs::metadata(source).await.map_err(LinkError::other)?;
+        let name = Path::new(source).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        return Ok(SourceInfo { name, size: if meta.is_dir() { 0 } else { meta.len() }, is_dir: meta.is_dir() });
+    }
+    let storage = platform.storage.clone();
+    let uri = source.to_string();
+    let doc = platform::blocking(move || storage.describe(uri)).await.flatten().ok_or("That file could not be read")?;
+    let size = match doc.size {
+        Some(size) => size,
+        None => platform::open_source(platform, source).await?.metadata().await.map_err(LinkError::other)?.len(),
+    };
+    Ok(SourceInfo { name: safe_file_name(&doc.name), size, is_dir: false })
+}
+
+/// Tells the platform's media index about each file saved under `path` (a file or a folder), so a gallery
+/// shows them without a rescan.
+pub async fn announce_saved(platform: &Platform, path: &Path) {
+    fn files(path: &Path, out: &mut Vec<String>) {
+        match std::fs::read_dir(path) {
+            Ok(entries) => entries.flatten().for_each(|e| files(&e.path(), out)),
+            Err(_) if path.is_file() => out.push(path.display().to_string()),
+            Err(_) => {}
+        }
+    }
+    let storage = platform.storage.clone();
+    let root = path.to_path_buf();
+    platform::blocking(move || {
+        let mut saved = Vec::new();
+        files(&root, &mut saved);
+        saved.into_iter().for_each(|p| storage.media_saved(p));
+    })
+    .await;
+}
+
 impl DeviceManager {
     /// Reads `length` bytes at `offset` from a file on the peer.
     pub async fn fs_read(&self, device_id: &str, path: &str, offset: u64, length: u64) -> Result<Vec<u8>, LinkError> {
@@ -171,7 +233,6 @@ impl DeviceManager {
             total,
             transferred: 0,
             last_emit: Instant::now() - PROGRESS_INTERVAL,
-            app: self.app_handle().await,
             cancelled,
         })
     }
@@ -189,16 +250,37 @@ impl DeviceManager {
     async fn walk_remote(&self, device_id: &str, remote: &str, local: &Path, out: &mut Vec<Item>) -> Result<(), LinkError> {
         for child in entries(self.fs_request(device_id, "readdir", json!({ "path": remote })).await?) {
             let name = child["name"].as_str().unwrap_or("").to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let (child_remote, child_local) = (join_remote(remote, &name), local.join(&name));
+            let Some(child_local) = local_child(local, &name) else { continue };
+            let child_remote = join_remote(remote, &name);
             if child["isDirectory"].as_bool().unwrap_or(false) {
                 out.push(Item { remote: child_remote.clone(), local: child_local.clone(), is_dir: true, size: 0 });
                 Box::pin(self.walk_remote(device_id, &child_remote, &child_local, out)).await?;
             } else {
                 out.push(Item { remote: child_remote, local: child_local, is_dir: false, size: child["size"].as_u64().unwrap_or(0) });
             }
+        }
+        Ok(())
+    }
+
+    /// Moves every file (not folder) of a folder transfer, FILE_CONCURRENCY at a time, stopping at the first
+    /// failure or a cancel.
+    async fn each_file(&self, device_id: &str, items: &[Item], progress: &SharedProgress, direction: Direction) -> Result<(), LinkError> {
+        let jobs: Vec<Job<'_>> = items
+            .iter()
+            .filter(|i| !i.is_dir)
+            .map(|item| -> Job<'_> {
+                Box::pin(async move {
+                    check(progress)?;
+                    match direction {
+                        Direction::Download => self.download_file(device_id, &item.remote, &item.local, item.size, progress).await,
+                        Direction::Upload => self.upload_file(device_id, &item.local, &item.remote, item.size, progress).await,
+                    }
+                })
+            })
+            .collect();
+        let mut files = stream::iter(jobs).buffer_unordered(FILE_CONCURRENCY);
+        while let Some(outcome) = files.next().await {
+            outcome?;
         }
         Ok(())
     }
@@ -228,7 +310,9 @@ impl DeviceManager {
         if !is_dir {
             let progress = self.new_progress("download", device_id, remote, size).await;
             let result = self.download_file(device_id, remote, Path::new(local), size, &progress).await;
-            return self.finish(progress, result);
+            let done = self.finish(progress, result)?;
+            announce_saved(&self.platform(), Path::new(local)).await;
+            return Ok(done);
         }
 
         let mut items = Vec::new();
@@ -240,30 +324,17 @@ impl DeviceManager {
             for dir in items.iter().filter(|i| i.is_dir) {
                 tokio::fs::create_dir_all(&dir.local).await.map_err(LinkError::other)?;
             }
-            let progress = &progress;
-            let jobs: Vec<Job<'_>> = items
-                .iter()
-                .filter(|i| !i.is_dir)
-                .map(|item| -> Job<'_> {
-                    Box::pin(async move {
-                        check(progress)?;
-                        self.download_file(device_id, &item.remote, &item.local, item.size, progress).await
-                    })
-                })
-                .collect();
-            let mut files = stream::iter(jobs).buffer_unordered(FILE_CONCURRENCY);
-            while let Some(outcome) = files.next().await {
-                outcome?;
-            }
-            Ok(())
+            self.each_file(device_id, &items, &progress, Direction::Download).await
         }
         .await;
-        self.finish(progress, result)
+        let done = self.finish(progress, result)?;
+        announce_saved(&self.platform(), Path::new(local)).await;
+        Ok(done)
     }
 
     async fn upload_file(&self, device_id: &str, local: &Path, remote: &str, size: u64, progress: &SharedProgress) -> Result<(), LinkError> {
         self.fs_request(device_id, "create", json!({ "path": remote, "isDirectory": false })).await?;
-        let file = tokio::fs::File::open(local).await.map_err(LinkError::other)?;
+        let file = platform::open_source(&self.platform(), &local.to_string_lossy()).await?;
         // A bounded producer: the next chunk is read from disk only when a write slot frees up, so
         // at most CONCURRENCY + 1 chunks are in memory however large the file.
         let reads = stream::unfold((file, 0u64), move |(mut file, offset)| async move {
@@ -289,21 +360,18 @@ impl DeviceManager {
     }
 
     pub async fn fs_upload(&self, device_id: &str, local: &str, remote_parent: &str) -> Result<bool, LinkError> {
-        let local_path = PathBuf::from(local);
-        let name = local_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let remote_root = join_remote(remote_parent, &name);
-        let root = local_path.clone();
-        let root_remote = remote_root.clone();
-        let items = tokio::task::spawn_blocking(move || -> Result<Vec<Item>, LinkError> {
-            let meta = std::fs::metadata(&root).map_err(LinkError::other)?;
-            let mut items = vec![Item { remote: root_remote.clone(), local: root.clone(), is_dir: meta.is_dir(), size: if meta.is_dir() { 0 } else { meta.len() } }];
-            if meta.is_dir() {
+        let info = source_info(&self.platform(), local).await?;
+        let root = PathBuf::from(local);
+        let root_remote = join_remote(remote_parent, &info.name);
+        let mut items = vec![Item { remote: root_remote.clone(), local: root.clone(), is_dir: info.is_dir, size: info.size }];
+        if info.is_dir {
+            items = tokio::task::spawn_blocking(move || -> Result<Vec<Item>, LinkError> {
                 walk_local(&root, &root_remote, &mut items)?;
-            }
-            Ok(items)
-        })
-        .await
-        .map_err(LinkError::other)??;
+                Ok(items)
+            })
+            .await
+            .map_err(LinkError::other)??;
+        }
 
         let total = items.iter().map(|i| i.size).sum();
         let progress = self.new_progress("upload", device_id, local, total).await;
@@ -313,37 +381,23 @@ impl DeviceManager {
                 check(&progress)?;
                 self.fs_request(device_id, "create", json!({ "path": dir.remote, "isDirectory": true })).await?;
             }
-            let progress = &progress;
-            let jobs: Vec<Job<'_>> = items
-                .iter()
-                .filter(|i| !i.is_dir)
-                .map(|item| -> Job<'_> {
-                    Box::pin(async move {
-                        check(progress)?;
-                        self.upload_file(device_id, &item.local, &item.remote, item.size, progress).await
-                    })
-                })
-                .collect();
-            let mut files = stream::iter(jobs).buffer_unordered(FILE_CONCURRENCY);
-            while let Some(outcome) = files.next().await {
-                outcome?;
-            }
-            Ok(())
+            self.each_file(device_id, &items, &progress, Direction::Upload).await
         }
         .await;
         self.finish(progress, result)
     }
 
-    /// Fetches a document to a read-only temp copy and opens it with the system's default app.
-    /// Read-only because the copy has no path back to the phone: an edit saved into it would
-    /// otherwise be lost silently when temp is cleared.
+    /// Fetches a document to a read-only copy in the cache and opens it with the system's default app.
+    /// Read-only because the copy has no path back to the other device: an edit saved into it would
+    /// otherwise be lost silently when the cache is cleared.
     pub async fn fs_open_document(&self, device_id: &str, remote: &str) -> Result<bool, LinkError> {
         let (is_dir, size) = self.fs_stat(device_id, remote).await?;
         if is_dir {
             return Err("Cannot open a directory".into());
         }
         let name = safe_file_name(remote.replace('\\', "/").rsplit('/').next().unwrap_or(""));
-        let dir = std::env::temp_dir().join(format!("link-doc-{}-{}", chrono::Utc::now().timestamp_millis(), &uuid::Uuid::new_v4().simple().to_string()[..6]));
+        let platform = self.platform();
+        let dir = platform.cache_dir.join("documents").join(format!("link-doc-{}-{}", chrono::Utc::now().timestamp_millis(), &uuid::Uuid::new_v4().simple().to_string()[..6]));
         std::fs::create_dir_all(&dir).map_err(LinkError::other)?;
         let local = dir.join(name);
 
@@ -356,7 +410,7 @@ impl DeviceManager {
             permissions.set_readonly(true);
             let _ = std::fs::set_permissions(&local, permissions);
         }
-        open_received_file(&local)?;
+        open_received_file(&*platform.shell, &local)?;
         Ok(true)
     }
 }
@@ -393,40 +447,20 @@ pub fn is_runnable_file(path: &std::path::Path) -> bool {
 /// Opens a file that came from another device with its default app. A program or script is never
 /// launched this way (a double-click on a "document" must not run code from a peer); its folder is
 /// shown instead, so the user can decide.
-pub fn open_received_file(path: &std::path::Path) -> Result<(), LinkError> {
-    if is_runnable_file(path) {
-        let folder = path.parent().ok_or("No folder to show")?;
-        return shell_open(&folder.to_string_lossy());
-    }
-    shell_open(&path.to_string_lossy())
+pub fn open_received_file(shell: &dyn Shell, path: &Path) -> Result<(), LinkError> {
+    let target = if is_runnable_file(path) { path.parent().ok_or("No folder to show")? } else { path };
+    open_with(shell, &target.display().to_string())
 }
 
 /// Hands an allow-listed URL (see open_external) to the system's default browser.
-pub fn open_url(url: &str) -> Result<(), LinkError> {
-    shell_open(url)
+pub fn open_url(shell: &dyn Shell, url: &str) -> Result<(), LinkError> {
+    open_with(shell, url)
 }
 
-/// Asks the shell to open `target` with its registered handler. No command interpreter is involved,
-/// so nothing in the target (an "&" in a file name, say) is ever read as a command.
-#[cfg(windows)]
-fn shell_open(target: &str) -> Result<(), LinkError> {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (verb, file) = (wide("open"), wide(target));
-    // SAFETY: verb and file are NUL-terminated UTF-16 buffers that outlive the call; the other pointers are null, which ShellExecuteW accepts.
-    let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
-    // Values above 32 mean success; anything else is an error code.
-    if result as usize > 32 { Ok(()) } else { Err(format!("Windows could not open it (error {})", result as usize).into()) }
-}
-
-#[cfg(not(windows))]
-fn shell_open(target: &str) -> Result<(), LinkError> {
-    #[cfg(target_os = "macos")]
-    let opener = "open";
-    #[cfg(not(target_os = "macos"))]
-    let opener = "xdg-open";
-    std::process::Command::new(opener).arg(target).spawn().map(|_| ()).map_err(LinkError::other)
+/// Asks the platform's shell to open `target` with its handler. No command interpreter is involved, so
+/// nothing in the target (an "&" in a file name, say) is ever read as a command.
+fn open_with(shell: &dyn Shell, target: &str) -> Result<(), LinkError> {
+    if shell.open_with(target.to_string(), None) { Ok(()) } else { Err("No app could open this. VLC opens most media files.".into()) }
 }
 
 /// Checks a URL the UI wants opened in the browser and returns the exact form to open. Only the local

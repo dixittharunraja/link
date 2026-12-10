@@ -15,7 +15,7 @@ import android.view.WindowManager;
 // A visible cursor for remote input. The touches are injected through the accessibility service,
 // which draws nothing, so on a TV (no finger to see) the controlled screen showed no sign of where
 // the input was. This draws one as a click-through WindowManager overlay (same permission and
-// approach as LinkPresenterOverlay) and hides it a moment after the input stops:
+// approach as PresenterDot.kt) and hides it a moment after the input stops:
 //   - the familiar PC mouse arrow for the touchpad (relative movement, tip at the position), and
 //   - a crosshair for pen mode (absolute positioning, centred on the position).
 // The look never changes while a button or the pen is down.
@@ -83,7 +83,7 @@ public class LinkCursorOverlay {
         if (cursorView != null && shownStyle == style) return true;
         // A different cursor is wanted (touchpad after pen, or the reverse).
         if (cursorView != null) removeNow();
-        if (!LinkPresenterOverlay.isPermissionGranted(context)) return false;
+        if (!android.provider.Settings.canDrawOverlays(context)) return false;
 
         windowManager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
         int sizePx = (int) (SIZE_DP * context.getResources().getDisplayMetrics().density);

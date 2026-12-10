@@ -5,7 +5,7 @@ import { resolve } from 'path';
 import { readFileSync } from 'fs';
 
 // package.json is the one place the version is written (tauri.conf.json reads it too).
-const { version } = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as { version: string };
+const { version } = JSON.parse(readFileSync(resolve(import.meta.dirname, 'package.json'), 'utf8')) as { version: string };
 
 // One build serves both the desktop webview and the Android WebView (frontendDist in
 // src-tauri/tauri.conf.json); src/utils/bridge.ts maps each platform onto a single window.link API.
@@ -18,19 +18,19 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(version),
   },
-  root: resolve(__dirname, 'src'),
+  root: resolve(import.meta.dirname, 'src'),
+  // Beside the root node_modules, not under src/ (the root), where it would land next to the sources.
+  cacheDir: resolve(import.meta.dirname, 'node_modules/.vite'),
   base: './', // relative asset paths; the bundle is served from the app's own asset origin
   build: {
-    outDir: resolve(__dirname, 'dist/renderer'),
+    outDir: resolve(import.meta.dirname, 'dist/renderer'),
     emptyOutDir: true,
     target: 'es2022',
     // No chunkSizeWarningLimit override: heavy tabs, overlays and libraries (qrcode, jsqr) are loaded with
     // dynamic import(), so a chunk over the default 500 kB warning means something heavy became eager again.
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom'],
-        },
+        manualChunks: (id) => (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id) ? 'vendor' : undefined),
       },
     },
   },
@@ -42,12 +42,12 @@ export default defineConfig({
   test: {
     // Pure modules run in Node; a test that needs a DOM opts in with a `// @vitest-environment jsdom` docblock.
     environment: 'node',
-    setupFiles: [resolve(__dirname, 'src/test/setup.ts')],
+    setupFiles: [resolve(import.meta.dirname, 'src/test/setup.ts')],
     restoreMocks: true,
     coverage: {
       provider: 'v8',
       // `root` is src/, so the report would otherwise land inside the sources ESLint and knip scan.
-      reportsDirectory: resolve(__dirname, 'coverage'),
+      reportsDirectory: resolve(import.meta.dirname, 'coverage'),
       include: ['**/*.{ts,tsx}'],
       exclude: ['**/*.test.{ts,tsx}', 'test/**', 'types/link.ts', 'vite-env.d.ts', 'main.tsx'],
       reporter: ['text-summary', 'text'],

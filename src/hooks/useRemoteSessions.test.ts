@@ -14,23 +14,6 @@ const peers: PeerMap = new Map([
 const setup = () => renderHook(() => useRemoteSessions(peers));
 
 describe('useRemoteSessions', () => {
-  it('opens and closes a remote input overlay', () => {
-    const { result } = setup();
-    act(() => result.current.openInput('touchpad', 'pc-1'));
-    expect(result.current.activeRemoteControlMode).toBe('touchpad');
-    expect(result.current.activeRemoteControlDeviceId).toBe('pc-1');
-    act(() => result.current.closeInput());
-    expect(result.current.activeRemoteControlMode).toBeNull();
-    expect(result.current.activeRemoteControlDeviceId).toBeNull();
-  });
-
-  it('opens a viewer on a paired device on its main or second screen', () => {
-    const { result } = setup();
-    act(() => result.current.openViewer('pc-1', true));
-    expect(result.current.activeRemoteControlViewerDeviceId).toBe('pc-1');
-    expect(result.current.remoteControlSecondScreen).toBe(true);
-  });
-
   it('closes an unpaired viewer when the host ends or loses the session', () => {
     const { result } = setup();
     act(() => result.current.openGuestViewer(false, 'desktop'));

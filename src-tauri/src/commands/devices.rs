@@ -1,6 +1,5 @@
 // This device and the others: identity, discovery, pairing, the trusted pool, connections, names.
 
-#[allow(unused_imports)]
 use super::*;
 
 #[tauri::command]
@@ -11,6 +10,12 @@ pub async fn get_identity(state: State<'_, AppState>) -> CmdResult<DeviceIdentit
     id.ip_address = ip_address;
     id.ip_addresses = ip_addresses;
     Ok(id)
+}
+
+/// The optional screens this platform has (the host's capability report); the UI shows only those.
+#[tauri::command]
+pub fn app_features(state: State<'_, AppState>) -> Vec<String> {
+    state.device_manager.platform().ui_features.clone()
 }
 
 #[tauri::command]
@@ -157,12 +162,6 @@ pub async fn rename_device(new_name: String, state: State<'_, AppState>) -> CmdR
 pub async fn rename_trusted_device(device_id: String, new_name: String, state: State<'_, AppState>) -> CmdResult<bool> {
     state.device_manager.request_peer_rename(&device_id, &new_name).await?;
     Ok(true)
-}
-
-#[tauri::command]
-pub async fn get_pool_hash(state: State<'_, AppState>) -> CmdResult<String> {
-    let store = state.trust_store.read().await;
-    Ok(store.compute_pool_hash())
 }
 
 #[tauri::command]
