@@ -55,7 +55,7 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6.0"
 # "all": TcpKeepalive::with_retries on Android as well (transport.rs).
-socket2 = { version = "0.5", features = ["all"] }
+socket2 = { version = "0.6", features = ["all"] }
 if-addrs = "0.15"
 base64 = "0.22"
 whoami = "1.5"
