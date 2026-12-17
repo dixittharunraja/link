@@ -85,7 +85,7 @@ rtc = { version = "0.21.1", default-features = false, features = ["crypto-aws-lc
 bytes = "1.12.1"
 async-trait = "0.1.92"
 # mDNS for paired devices only (core/mdns.rs): opaque rotating instance ids, no names on the wire.
-mdns-sd = "0.21"
+mdns-sd = "0.23"
 
 # The desktop app around the core: tray, dialogs, notifications, autostart, one instance, and the
 # clipboard and screen-capture crates the desktop plugins use.
